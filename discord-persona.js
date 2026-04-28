@@ -290,7 +290,7 @@ class DiscordPersona {
             setTimeout(() => {
                 channel.sendTyping();
                 setTimeout(() => {
-                    originalMessage.reply({ content: resolvedFirst, allowedMentions: { repliedUser: false } })
+                    originalMessage.reply({ content: resolvedFirst, allowedMentions: { parse: ['users'], repliedUser: false } })
                         .catch(() => channel.send(resolvedFirst));
 
                     // Send remaining burst messages as regular messages
@@ -316,7 +316,7 @@ class DiscordPersona {
             setTimeout(() => {
                 channel.sendTyping();
                 setTimeout(() => {
-                    originalMessage.reply({ content: resolved, allowedMentions: { repliedUser: false } })
+                    originalMessage.reply({ content: resolved, allowedMentions: { parse: ['users'], repliedUser: false } })
                         .catch(() => channel.send(resolved));
                 }, randomize(this.typingTime, 30));
             }, randomize(adjustedDelay, 60));
