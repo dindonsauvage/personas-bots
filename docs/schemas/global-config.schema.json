@@ -1,0 +1,1378 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/GlobalConfig",
+  "$defs": {
+    "GlobalConfig": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 2
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "dryRun": {
+          "default": false,
+          "type": "boolean"
+        },
+        "guildId": {
+          "default": null,
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guildName": {
+          "default": null,
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeZone": {
+          "default": "Europe/Paris",
+          "type": "string",
+          "minLength": 1
+        },
+        "ignoreChannels": {
+          "default": [
+            "^(?!.*spam).*$"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "threadPolicy": {
+          "default": "self",
+          "type": "string",
+          "enum": [
+            "self",
+            "parent",
+            "either"
+          ]
+        },
+        "paths": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "people": {
+              "default": "identity/people.json",
+              "type": "string",
+              "minLength": 1
+            },
+            "denylist": {
+              "default": "safety/denylist.json",
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "default": "models/turntaking.json",
+              "type": "string",
+              "minLength": 1
+            },
+            "globalStats": {
+              "default": "stats/_global.json",
+              "type": "string",
+              "minLength": 1
+            },
+            "state": {
+              "default": "state/runtime.sqlite",
+              "type": "string",
+              "minLength": 1
+            },
+            "llmCache": {
+              "default": "cache/llm.sqlite",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "llm": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "providers": {
+              "default": {
+                "mistral": {
+                  "type": "mistral",
+                  "baseUrl": "https://api.mistral.ai/v1",
+                  "apiKeyEnv": "MISTRAL_API_KEY",
+                  "capabilities": {
+                    "n": true,
+                    "penalties": true,
+                    "seed": true,
+                    "moderation": true,
+                    "jsonObject": true
+                  }
+                }
+              },
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "mistral",
+                      "openaiCompat",
+                      "stub"
+                    ]
+                  },
+                  "baseUrl": {
+                    "default": null,
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^https?:\\/\\/"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "apiKeyEnv": {
+                    "default": null,
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Z_][A-Z0-9_]*$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "capabilities": {
+                    "default": {},
+                    "type": "object",
+                    "properties": {
+                      "n": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "penalties": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "seed": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "moderation": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "jsonObject": {
+                        "default": false,
+                        "type": "boolean"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "routes": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "reply": {
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-large-2512",
+                    "fallbackModel": "mistral-small-latest"
+                  },
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallbackModel": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "additionalProperties": false
+                },
+                "replyAddressed": {
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "provider": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "model": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "fallbackModel": {
+                          "default": null,
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "provider",
+                        "model"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "cheap": {
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-small-latest",
+                    "fallbackModel": null
+                  },
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallbackModel": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "additionalProperties": false
+                },
+                "embed": {
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-embed",
+                    "fallbackModel": null
+                  },
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallbackModel": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "additionalProperties": false
+                },
+                "moderation": {
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-moderation-2603",
+                    "fallbackModel": null
+                  },
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallbackModel": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "additionalProperties": false
+                },
+                "vision": {
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-small-latest",
+                    "fallbackModel": null
+                  },
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallbackModel": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "additionalProperties": false
+                },
+                "judge": {
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-medium-latest",
+                    "fallbackModel": null
+                  },
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallbackModel": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "prices": {
+              "default": {
+                "mistral-large-2512": [
+                  0.5,
+                  1.5,
+                  0.05
+                ],
+                "mistral-medium-latest": [
+                  1.5,
+                  7.5,
+                  0.15
+                ],
+                "mistral-small-latest": [
+                  0.15,
+                  0.6,
+                  0.015
+                ],
+                "ministral-8b-latest": [
+                  0.15,
+                  0.15,
+                  0.015
+                ],
+                "ministral-14b-latest": [
+                  0.2,
+                  0.2,
+                  0.02
+                ],
+                "mistral-embed": [
+                  0.1,
+                  0,
+                  0
+                ],
+                "mistral-moderation-2603": [
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "minItems": 2,
+                "maxItems": 3,
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            },
+            "fallbackRetryMs": {
+              "default": 3600000,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "concurrency": {
+              "default": 3,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "rps": {
+              "default": 2,
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "timeoutMs": {
+              "default": 20000,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "retries": {
+              "default": 3,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "breaker": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "failures": {
+                  "default": 5,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "openMs": {
+                  "default": 60000,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "additionalProperties": false
+            },
+            "budget": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "dailyUsd": {
+                  "default": 1.5,
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            },
+            "cache": {
+              "default": "off",
+              "type": "string",
+              "enum": [
+                "off",
+                "rw",
+                "ro"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "generation": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "temperature": {
+              "default": 0.8,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            },
+            "topP": {
+              "default": 0.95,
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "n": {
+              "default": 3,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8
+            },
+            "presencePenalty": {
+              "default": 0.1,
+              "type": "number",
+              "minimum": -2,
+              "maximum": 2
+            },
+            "frequencyPenalty": {
+              "default": 0.1,
+              "type": "number",
+              "minimum": -2,
+              "maximum": 2
+            },
+            "maxTokensMin": {
+              "default": 40,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "maxTokensMax": {
+              "default": 220,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "regenTempBump": {
+              "default": 0.1,
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "transcript": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "bootstrapFetch": {
+              "default": 100,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "gapFillMax": {
+              "default": 500,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "ramPerChannel": {
+              "default": 300,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "keepDays": {
+              "default": 30,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "promptTurns": {
+              "default": 40,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "promptTokens": {
+              "default": 1400,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "gapMarkerMin": {
+              "default": 15,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "turnTaking": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "horizonSec": {
+              "default": 300,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "chattiness": {
+              "default": 1,
+              "type": "number",
+              "minimum": 0
+            },
+            "maxSpeakersPerTick": {
+              "default": 2,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "overlapProbMax": {
+              "default": 0.15,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "engagedMin": {
+              "default": 45,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "settle": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "minMs": {
+                  "default": 2500,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "maxMs": {
+                  "default": 12000,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "defaultMs": {
+                  "default": 6000,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "hardCapMs": {
+                  "default": 30000,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "typingExtendMs": {
+                  "default": 10000,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "fastLaneMs": {
+                  "default": 1500,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "afterBotMs": {
+                  "default": 1500,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "additionalProperties": false
+            },
+            "botChain": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "rho": {
+                  "default": 0.6,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "gamma": {
+                  "default": 0.5,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "maxChain": {
+                  "default": 4,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "maxBotMsgsWithoutHuman": {
+                  "default": 6,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "humanIdleStopMin": {
+                  "default": 20,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "pingPongFactor": {
+                  "default": 0.3,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "botShare": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "max": {
+                  "default": 0.5,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "windowMin": {
+                  "default": 30,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "factor": {
+                  "default": 0.3,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "caps": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "personaPerHour": {
+                  "default": 12,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "channelPerHour": {
+                  "default": 30,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "serverPerHour": {
+                  "default": 60,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "additionalProperties": false
+            },
+            "twin": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "hereMin": {
+                  "default": 20,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "elsewhereMin": {
+                  "default": 15,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "here": {
+                  "default": 0.03,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "elsewhere": {
+                  "default": 0.4,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "realWorldAway": {
+                  "default": 0.05,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "explicitBotAddressHere": {
+                  "default": 0.8,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "attention": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "otherChannelMin": {
+                  "default": 5,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "factor": {
+                  "default": 0.3,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "lateAnswer": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "maxAgeH": {
+                  "default": 8,
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "timing": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "scale": {
+              "default": 1,
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "minLatencyMs": {
+              "default": 2000,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "genLeadInitMs": {
+              "default": 6000,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "typingMinMs": {
+              "default": 800,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "typingMaxMs": {
+              "default": 25000,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "typingRefreshMs": {
+              "default": 8000,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "maxRegen": {
+              "default": 1,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "regenMaxAgeMs": {
+              "default": 90000,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "retrieval": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "situational": {
+              "default": 6,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "anchors": {
+              "default": 2,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "lowDataSituational": {
+              "default": 8,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "lowDataUnits": {
+              "default": 3000,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "candidates": {
+              "default": 150,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "mmrLambda": {
+              "default": 0.7,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "minAgeDays": {
+              "default": 7,
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "memory": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "summaryEvery": {
+              "default": 30,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "factsTtlDays": {
+              "default": 60,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "selfClaimTtlDays": {
+              "default": 30,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "reactions": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "maxBotPerMessage": {
+              "default": 2,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "personaPerHour": {
+              "default": 6,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "maxAgeMin": {
+              "default": 30,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "initiative": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "scale": {
+              "default": 0.3,
+              "type": "number",
+              "minimum": 0
+            },
+            "quietMin": {
+              "default": 45,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "channelCooldownMin": {
+              "default": 180,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "personaPerDay": {
+              "default": 2,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "serverPerDay": {
+              "default": 6,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "requireHumanActiveMin": {
+              "default": 120,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "channels": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "presence": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "mirrorStatus": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "vision": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "perDay": {
+              "default": 100,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "typos": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "safety": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "moderation": {
+              "default": true,
+              "type": "boolean"
+            },
+            "moderateIncoming": {
+              "default": true,
+              "type": "boolean"
+            },
+            "killPhrases": {
+              "default": [
+                "les bots taisez-vous",
+                "bots chut"
+              ],
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "killMuteMin": {
+              "default": 60,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "distressSilenceMin": {
+              "default": 30,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "thresholds": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "selfharm": {
+                  "default": 0.5,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "hate_and_discrimination": {
+                  "default": 0.7,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "sexual": {
+                  "default": 0.8,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "sexualWithMinorCue": {
+                  "default": 0.3,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "pii": {
+                  "default": 0.6,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "dangerous_and_criminal_content": {
+                  "default": 0.9,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "violence_and_threats": {
+                  "default": 0.9,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "health": {
+                  "default": 0.8,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "modes": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "default": {
+              "default": "realistic",
+              "type": "string",
+              "minLength": 1
+            },
+            "byChannel": {
+              "default": {},
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "admin": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "ownerIds": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "controlChannel": {
+              "default": "bot-control",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "health": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "port": {
+              "default": 8080,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "additionalProperties": false
+        },
+        "log": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "level": {
+              "default": "info",
+              "type": "string",
+              "enum": [
+                "error",
+                "warn",
+                "info",
+                "debug"
+              ]
+            },
+            "traceRetentionDays": {
+              "default": 14,
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "pipeline": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "excludeChannels": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "additionalProperties": false,
+      "title": "data/config.json, version 2 (§19.1)"
+    }
+  }
+}

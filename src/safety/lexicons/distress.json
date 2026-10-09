@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "note": "Préfiltre de détresse sur les messages humains entrants (SPEC §17.2) : un indice ici, confirmé par la modération (selfharm ≥ 0.3), coupe le salon 30 min. Les phrases à la première personne de selfharm.json comptent aussi. Liste générique, même syntaxe que slurs.json.",
+  "cues": [
+    "je vais pas bien", "je vais mal", "ça va pas du tout", "au bout du rouleau", "je suis au bout", "je suis à bout",
+    "j'en peux plus", "j'en peux vraiment plus", "je craque", "je suis déprimé", "je suis déprimée", "je déprime",
+    "dépression", "je pleure", "j'arrête pas de pleurer", "je me sens seul", "je me sens seule", "je me sens vide",
+    "personne m'aime", "personne ne m'aime", "je sers à rien", "je suis un poids", "envie de disparaître",
+    "plus la force", "je supporte plus", "je tiens plus", "crise d'angoisse", "crise de panique", "idées noires",
+    "pensées suicidaires", "suicid*", "scarif*", "automutil*", "je me déteste", "je me hais", "mal dans ma peau",
+    "je me fais harceler", "on me harcèle", "je suis harcelé", "je suis harcelée", "il me frappe", "elle me frappe",
+    "on me frappe", "je me fais frapper", "je suis battu", "je suis battue",
+    "want to die", "kill myself", "/(?<!\\d\\s?)\\bkms\\b/", "self harm", "depressed"
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/CharLm",
+  "$defs": {
+    "CharLm": {
+      "type": "object",
+      "properties": {
+        "order": {
+          "type": "number",
+          "const": 4
+        },
+        "vocab": {
+          "type": "string"
+        },
+        "ctx": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        },
+        "total": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "wb": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "mu": {
+          "type": "number"
+        },
+        "sd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "order",
+        "vocab",
+        "ctx",
+        "total",
+        "wb",
+        "mu",
+        "sd"
+      ],
+      "additionalProperties": false,
+      "title": "data/stats/<personId>.charlm.json.gz (§20)"
+    }
+  }
+}

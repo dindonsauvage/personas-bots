@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "description": "Débuts interrogatifs (§7.1 question) pour les questions sans « ? ». Termes repliés (foldText), cherchés au début du message ou d'une phrase, en mots entiers. Exclus car surtout des affirmations sans « ? » (mesuré sur l'export : moins de 35 % des messages qui commencent ainsi ont un « ? ») : quand, je peux, tu peux, tu es, tu as, tu sais, on joue, on se fait ; et « ou il », « ou elle » (« où » et « ou » se confondent une fois repliés).",
+  "terms": [
+    "qui", "quoi", "quel", "quelle", "quels", "quelles", "pourquoi", "pk", "pq", "comment", "cmt", "combien",
+    "ou est", "ou sont", "ou t'es", "ou tu", "ou vous", "ou ca",
+    "est-ce que", "est ce que", "esque", "eske", "qu'est-ce", "qu'est ce", "keske", "kesk",
+    "c'est qui", "c'est quoi", "cest qui", "cest quoi", "c qui", "c quoi",
+    "tu veux", "tu viens", "tu connais", "tu fais", "t'as", "tas",
+    "vous avez", "vous etes", "vous voulez", "vous venez", "vous faites",
+    "ca te dit", "ca vous dit", "on fait quoi"
+  ]
+}

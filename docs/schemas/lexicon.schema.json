@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/Lexicon",
+  "$defs": {
+    "Lexicon": {
+      "type": "object",
+      "properties": {
+        "personId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]*$"
+        },
+        "terms": {
+          "maxItems": 300,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "t": {
+                "type": "string",
+                "minLength": 1
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "t",
+              "z"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "tics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "regex": {
+                "type": "string"
+              },
+              "ratePerMsg": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "id",
+              "regex",
+              "ratePerMsg"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "personId",
+        "terms",
+        "tics"
+      ],
+      "additionalProperties": false,
+      "title": "data/stats/<personId>.lexicon.json (§20)"
+    }
+  }
+}

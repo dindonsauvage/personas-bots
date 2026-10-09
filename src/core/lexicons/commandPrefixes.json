@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "description": "Préfixes de commandes de bots (§6.2) : \"/regex/flags\" testées sur le texte brut sans espaces de tête. Un message qui matche est stocké avec isCommand, jamais rendu ni miné.",
+  "patterns": [
+    "/^[!$%?;/.]\\w/u",
+    "/^m!/iu",
+    "/^t!\\w/iu",
+    "/^->\\w/u",
+    "/^pls\\s/iu",
+    "/^owo\\s/iu",
+    "/^-(?:play|p|skip|s|stop|queue|q|np|leave|dc|join|loop|pause|resume|lyrics|shuffle|remove|clear)(?![\\p{L}\\p{N}])/iu"
+  ]
+}

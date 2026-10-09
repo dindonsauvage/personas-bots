@@ -1,0 +1,597 @@
+'use strict';
+/**
+ * LlmClient (SPEC §4, §13.2, AMENDMENTS A1): the only way the engine talks to an LLM.
+ * One request = cache lookup → [budget gate → breaker → priority queue → provider attempt → retry]* → cost → usage log.
+ * - Routes (`llm.routes`) pick the provider and model; a route's `fallbackModel` answers when the provider refuses
+ *   the model with 403 tier_not_allowed, or with a 429 whose per-model quota is 0 (warned once, remembered
+ *   `fallbackRetryMs`, then the primary is retried). Neither refusal is retried nor counts for the breaker.
+ * - Retries: 429 honours Retry-After (≤ 30 s) else 1-2-4 s ± 25 % jitter, up to `retries`; 5xx / timeout / network:
+ *   2 retries; anything else (400, auth, …): none. 400s are logged with the prompt hash.
+ * - Budget ladder on `budget.dailyUsd` (levels 0-3, see BudgetSnapshot): from level 2 only P0 chat calls pass
+ *   (embeddings too: the query embedding of an addressed reply is part of it and costs ~nothing), at level 3 only
+ *   moderation (free, and the distress gate needs it). Failure always surfaces as an LlmError: callers fall silent.
+ * Never logs text: ids, models, numbers and hashes only.
+ */
+const { LlmError, RETRYABLE, BREAKER_KINDS, asLlmError, isModelRefused } = require('./errors');
+const { PriorityLimiter } = require('./queue');
+const { Breaker } = require('./breaker');
+const { Budget, priceFor, usdFor } = require('./budget');
+const { LlmCache, requestKey } = require('./cache');
+const { createProvider } = require('./providers');
+const { isTruncated } = require('./providers/common');
+const { RealClock } = require('../core/clock');
+const { makeRng } = require('../core/rng');
+const { nullLogger } = require('../obs/log');
+
+/** @typedef {import('../types').GlobalConfig['llm']} LlmConfig */
+/** @typedef {import('../types').LlmRoute} LlmRoute */
+/** @typedef {import('../types').Secrets} Secrets */
+/** @typedef {import('../types').Clock} Clock */
+/** @typedef {import('../types').Rng} Rng */
+/** @typedef {import('../types').Logger} Logger */
+/** @typedef {import('./types').Provider} Provider */
+/** @typedef {import('./types').ProviderCapabilities} ProviderCapabilities */
+/** @typedef {import('./types').ChatOptions} ChatOptions */
+/** @typedef {import('./types').ChatParams} ChatParams */
+/** @typedef {import('./types').ChatResult} ChatResult */
+/** @typedef {import('./types').CallOptions} CallOptions */
+/** @typedef {import('./types').CallControl} CallControl */
+/** @typedef {import('./types').TokenUsage} TokenUsage */
+/** @typedef {import('./types').UsageRecord} UsageRecord */
+/** @typedef {import('./types').BudgetSnapshot} BudgetSnapshot */
+/** @typedef {import('./types').BudgetLevelEvent} BudgetLevelEvent */
+/** @typedef {import('./cache').LlmCache} LlmCacheT */
+/** @typedef {'chat'|'embed'|'moderate'} CallKind */
+
+/** Default queue priority by purpose (§13.2: P0 addressed replies and moderation … P4 eval). */
+const PURPOSE_PRIORITY = /** @type {Record<string, number>} */ ({
+  moderation: 0, reply: 1, embed: 1, vision: 2, initiative: 2, late: 2, summary: 3, facts: 3, memory: 3,
+  eval: 4, judge: 4, pipeline: 4,
+});
+const DEFAULT_PRIORITY = 2;
+/** A longer Retry-After means a quota, not a burst: give up instead of answering minutes late. */
+const MAX_RETRY_AFTER_MS = 30_000;
+const SERVER_RETRIES = 2;
+const BACKOFF_BASE_MS = 1000;
+
+/** @param {number|undefined} p @param {string} purpose */
+function priorityOf(p, purpose) {
+  const v = p ?? PURPOSE_PRIORITY[purpose] ?? DEFAULT_PRIORITY;
+  return Number.isFinite(v) ? Math.min(4, Math.max(0, Math.round(v))) : DEFAULT_PRIORITY;
+}
+
+/**
+ * clock.sleep that an AbortSignal can interrupt.
+ * @param {Clock} clock @param {number} ms @param {AbortSignal|undefined} signal
+ * @returns {Promise<void>}
+ */
+function sleep(clock, ms, signal) {
+  if (!signal) return clock.sleep(ms);
+  if (signal.aborted) return Promise.reject(new LlmError('aborted', 'appel annulé'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clock.clearTimeout(h);
+      reject(new LlmError('aborted', 'appel annulé'));
+    };
+    const h = clock.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** @param {LlmError} err @param {number} attempts */
+function withAttempts(err, attempts) {
+  err.attempts = attempts;
+  return err;
+}
+
+class LlmClient {
+  /**
+   * @param {object} o
+   * @param {LlmConfig} o.cfg  `global.llm`
+   * @param {Secrets|null} [o.secrets]  API keys by provider name
+   * @param {Clock} [o.clock]
+   * @param {Logger} [o.log]
+   * @param {Rng} [o.rng]  backoff jitter
+   * @param {Record<string, Provider>} [o.providers]  ready-made providers by name (tests, sim); others are built from cfg
+   * @param {LlmCacheT|null} [o.cache]  default: opened at `cachePath` in `cfg.cache` mode
+   * @param {string|null} [o.cachePath]  e.g. data/cache/llm.sqlite (`paths.llmCache`); null = in memory
+   * @param {typeof globalThis.fetch} [o.fetch]
+   * @param {string} [o.timeZone]  day boundary of dailyUsd (`global.timeZone`)
+   * @param {number} [o.spentToday]  USD already spent today (restored from the usage log at boot)
+   * @param {(rec: UsageRecord) => void} [o.onUsage]  usage log (SPEC §20 llm_calls), called for every request
+   * @param {(ev: BudgetLevelEvent) => void} [o.onBudgetLevel]  budget ladder changes (control-channel announcement)
+   * @param {unknown} [o.store]  accepted from main.js wiring; persistence goes through onUsage
+   */
+  constructor({
+    cfg, secrets = null, clock = new RealClock(), log = nullLogger, rng = makeRng('llm'), providers = {}, cache,
+    cachePath = null, fetch: fetchImpl, timeZone = 'Europe/Paris', spentToday = 0, onUsage, onBudgetLevel,
+  }) {
+    this._cfg = cfg;
+    this._secrets = secrets;
+    this._clock = clock;
+    this._log = log;
+    this._rng = rng;
+    this._fetch = fetchImpl;
+    this._onUsage = onUsage;
+    this._onBudgetLevel = onBudgetLevel;
+    /** @type {Map<string, Provider>} */
+    this._providers = new Map(Object.entries(providers));
+    /** @type {Map<string, Breaker>} */
+    this._breakers = new Map();
+    this._limiter = new PriorityLimiter({ concurrency: cfg.concurrency, rps: cfg.rps, clock });
+    this._budget = new Budget({
+      dailyUsd: cfg.budget.dailyUsd, clock, timeZone, spentToday, onLevel: (ev) => this._announceLevel(ev),
+    });
+    if (cache === undefined && cfg.cache !== 'off' && cachePath === null) {
+      log.warn('cache LLM en mémoire seulement (chemin absent)', { mode: cfg.cache });
+    }
+    /** @type {LlmCacheT|null} */
+    this._cache = cache !== undefined ? cache : LlmCache.open(cachePath, cfg.cache, { now: () => clock.now() });
+    /** primary model → time until which it is skipped (A1 tier fallback) */
+    /** @type {Map<string, number>} */
+    this._blocked = new Map();
+    /** @type {Set<string>} */
+    this._tierWarned = new Set();
+    /** @type {Set<string>} */
+    this._unpricedWarned = new Set();
+  }
+
+  // ───────────────────────────── public API (§4) ─────────────────────────────
+
+  /**
+   * @param {ChatOptions} o
+   * @returns {Promise<ChatResult>}
+   */
+  async chat(o) {
+    const route = o.route ?? 'cheap';
+    const purpose = o.purpose ?? route;
+    const params = this._chatParams(o, this._provider(this._route(route).provider).capabilities);
+    const r = await this._execute('chat', { ...o, route, purpose }, params, (p, model, ctl) => p.chat({ ...params, model, ...ctl }));
+    return {
+      choices: r.resp.choices,
+      finish: r.resp.finish,
+      usage: r.resp.usage,
+      usd: r.usd,
+      ms: r.ms,
+      cacheHit: r.cacheHit,
+      model: r.model,
+      fallback: r.fallback,
+      promptHash: r.promptHash,
+    };
+  }
+
+  /**
+   * One vector per text, in order (route "embed").
+   * @param {readonly string[]} texts
+   * @param {CallOptions} [o]
+   * @returns {Promise<Float32Array[]>}
+   */
+  async embed(texts, o = {}) {
+    if (texts.length === 0) return [];
+    const inputs = [...texts];
+    const route = o.route ?? 'embed';
+    const r = await this._execute('embed', { ...o, route, purpose: o.purpose ?? 'embed' }, { inputs },
+      (p, model, ctl) => p.embed({ model, inputs, ...ctl }));
+    return r.resp.vectors.map((v) => Float32Array.from(v));
+  }
+
+  /**
+   * Category scores per text, in order (route "moderation", P0 by default).
+   * @param {string|readonly string[]} texts
+   * @param {CallOptions} [o]
+   * @returns {Promise<Record<string, number>[]>}
+   */
+  async moderate(texts, o = {}) {
+    const inputs = typeof texts === 'string' ? [texts] : [...texts];
+    if (inputs.length === 0) return [];
+    const route = o.route ?? 'moderation';
+    const provider = this._provider(this._route(route).provider);
+    if (!provider.capabilities.moderation) {
+      throw new LlmError('unsupported', `le fournisseur ${provider.name} ne fait pas de modération`);
+    }
+    const r = await this._execute('moderate', { ...o, route, purpose: o.purpose ?? 'moderation' }, { inputs },
+      (p, model, ctl) => p.moderate({ model, inputs, ...ctl }));
+    return r.resp.results;
+  }
+
+  /** @returns {BudgetSnapshot} */
+  budget() {
+    return this._budget.snapshot();
+  }
+
+  /**
+   * True while the breaker of the route's provider is open (half-open counts as closed: the next call is the probe).
+   * @param {string} [route]
+   */
+  breakerOpen(route = 'reply') {
+    return this.breakerState(route) === 'open';
+  }
+
+  /** @param {string} [route] */
+  breakerState(route = 'reply') {
+    return this._breaker(this._route(route).provider).state();
+  }
+
+  /**
+   * Capabilities of the route's provider (e.g. the composer asks for n = 3 only if `n`).
+   * @param {string} [route]
+   * @returns {ProviderCapabilities}
+   */
+  capabilities(route = 'reply') {
+    return this._provider(this._route(route).provider).capabilities;
+  }
+
+  /**
+   * Model a call on this route would use now (primary, or its fallback while the primary is tier-blocked).
+   * @param {string} [route]
+   * @param {string|null} [override] persona.llm.model
+   */
+  modelFor(route = 'reply', override = null) {
+    const r = this._route(route);
+    const primary = override ?? r.model;
+    return r.fallbackModel && r.fallbackModel !== primary && this._isBlocked(primary) ? r.fallbackModel : primary;
+  }
+
+  queueStats() {
+    return this._limiter.stats();
+  }
+
+  close() {
+    this._cache?.close();
+  }
+
+  // ───────────────────────────── request pipeline ─────────────────────────────
+
+  /**
+   * @template {{ usage: TokenUsage }} R
+   * @param {CallKind} kind
+   * @param {CallOptions & { route: string, purpose: string }} o
+   * @param {object} params  generation parameters (cache key)
+   * @param {(p: Provider, model: string, ctl: CallControl) => Promise<R>} invoke
+   * @returns {Promise<{ resp: R, model: string, usd: number, ms: number, cacheHit: boolean, fallback: boolean, promptHash: string }>}
+   */
+  async _execute(kind, o, params, invoke) {
+    const t0 = this._clock.now();
+    const route = this._route(o.route);
+    const provider = this._provider(route.provider);
+    const priority = priorityOf(o.priority, o.purpose);
+    const primary = o.model ?? route.model;
+    const fallback = route.fallbackModel && route.fallbackModel !== primary ? route.fallbackModel : null;
+    let model = fallback && this._isBlocked(primary) ? fallback : primary;
+    let attempts = 0;
+
+    for (;;) {
+      const key = requestKey(kind, model, params);
+      const promptHash = key.slice(0, 16);
+      const usedFallback = model !== primary;
+      /** @param {Partial<UsageRecord>} f */
+      const record = (f) => this._record({
+        ts: t0, kind, purpose: o.purpose, route: o.route, provider: provider.name, model, priority,
+        inTok: 0, outTok: 0, cachedTok: 0, usd: 0, ms: this._clock.now() - t0, status: 'ok', cacheHit: false,
+        fallback: usedFallback, attempts, promptHash, ...f,
+      });
+
+      if (this._cache) {
+        /** @type {R|undefined} */
+        const hit = this._cacheGet(key);
+        if (hit !== undefined) {
+          record({ status: 'cache', cacheHit: true, ...tokenFields(hit.usage) });
+          return { resp: hit, model, usd: 0, ms: this._clock.now() - t0, cacheHit: true, fallback: usedFallback, promptHash };
+        }
+        if (this._cache.mode === 'ro') {
+          // A recording made while the primary was tier-blocked holds the fallback's answer.
+          if (!usedFallback && fallback) {
+            model = fallback;
+            continue;
+          }
+          const err = new LlmError('cache_miss', `cache LLM en lecture seule : requête absente (${promptHash})`);
+          record({ status: err.kind });
+          this._logFailure(err, { kind, purpose: o.purpose, route: o.route, model, promptHash });
+          throw err;
+        }
+      }
+
+      try {
+        const { resp, tries } = await this._attempts(provider, priority, kind, o.signal, (ctl) => invoke(provider, model, ctl));
+        attempts += tries;
+        if (!usedFallback) this._unblock(primary, o.route);
+        const usd = this._cost(provider, model, resp.usage);
+        this._budget.add(usd);
+        this._cacheSet(key, resp, { kind, model });
+        const ms = this._clock.now() - t0;
+        record({ ...tokenFields(resp.usage), usd, ms, attempts });
+        this._log.debug('appel LLM', { kind, purpose: o.purpose, route: o.route, model, usd, ms, attempts, fallback: usedFallback });
+        return { resp, model, usd, ms, cacheHit: false, fallback: usedFallback, promptHash };
+      } catch (e) {
+        const err = asLlmError(e);
+        attempts += err.attempts;
+        if (isModelRefused(err) && !usedFallback && fallback) {
+          record({ status: err.kind, attempts });
+          this._block(primary, fallback, o.route, err);
+          model = fallback;
+          continue;
+        }
+        withAttempts(err, attempts);
+        record({ status: err.kind, attempts });
+        this._logFailure(err, { kind, purpose: o.purpose, route: o.route, model, promptHash });
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * Attempts with retries; each one passes the budget gate, the breaker and the queue.
+   * @template R
+   * @param {Provider} provider
+   * @param {number} priority
+   * @param {CallKind} kind
+   * @param {AbortSignal|undefined} signal
+   * @param {(ctl: CallControl) => Promise<R>} fn
+   * @returns {Promise<{ resp: R, tries: number }>}
+   */
+  async _attempts(provider, priority, kind, signal, fn) {
+    const breaker = this._breaker(provider.name);
+    for (let attempt = 1; ; attempt++) {
+      const refusal = this._budgetRefusal(priority, kind);
+      if (refusal) throw withAttempts(new LlmError('budget', refusal), attempt - 1);
+      if (!breaker.allow()) throw withAttempts(new LlmError('breaker_open', `disjoncteur ouvert (${provider.name})`), attempt - 1);
+      /** @type {() => void} */
+      let release;
+      try {
+        release = await this._limiter.acquire(priority, signal);
+      } catch (e) {
+        breaker.release();
+        throw withAttempts(asLlmError(e), attempt - 1);
+      }
+      // The breaker may have opened while this call waited in the queue (429 storm): do not send it.
+      if (breaker.state() === 'open') {
+        release();
+        throw withAttempts(new LlmError('breaker_open', `disjoncteur ouvert (${provider.name})`), attempt - 1);
+      }
+      try {
+        const resp = await fn({ timeoutMs: this._cfg.timeoutMs, signal });
+        release();
+        if (breaker.success()) this._log.info('disjoncteur LLM refermé', { provider: provider.name });
+        return { resp, tries: attempt };
+      } catch (e) {
+        release();
+        const err = asLlmError(e);
+        if (BREAKER_KINDS.has(err.kind)) {
+          if (breaker.failure()) {
+            this._log.warn('disjoncteur LLM ouvert', {
+              provider: provider.name, failures: breaker.failures(), openMs: this._cfg.breaker.openMs, cause: err.kind,
+            });
+          }
+        } else if (err.kind === 'aborted') {
+          breaker.release();
+        } else if (breaker.success()) {
+          // the provider answered (400, tier refusal…): it is up
+          this._log.info('disjoncteur LLM refermé', { provider: provider.name });
+        }
+        const delay = this._retryDelay(err, attempt);
+        if (delay === null) throw withAttempts(err, attempt);
+        this._log.debug('nouvel essai LLM', { provider: provider.name, cause: err.kind, status: err.status, attempt, delayMs: delay });
+        try {
+          await sleep(this._clock, delay, signal);
+        } catch (e2) {
+          throw withAttempts(asLlmError(e2), attempt);
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {LlmError} err
+   * @param {number} attempt attempts made so far (≥ 1)
+   * @returns {number|null} delay before the next attempt, or null to give up
+   */
+  _retryDelay(err, attempt) {
+    const backoff = () => Math.round(BACKOFF_BASE_MS * 2 ** (attempt - 1) * (0.75 + 0.5 * this._rng.u()));
+    const honour = () => {
+      const ra = /** @type {number} */ (err.retryAfterMs);
+      return ra > MAX_RETRY_AFTER_MS ? null : ra + Math.round(250 * this._rng.u());
+    };
+    if (err.kind === 'rate_limit') {
+      if (attempt > this._cfg.retries) return null;
+      return err.retryAfterMs !== null ? honour() : backoff();
+    }
+    if (RETRYABLE.has(err.kind)) {
+      if (attempt > Math.min(SERVER_RETRIES, this._cfg.retries)) return null;
+      return err.retryAfterMs !== null ? honour() : backoff();
+    }
+    return null;
+  }
+
+  /**
+   * @param {number} priority
+   * @param {CallKind} kind
+   * @returns {string|null} refusal reason
+   */
+  _budgetRefusal(priority, kind) {
+    if (kind === 'moderate') return null;
+    const { level } = this._budget.snapshot();
+    if (level >= 3) return 'budget LLM du jour dépassé (≥ 120 %) : LLM coupé';
+    if (level >= 2 && priority > 0 && kind === 'chat') return 'budget LLM du jour atteint (≥ 100 %) : priorité 0 seulement';
+    return null;
+  }
+
+  // ───────────────────────────── helpers ─────────────────────────────
+
+  /**
+   * Generation parameters filtered by the provider's capabilities (undefined = omitted, also from the cache key).
+   * @param {ChatOptions} o
+   * @param {ProviderCapabilities} caps
+   * @returns {ChatParams}
+   */
+  _chatParams(o, caps) {
+    if (!Array.isArray(o.messages) || o.messages.length === 0) throw new LlmError('bad_request', 'chat sans messages');
+    const n = o.n !== undefined && o.n > 1 && caps.n ? o.n : undefined;
+    const keepFormat = o.responseFormat === undefined || o.responseFormat === 'text' || caps.jsonObject;
+    return {
+      messages: o.messages.map((m) => ({ role: m.role, content: m.content })),
+      temperature: o.temperature,
+      topP: o.topP,
+      maxTokens: o.maxTokens,
+      n,
+      stop: o.stop === undefined ? undefined : Array.isArray(o.stop) ? [...o.stop] : [/** @type {string} */ (o.stop)],
+      seed: caps.seed ? o.seed : undefined,
+      presencePenalty: caps.penalties ? o.presencePenalty : undefined,
+      frequencyPenalty: caps.penalties ? o.frequencyPenalty : undefined,
+      responseFormat: keepFormat ? o.responseFormat : undefined,
+    };
+  }
+
+  /** @param {string} name @returns {LlmRoute} */
+  _route(name) {
+    const routes = /** @type {Record<string, LlmRoute|null|undefined>} */ (this._cfg.routes);
+    const r = Object.hasOwn(routes, name) ? routes[name] : undefined;
+    if (r) return r;
+    if (r === null && name === 'replyAddressed') return this._cfg.routes.reply;
+    throw new LlmError('config', `route LLM inconnue : ${name}`);
+  }
+
+  /** @param {string} name @returns {Provider} */
+  _provider(name) {
+    let p = this._providers.get(name);
+    if (!p) {
+      const pcfg = Object.hasOwn(this._cfg.providers, name) ? this._cfg.providers[name] : undefined;
+      if (!pcfg) throw new LlmError('config', `fournisseur LLM inconnu : ${name}`);
+      p = createProvider(name, pcfg, { apiKey: this._secrets?.llmKey(name) ?? null, fetchImpl: this._fetch });
+      this._providers.set(name, p);
+    }
+    return p;
+  }
+
+  /** @param {string} name */
+  _breaker(name) {
+    let b = this._breakers.get(name);
+    if (!b) {
+      b = new Breaker({ failures: this._cfg.breaker.failures, openMs: this._cfg.breaker.openMs, clock: this._clock });
+      this._breakers.set(name, b);
+    }
+    return b;
+  }
+
+  /**
+   * @param {Provider} provider
+   * @param {string} model
+   * @param {TokenUsage} usage
+   */
+  _cost(provider, model, usage) {
+    const { price, known } = priceFor(this._cfg.prices, model);
+    if (!known) {
+      if (provider.type === 'stub') return 0;
+      if (!this._unpricedWarned.has(model)) {
+        this._unpricedWarned.add(model);
+        this._log.warn('modèle sans prix dans llm.prices : coût compté au prix le plus élevé', { model });
+      }
+    }
+    return usdFor(price, usage);
+  }
+
+  /** @param {string} model */
+  _isBlocked(model) {
+    const until = this._blocked.get(model);
+    return until !== undefined && this._clock.now() < until;
+  }
+
+  /** @param {string} model @param {string} fallback @param {string} route @param {LlmError} err */
+  _block(model, fallback, route, err) {
+    this._blocked.set(model, this._clock.now() + this._cfg.fallbackRetryMs);
+    const cause = err.kind === 'tier' ? '403 tier_not_allowed' : '429 quota nul';
+    const fields = { route, model, fallback, cause, retryInMin: Math.round(this._cfg.fallbackRetryMs / 60_000) };
+    if (this._tierWarned.has(model)) {
+      this._log.debug('modèle toujours refusé par l’abonnement : repli', fields);
+    } else {
+      this._tierWarned.add(model);
+      this._log.warn(`modèle refusé par l’abonnement (${cause}) : repli automatique`, fields);
+    }
+  }
+
+  /** @param {string} model @param {string} route */
+  _unblock(model, route) {
+    if (!this._blocked.has(model)) return;
+    this._blocked.delete(model);
+    this._tierWarned.delete(model);
+    this._log.info('modèle de nouveau autorisé : fin du repli', { route, model });
+  }
+
+  /**
+   * Cache lookup; a broken cache (locked or corrupt file) is a miss, never a failed call.
+   * @param {string} key
+   */
+  _cacheGet(key) {
+    try {
+      return this._cache?.get(key);
+    } catch (e) {
+      this._cacheFailed('lecture', e);
+      return undefined;
+    }
+  }
+
+  /**
+   * Records an answer; a failed write must not lose an answer that was already paid for.
+   * @param {string} key @param {unknown} value @param {{ kind: string, model: string }} meta
+   */
+  _cacheSet(key, value, meta) {
+    try {
+      this._cache?.set(key, value, meta);
+    } catch (e) {
+      this._cacheFailed('écriture', e);
+    }
+  }
+
+  /**
+   * Name and code only: a JSON.parse error message quotes the cached text.
+   * @param {string} op @param {unknown} e
+   */
+  _cacheFailed(op, e) {
+    const err = /** @type {{ name?: unknown, code?: unknown }} */ (e ?? {});
+    this._log.warn(`cache LLM en échec (${op})`, { cause: String(err.name ?? 'Error'), code: err.code === undefined ? undefined : String(err.code) });
+  }
+
+  /** @param {UsageRecord} rec */
+  _record(rec) {
+    if (!this._onUsage) return;
+    try {
+      this._onUsage(rec);
+    } catch (e) {
+      this._log.warn('journal d’usage LLM en échec', { error: e });
+    }
+  }
+
+  /**
+   * @param {LlmError} err
+   * @param {{ kind: CallKind, purpose: string, route: string, model: string, promptHash: string }} f
+   */
+  _logFailure(err, f) {
+    const fields = { ...f, cause: err.kind, status: err.status, type: err.type, code: err.code, attempts: err.attempts };
+    if (err.kind === 'budget' || err.kind === 'breaker_open' || err.kind === 'aborted' || err.kind === 'cache_miss') {
+      this._log.debug('appel LLM non effectué', fields);
+    } else {
+      this._log.warn('appel LLM en échec', fields);
+    }
+  }
+
+  /** @param {BudgetLevelEvent} ev */
+  _announceLevel(ev) {
+    const fields = { ...ev, usdToday: Math.round(ev.usdToday * 1e4) / 1e4 };
+    if (ev.level > ev.prev) this._log.warn('palier de budget LLM franchi', fields);
+    else this._log.info('palier de budget LLM abaissé', fields);
+    try {
+      this._onBudgetLevel?.(ev);
+    } catch (e) {
+      this._log.warn('annonce du palier de budget en échec', { error: e });
+    }
+  }
+}
+
+/** @param {TokenUsage|undefined} u */
+function tokenFields(u) {
+  return { inTok: u?.in ?? 0, outTok: u?.out ?? 0, cachedTok: u?.cached ?? 0 };
+}
+
+module.exports = { LlmClient, LlmError, isTruncated, PURPOSE_PRIORITY, MAX_RETRY_AFTER_MS, priorityOf };

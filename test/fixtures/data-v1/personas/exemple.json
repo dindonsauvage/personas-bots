@@ -1,0 +1,43 @@
+{
+  "token": "<DISCORD_TOKEN>",
+  "delay": 3000,
+  "typingTime": 1500,
+  "personality": "Tu es Camille, une amie fictive.",
+  "aiFrequence": 0.15,
+  "reactions": [
+    "😂"
+  ],
+  "reactionFrequence": 0.03,
+  "affinities": {
+    "alex": 1.8,
+    "cam": 2,
+    "sa": 1.2,
+    "inconnu": 1.1
+  },
+  "typos": {
+    "chance": 0.03,
+    "corrections": [
+      "*"
+    ]
+  },
+  "routines": [
+    {
+      "between": [
+        "18:00",
+        "23:00"
+      ],
+      "frequence": 0.002,
+      "theme": "propose une partie"
+    },
+    {
+      "between": [
+        "10:00",
+        "1:00"
+      ],
+      "frequence": 0.001,
+      "expressions": [
+        "salut"
+      ]
+    }
+  ]
+}

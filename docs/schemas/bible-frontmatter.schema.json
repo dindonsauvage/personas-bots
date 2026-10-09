@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/BibleFrontmatter",
+  "$defs": {
+    "BibleFrontmatter": {
+      "type": "object",
+      "properties": {
+        "personaId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "personId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]*$"
+        },
+        "firstName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pronoun": {
+          "type": "string",
+          "enum": [
+            "il",
+            "elle"
+          ]
+        },
+        "writtenFrom": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "personaId",
+        "personId",
+        "firstName",
+        "pronoun",
+        "writtenFrom"
+      ],
+      "additionalProperties": false,
+      "title": "data/bibles/<personaId>.md front matter (§20)"
+    }
+  }
+}

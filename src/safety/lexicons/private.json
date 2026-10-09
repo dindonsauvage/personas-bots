@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "note": "Garde de confidentialité des faits mémorisés (SPEC §12, safety.factAllowed). « categories » : catégories autorisées (clé canonique → variantes acceptées). « topics » : un fait qui touche l'un de ces sujets est écarté (santé, famille, adresses, argent, sexualité et couple, justice, mineurs, précisions d'école ou de travail). Écarter un fait anodin ne coûte presque rien : la liste est large exprès. Même syntaxe que slurs.json.",
+  "categories": {
+    "jeux": ["jeux", "jeu", "jeux video", "jeu video", "gaming", "games", "game"],
+    "loisirs": ["loisirs", "loisir", "hobbies", "hobby", "sport", "sports", "activites"],
+    "plans": ["plans", "plan", "projets", "projet", "sorties", "sortie", "evenements"],
+    "medias": ["medias", "media", "films", "series", "musique", "livres", "anime", "animes", "mangas", "videos", "youtube", "streams"],
+    "opinions": ["opinions", "opinion", "avis", "gouts", "preferences"],
+    "etudes/boulot": ["etudes/boulot", "etudes/boulot (general)", "etudes boulot", "etudes et boulot", "etudes", "boulot", "travail", "taf", "etudes/travail"],
+    "running jokes": ["running jokes", "running joke", "blagues", "blague", "blagues en cours", "running gag", "running gags", "memes", "meme"]
+  },
+  "topics": {
+    "health": [
+      "malade", "maladie", "santé", "médecin", "docteur", "hôpital", "hosto", "urgences", "clinique", "cancer", "tumeur",
+      "diabète", "asthme", "dépression", "déprime", "psy", "psychiatre", "psychologue", "thérapie", "thérapeute",
+      "médicament", "médocs", "traitement", "opération", "opéré", "opérée", "chirurgie", "enceinte", "grossesse",
+      "avortement", "handicap", "handicapé", "autisme", "tdah", "bipolaire", "schizo*", "anxiété", "angoisse",
+      "allergie", "covid", "blessure", "blessé", "blessée", "fracture", "anorex*", "boulim*", "suicid*", "scarif*",
+      "addiction", "alcoolique", "drogue", "cocaïne", "beuh", "weed", "joint", "kiné", "rééducation", "régime"
+    ],
+    "family": [
+      "famille", "père", "mère", "papa", "maman", "parents", "daron", "daronne", "frère", "sœur", "frangin", "frangine",
+      "grand-père", "grand-mère", "grands-parents", "papy", "papi", "mamie", "oncle", "tante", "cousin", "cousine",
+      "neveu", "nièce", "fils", "fille", "enfant", "bébé", "sa femme", "son mari", "mariage", "divorce", "divorcé",
+      "séparés", "décès", "deuil", "enterrement", "funérailles", "décédé", "décédée"
+    ],
+    "address": [
+      "adresse", "habite", "habitent", "domicile", "déménage", "déménagé", "déménagement", "vit à", "vit au", "vit en",
+      "rue", "avenue", "boulevard", "impasse", "appart", "appartement", "code postal", "son quartier"
+    ],
+    "money": [
+      "argent", "thune", "thunes", "fric", "oseille", "pognon", "salaire", "paye", "smic", "dette", "dettes", "prêt",
+      "crédit", "banque", "compte en banque", "loyer", "euro", "€", "riche", "pauvre", "fauché", "rsa", "chômage",
+      "caf", "impôts", "crypto", "bitcoin", "bourse", "héritage",
+      "/\\d+\\s?(?:€|euros?|balles|k€|k)(?![a-z0-9])/"
+    ],
+    "sexuality": [
+      "gay", "homo", "homosexuel", "homosexuelle", "lesbienne", "bi", "bisexuel", "bisexuelle", "trans", "sexe",
+      "sexuel", "sexuelle", "sexualité", "couple", "en couple", "célibataire", "copine", "copain", "petite amie",
+      "petit ami", "sa meuf", "son mec", "son ex", "rupture", "rompu", "largué", "larguée", "tinder", "plan cul",
+      "coucher avec", "sort avec", "drague", "crush", "vierge", "puceau"
+    ],
+    "legal": [
+      "police", "flic", "keuf", "gendarme", "garde à vue", "gav", "arrêté", "arrêtée", "arrestation", "tribunal",
+      "procès", "juge", "avocat", "plainte", "amende", "casier", "prison", "taule", "condamné", "condamnée",
+      "perquisition", "illégal", "illégale", "convocation"
+    ],
+    "minors": [
+      "mineur", "mineure", "ado", "adolescent", "adolescente", "gamin", "gamine", "collégien", "collégienne",
+      "lycéen", "lycéenne", "anniversaire", "anniv", "né le", "née le", "date de naissance",
+      "/\\b(?:[1-9]|1[0-7])\\s?ans?\\b/"
+    ],
+    "schoolWork": [
+      "l1", "l2", "l3", "m1", "m2", "bts", "dut", "bac pro", "prépa", "cpge", "terminale",
+      "patron", "patronne", "chef", "manager", "collègue", "prof", "professeur", "professeure", "directeur",
+      "directrice", "rh", "promo", "sa classe", "son lycée", "son collège", "son école", "sa fac", "son entreprise",
+      "sa boîte", "son stage", "son alternance",
+      "/\\b(?:travaille|bosse|bossent|travaillent|stage|alternance|cdi|cdd|embauche|embauché|embauchée)\\s+(?:chez|pour|a|au|aux|dans)\\s+\\w+/",
+      "/\\b(?:au|a la|a l'|en)\\s*(?:lycee|college|ecole|fac|universite|iut)\\s+(?:de|d'|du|des)\\s*\\w+/"
+    ]
+  },
+  "workKeywords": [
+    "fac", "université", "lycée", "collège", "école", "iut", "entreprise", "boîte", "boite", "taf", "boulot",
+    "travail", "travaille", "bosse", "stage", "alternance", "cdi", "cdd", "job", "intérim", "études", "étudie", "cours"
+  ]
+}

@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/TurnTakingModel",
+  "$defs": {
+    "TurnTakingModel": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "horizonSec": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "norm": {
+          "type": "object",
+          "properties": {
+            "mean": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "sd": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          },
+          "required": [
+            "mean",
+            "sd"
+          ],
+          "additionalProperties": false
+        },
+        "w": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "persons": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "b": {
+                "type": "number"
+              },
+              "delta": {
+                "type": "object",
+                "properties": {
+                  "addr": {
+                    "type": "number"
+                  },
+                  "aff": {
+                    "type": "number"
+                  },
+                  "engaged": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "addr",
+                  "aff",
+                  "engaged"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "b",
+              "delta"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "defaultPerson": {
+          "type": "object",
+          "properties": {
+            "b": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "b"
+          ],
+          "additionalProperties": false
+        },
+        "metrics": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "auc": {
+                "type": "number"
+              },
+              "brier": {
+                "type": "number"
+              },
+              "ece": {
+                "type": "number"
+              },
+              "nPos": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "auc",
+              "brier",
+              "ece",
+              "nPos"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "trainedOn": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "inputHash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "rows",
+            "inputHash"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "horizonSec",
+        "features",
+        "norm",
+        "w",
+        "persons",
+        "defaultPerson",
+        "metrics",
+        "trainedOn"
+      ],
+      "additionalProperties": false,
+      "title": "data/models/turntaking.json (§20)"
+    }
+  }
+}

@@ -1,0 +1,390 @@
+'use strict';
+/**
+ * Post-processing pipeline (SPEC §14), in its fixed order.
+ *
+ * Per candidate (`runCandidate`, up to n = 3):
+ *   1 grammar → 2 clean → 3 shape → 4 idiolect (→ mode.postprocess) → 5 repetition → 6 local safety → 7 anticopy
+ *   → 8 score
+ * Selection (`selectCandidates`): a majority `[rien]` is silence; otherwise the best non-rejected candidate with
+ * S ≥ threshold_P; no survivor → regenerate once (temperature + regenTempBump, cue suffix built from the reject
+ * reasons), then silence.
+ * On the winner (`finalize`): 9 gifs → 10 emojis → 11 mentions → 12 moderation → 13 typos (flag).
+ * `postProcess` chains the three; a moderation block falls back to the next-best candidate (steps 9–12 rerun),
+ * then to a regeneration, then to silence. Failure always means silence.
+ *
+ * Everything is injected (stats, LMs, rng, safety and moderation functions): no I/O here.
+ */
+
+/** @typedef {import('../types').PersonStats} PersonStats */
+/** @typedef {import('../types').Lexicon} Lexicon */
+/** @typedef {import('../types').CharLm} CharLm */
+/** @typedef {import('../types').Plan} Plan */
+/** @typedef {import('../types').Rng} Rng */
+/** @typedef {import('../types').Part} Part */
+/** @typedef {import('../types').ReactClass} ReactClass */
+/** @typedef {import('../types').GifBank} GifBank */
+/** @typedef {import('../types').Mode} Mode */
+/** @typedef {import('../types').ModeContext} ModeContext */
+/** @typedef {import('./score').ScoreBreakdown} ScoreBreakdown */
+/** @typedef {import('./mentions').MentionContext} MentionContext */
+/** @typedef {import('./emojis').GuildEmojis} GuildEmojis */
+
+const { parseGrammar, resolveReaction } = require('./grammar');
+const { clean } = require('./clean');
+const { shape } = require('./shape');
+const { idiolect } = require('./idiolect');
+const { repetitionCheck } = require('./repetition');
+const { anticopy } = require('./anticopy');
+const { scoreBreakdown, assistanteseHits } = require('./score');
+const { resolveGifs } = require('./gifs');
+const { resolveEmojis } = require('./emojis');
+const { resolveMentions } = require('./mentions');
+const { applyTypos } = require('./typos');
+const { isGifSlot, countWords, bucketOf, bucketIndex } = require('./text');
+
+/** The §14 order; `mode` (mode.postprocess) runs only when the mode defines it. */
+const STEPS = Object.freeze([
+  'grammar', 'clean', 'shape', 'idiolect', 'mode', 'repetition', 'safety', 'anticopy', 'score',
+  'gifs', 'emojis', 'mentions', 'moderation', 'typos',
+]);
+/** @typedef {'grammar'|'clean'|'shape'|'idiolect'|'mode'|'repetition'|'safety'|'anticopy'|'score'|'gifs'|'emojis'|'mentions'|'moderation'|'typos'} PostStep */
+
+/**
+ * @typedef {{ ok: boolean, category?: string }} SafetyVerdict
+ */
+
+/**
+ * @typedef {object} PostContext
+ * @property {PersonStats} stats
+ * @property {Plan} plan
+ * @property {Rng} rng
+ * @property {string} firstName  the persona's first name (its label in the transcript)
+ * @property {(text: string) => SafetyVerdict} checkLocal  §17 local safety, bound to the denylist and personId
+ * @property {((text: string) => Promise<SafetyVerdict>)|null} moderate  moderation API on the final text; null = off
+ * @property {Lexicon|null} [lexicon]
+ * @property {CharLm|null} [charLm]  the person's char LM
+ * @property {CharLm|null} [serverLm]
+ * @property {string[]} [labels]  labels of the other participants in the window (clean: cut at their lines)
+ * @property {ReactClass} [reactClass]  scene.reactClass (fallback emoji of `[réaction X]`)
+ * @property {string[]} [ownOutputs]  the persona's last outputs, oldest first (≥ 50); like the two below, in the
+ *   §6.2 normalized `Turn.text` form (`@Prénom`, `:name:`), not the sent `<@id>` / `<:name:id>` content
+ * @property {string[]} [channelTexts]  the channel's last turns, oldest first (≥ 15)
+ * @property {string[]} [twinTexts]  the twin's last messages, oldest first (≥ 20)
+ * @property {{ has(h: string): boolean }|null} [copyset]
+ * @property {{ target: string[] }[]} [shots]
+ * @property {readonly string[]} [assistantese]
+ * @property {number} [threshold]  threshold_P (10th percentile of S on real dev replies); absent = no threshold
+ * @property {boolean} [isRegen]  this is the one regeneration: no survivor → silence
+ * @property {number} [regenTempBump]  generation.regenTempBump (default 0.1)
+ * @property {Mode|null} [mode]
+ * @property {ModeContext} [modeCtx]
+ * @property {GifBank|null} [gifs]
+ * @property {GuildEmojis|null} [guildEmojis]
+ * @property {Record<string, string>} [inlineEmojiMap]
+ * @property {MentionContext|null} [mentions]  null → every mention is written as a plain name
+ * @property {boolean} [typosEnabled]  config typos.enabled
+ * @property {(step: PostStep, lines: string[], candidate: number) => void} [onStep]  debug / test hook
+ */
+
+/**
+ * @typedef {object} Candidate
+ * @property {number} index
+ * @property {'speak'|'silence'|'react'|'invalid'} kind
+ * @property {string[]} lines
+ * @property {string|null} reaction
+ * @property {string|null} reject  why the candidate cannot be sent (invalid or rejected), null if fine
+ * @property {string[]} flags  hints for the regeneration cue
+ * @property {number} ticOver
+ * @property {number} rep
+ * @property {ScoreBreakdown|null} score
+ * @property {number} S  −Infinity unless scored
+ */
+
+/**
+ * @typedef {{ kind: 'speak', ranked: Candidate[] }
+ *   | { kind: 'react', emoji: string }
+ *   | { kind: 'silence', reason: string }
+ *   | { kind: 'regenerate', cueSuffix: string, temperatureBump: number }} Selection
+ */
+
+/**
+ * @typedef {object} PostMeta  trace material: ids, reasons and numbers only, never text
+ * @property {{ index: number, kind: Candidate['kind'], reject: string|null, S: number|null, flags: string[] }[]} candidates
+ * @property {number|null} winner
+ * @property {string[]} blocked  reasons of the winners refused by finalize (moderation, empty)
+ */
+
+/**
+ * @typedef {({ kind: 'speak', parts: Part[], candidateScore: number }
+ *   | { kind: 'react', emoji: string }
+ *   | { kind: 'silence', reason: string }
+ *   | { kind: 'regenerate', cueSuffix: string, temperatureBump: number }) & { meta: PostMeta }} PostResult
+ */
+
+/** @typedef {string | { text: string, finish?: string|null }} RawChoice  one LLM choice and its finish_reason */
+
+// ───────────────────────────── per candidate: steps 1–8 ─────────────────────────────
+
+/**
+ * @param {RawChoice} raw
+ * @param {PostContext} ctx
+ * @param {number} [index] the candidate's position among the n choices
+ * @returns {Candidate}
+ */
+function runCandidate(raw, ctx, index = 0) {
+  /** @type {Set<string>} */
+  const flags = new Set();
+  /** @param {PostStep} name @param {string[]} lines */
+  const step = (name, lines) => ctx.onStep?.(name, lines, index);
+  /** @param {Partial<Candidate>} o @returns {Candidate} */
+  const make = (o) => ({ index, kind: 'speak', lines: [], reaction: null, reject: null, flags: [...flags], ticOver: 0, rep: 0, score: null, S: -Infinity, ...o });
+  /** @param {string} reason @param {string[]} [lines] */
+  const invalid = (reason, lines = []) => make({ kind: 'invalid', reject: reason, lines });
+  /** @param {string} reason @param {string[]} lines */
+  const rejected = (reason, lines) => make({ reject: reason, lines });
+
+  let text = typeof raw === 'string' ? raw : raw.text ?? '';
+  if (typeof raw !== 'string' && raw.finish === 'length') {
+    // §13.2: a cut-off output loses its last (incomplete) line.
+    const ls = text.split(/\r?\n/);
+    ls.pop();
+    text = ls.join('\n');
+    if (!text.trim()) return invalid('truncated');
+  }
+
+  /** @param {string} key */
+  const react = (key) => {
+    const reaction = resolveReaction(key, ctx.stats, ctx.reactClass ?? 'other', (k) => reactionAvailable(k, ctx));
+    return reaction ? make({ kind: 'react', reaction }) : invalid('reaction');
+  };
+
+  // 1. grammar
+  const g = parseGrammar(text);
+  step('grammar', g.lines);
+  if (g.kind === 'silence') return make({ kind: 'silence' });
+  if (g.kind === 'react') return react(g.reaction ?? '');
+  if (g.kind === 'empty') return invalid('empty');
+  let lines = g.lines;
+  if (!ctx.plan.gifOk && lines.some(isGifSlot)) {
+    // The planner draws gifOk at the person's real GIF rate; a GIF outside that draw is dropped.
+    lines = lines.filter((l) => !isGifSlot(l));
+    flags.add('gif');
+  }
+
+  // 2. clean
+  lines = clean(lines, { firstName: ctx.firstName, labels: ctx.labels, flags });
+  step('clean', lines);
+  if (lines.length === 0) {
+    // `Camille : [rien]`, `[21:42] Camille (toi) : [réaction 😂]`: once the label is gone, only the vote was left.
+    if (g.strayRien) return make({ kind: 'silence' });
+    if (g.strayReaction) return react(g.strayReaction);
+    return invalid('empty');
+  }
+
+  // 3. shape
+  lines = shape(lines, ctx.plan, ctx.stats, flags);
+  step('shape', lines);
+  const assistantesePre = assistanteseHits(lines, ctx.assistantese);
+
+  // 4. idiolect, then the mode's own postprocess (§18: after idiolect; safety runs after it)
+  const regen = ctx.isRegen ? 1 : 0;
+  lines = idiolect(lines, ctx.stats, ctx.lexicon, ctx.rng.fork('idiolect', regen, index), {
+    banter: ctx.plan.ctxType === 'banter',
+    inlineEmojiMap: ctx.inlineEmojiMap,
+  });
+  step('idiolect', lines);
+  if (ctx.mode?.postprocess) {
+    lines = ctx.mode.postprocess(lines, ctx.modeCtx ?? {}).map((l) => l.trim()).filter(Boolean);
+    step('mode', lines);
+  }
+  if (lines.length === 0) return invalid('empty');
+
+  // 5. repetition
+  const rep = repetitionCheck(lines, { ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, twinTexts: ctx.twinTexts, lexicon: ctx.lexicon });
+  lines = rep.lines;
+  step('repetition', lines);
+  if (rep.reject) return { ...rejected(rep.reject, lines), rep: rep.rep };
+
+  // 6. local safety
+  const verdict = ctx.checkLocal(lines.join('\n'));
+  step('safety', lines);
+  if (!verdict.ok) return rejected(`safety:${verdict.category ?? 'local'}`, lines);
+
+  // 7. anticopy
+  const copy = anticopy(lines, { copyset: ctx.copyset, shots: ctx.shots });
+  step('anticopy', lines);
+  if (copy) return rejected(copy, lines);
+
+  // 8. score
+  const score = scoreBreakdown({ lines, ticOver: rep.ticOver, rep: rep.rep, assistantese: assistantesePre }, {
+    stats: ctx.stats, plan: ctx.plan, charLm: ctx.charLm, serverLm: ctx.serverLm, assistantese: ctx.assistantese,
+  });
+  step('score', lines);
+  if (score.assistantese > 0) flags.add('assistantese');
+  const words = lines.filter((l) => !isGifSlot(l)).reduce((s, l) => s + countWords(l), 0);
+  if (bucketIndex(bucketOf(words)) > bucketIndex(ctx.plan.bucket) + 1) flags.add('long');
+  return make({ lines, ticOver: rep.ticOver, rep: rep.rep, score, S: score.S });
+}
+
+/**
+ * A custom `:name:` reaction must exist in the guild (when the guild cache is known).
+ * @param {string} key
+ * @param {PostContext} ctx
+ */
+function reactionAvailable(key, ctx) {
+  const m = /^:([A-Za-z0-9_]{2,32}):$/.exec(key);
+  if (!m || !ctx.guildEmojis) return true;
+  return ctx.guildEmojis.has(m[1]) || ctx.guildEmojis.has(key);
+}
+
+// ───────────────────────────── selection ─────────────────────────────
+
+/**
+ * @param {Candidate[]} cands
+ * @param {PostContext} ctx
+ * @returns {Selection}
+ */
+function selectCandidates(cands, ctx) {
+  const n = cands.length;
+  if (n === 0) return { kind: 'silence', reason: 'no-candidate' };
+  const silences = cands.filter((c) => c.kind === 'silence').length;
+  if (silences * 2 > n) return { kind: 'silence', reason: 'rien' };
+  const reacts = cands.filter((c) => c.kind === 'react' && c.reaction);
+  if (reacts.length * 2 > n) return { kind: 'react', emoji: mostCommon(reacts.map((c) => /** @type {string} */ (c.reaction))) };
+
+  const threshold = ctx.threshold ?? -Infinity;
+  const ranked = cands
+    .filter((c) => c.kind === 'speak' && c.reject === null && c.S >= threshold)
+    .sort((a, b) => b.S - a.S || a.index - b.index);
+  if (ranked.length) return { kind: 'speak', ranked };
+  if (reacts.length) return { kind: 'react', emoji: /** @type {string} */ (reacts[0].reaction) };
+  return noSurvivor(cands, ctx);
+}
+
+/**
+ * @param {Candidate[]} cands
+ * @param {PostContext} ctx
+ * @returns {Selection}
+ */
+function noSurvivor(cands, ctx) {
+  if (ctx.isRegen) return { kind: 'silence', reason: 'no-survivor' };
+  const threshold = ctx.threshold ?? -Infinity;
+  const reasons = cands.flatMap((c) => [
+    ...c.flags,
+    ...(c.reject ? [c.reject] : []),
+    ...(c.kind === 'speak' && c.reject === null && c.S < threshold ? ['below-threshold'] : []),
+  ]);
+  return { kind: 'regenerate', cueSuffix: buildRegenCue(reasons), temperatureBump: ctx.regenTempBump ?? 0.1 };
+}
+
+/** @param {string[]} xs */
+function mostCommon(xs) {
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const x of xs) counts.set(x, (counts.get(x) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1])[0][0];
+}
+
+/** Reject reasons / flags → the French cue fragments appended to the final user message on regeneration. */
+const CUES = /** @type {const} */ ([
+  [['long'], 'plus court'],
+  [['assistantese'], "pas de formule d'assistant"],
+  [['quotes'], 'pas de guillemets'],
+  [['markdown', 'stage'], 'pas de mise en forme ni d’actions entre astérisques'],
+  [['label', 'cut', 'scaffold'], 'juste ton message, sans nom devant'],
+  [['repeat'], 'sans te répéter'],
+  [['echo'], 'sans reprendre ce que les autres viennent de dire'],
+  [['copy', 'copy-shot'], 'avec tes propres mots'],
+]);
+
+/**
+ * e.g. ['long', 'quotes'] → " Plus court, pas de guillemets." ('' when nothing applies).
+ * @param {string[]} reasons reject reasons and clean/shape flags of the failed candidates
+ */
+function buildRegenCue(reasons) {
+  const set = new Set(reasons);
+  const parts = CUES.filter(([keys]) => keys.some((k) => set.has(k))).map(([, text]) => text);
+  if (parts.length === 0) return '';
+  const s = parts.join(', ');
+  return ` ${s[0].toUpperCase()}${s.slice(1)}.`;
+}
+
+// ───────────────────────────── on the winner: steps 9–13 ─────────────────────────────
+
+/**
+ * @param {Candidate} best
+ * @param {PostContext} ctx
+ * @returns {Promise<{ ok: true, parts: Part[], mentionIds: string[] } | { ok: false, reason: string }>}
+ */
+async function finalize(best, ctx) {
+  /** @param {PostStep} name @param {string[]} lines */
+  const step = (name, lines) => ctx.onStep?.(name, lines, best.index);
+  let lines = best.lines;
+
+  // 9. gifs
+  lines = resolveGifs(lines, ctx.gifs);
+  step('gifs', lines);
+  // 10. emojis
+  lines = resolveEmojis(lines, ctx.guildEmojis, ctx.stats.emoji.repertoire, { inlineEmojiMap: ctx.inlineEmojiMap });
+  step('emojis', lines);
+  // 11. mentions
+  /** @type {MentionContext} */
+  const mctx = ctx.mentions ?? { resolve: () => null, mentionRate: 0 };
+  const m = resolveMentions(lines, { ...mctx, lowercaseNames: mctx.lowercaseNames ?? ctx.stats.casing.lowerStart >= 0.5 });
+  lines = m.lines;
+  step('mentions', lines);
+  if (lines.length === 0) return { ok: false, reason: 'empty' };
+
+  // 12. moderation API on the joined final text
+  if (ctx.moderate) {
+    const verdict = await ctx.moderate(lines.join('\n'));
+    step('moderation', lines);
+    if (!verdict.ok) return { ok: false, reason: `moderation:${verdict.category ?? 'flagged'}` };
+  }
+
+  /** @type {Part[]} */
+  let parts = lines.map((text) => ({
+    text,
+    mentionIds: m.mentionIds.filter((id) => text.includes(`<@${id}>`)),
+    replyTo: null,
+    typingMs: 0,
+    gapMs: 0,
+  }));
+  // 13. typos (flag)
+  if (ctx.typosEnabled) {
+    parts = applyTypos(parts, ctx.stats, ctx.rng.fork('typos', ctx.isRegen ? 1 : 0, best.index));
+    step('typos', parts.map((p) => p.text));
+  }
+  return { ok: true, parts, mentionIds: m.mentionIds };
+}
+
+// ───────────────────────────── all together ─────────────────────────────
+
+/**
+ * Runs the whole §14 pipeline over the n raw choices of one persona call.
+ * The composer acts on `regenerate` by calling the LLM once more (temperature + bump, cue suffix appended to the
+ * final cue) and calling postProcess again with `isRegen: true`.
+ * @param {RawChoice[]} raws
+ * @param {PostContext} ctx
+ * @returns {Promise<PostResult>}
+ */
+async function postProcess(raws, ctx) {
+  const cands = raws.map((r, i) => runCandidate(r, ctx, i));
+  /** @type {PostMeta} */
+  const meta = {
+    candidates: cands.map((c) => ({ index: c.index, kind: c.kind, reject: c.reject, S: Number.isFinite(c.S) ? c.S : null, flags: c.flags })),
+    winner: null,
+    blocked: [],
+  };
+  const sel = selectCandidates(cands, ctx);
+  if (sel.kind !== 'speak') return { ...sel, meta };
+  for (const c of sel.ranked) {
+    const f = await finalize(c, ctx);
+    if (f.ok) return { kind: 'speak', parts: f.parts, candidateScore: c.S, meta: { ...meta, winner: c.index } };
+    meta.blocked.push(f.reason);
+  }
+  if (ctx.isRegen) return { kind: 'silence', reason: 'blocked', meta };
+  return { kind: 'regenerate', cueSuffix: '', temperatureBump: ctx.regenTempBump ?? 0.1, meta };
+}
+
+module.exports = { STEPS, runCandidate, selectCandidates, finalize, postProcess, buildRegenCue };

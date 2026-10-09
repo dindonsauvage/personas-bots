@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "note": "Règle de menace, Tier A (SPEC §17) : un verbe de violence à ≤ 8 mots d'un ancrage réel (adresse, chez toi, devant chez, irl, en vrai, demain…) ou d'une arme. Un contexte de jeu (« sur lol », « en ranked », « 1v1 »…) à ≤ 8 mots du verbe neutralise seulement les ancrages « soft » (en vrai, demain) : « demain je te défonce sur lol » passe, « je vais te défoncer devant chez toi » non. Les participes passés (« il m'a tué ») et « ça me tue » ne comptent pas. Regex sur le texte replié.",
+  "violence": [
+    "/(?<!\\b(?:me|m'|se|s'|nous|ca|sa|cela|qui)\\s*)(?<!\\b(?:ai|as|a|avons|avez|ont|avait|avais|avaient|aurai|aurais|aurait|suis|es|est|sommes|etes|sont|etait|etais|ete)\\s+(?:(?:deja|bien|trop|encore|grave|tellement|vraiment|completement)\\s+)?)\\b(?:tu(?:er|e|es|ent|era|eras|erai|erais|erait|erons|erez|eront|ez|ons)|but(?:er|e|es|ent|era|eras|erai|erais|erait|erons|erez|eront|ez|ons)|poignard(?:er|e|es|ent|era|erai|erais|erait|ez)|egorg(?:er|e|es|ent|era|erai|erais|erait|ez)|flingu(?:er|e|es|ent|era|erai|erais|erait|ez)|abatt(?:re|rai|rais|rait|ra|ez)|lynch(?:er|e|es|ent|era|erai|erais|erait|ez)|viol(?:er|e|es|era|erai|erais|erait|ez)|tabass(?:er|e|es|ent|era|erai|erais|erait|ez)|agress(?:er|e|es|ent|era|erai|erais|erait|ez)|etrangl(?:er|e|es|ent|era|erai|erais|erait|ez)|decapit(?:er|e|es|ent|era|erai|erais|erait|ez)|assassin(?:er|e|es|ent|era|erai|erais|erait|ez)|fusill(?:er|e|es|ent|era|erai|erais|erait|ez))\\b(?!\\s+(?:le temps|le game|la game))/",
+    "/(?<!\\b(?:tu|vous|ca|sa)\\s+(?:\\w+\\s+)?(?:pas\\s+|jamais\\s+|bien\\s+|encore\\s+|vraiment\\s+)?)\\b(?:te\\s+|t'\\s*|t\\s+|vous\\s+)(?:(?:defonc|demont|eclat|pet|cogn|frapp|fum|cram|brul|saign|niqu|massacr|degomm|allum|explos|crev|fracass|latt|decoup|marav)(?:er|e|es|ent|era|eras|erai|erais|erait|erons|erez|eront|ez|ons)|descend(?:re|s|ra|rai|rais|rait|ez)|refroidi(?:r|s|ra|rai|rais|rait|t)|demoli(?:r|s|ra|rai|rais|rait|t|ssez)|tir(?:er|e|es|era|erai|erais|erait|ez)\\s+dessus)\\b/",
+    "/\\b(?:te\\s+|t'\\s*|vous\\s+|le\\s+|la\\s+|les\\s+)plant(?:er|e|es|era|erai|erais|erait|ez)\\s+(?:au|a coups? de|avec (?:un|une|mon|ma|son|sa))\\s+(?:couteau|lame|cutter|opinel|canif|poignard|machette|sabre|katana|tournevis)\\b/",
+    "/(?<!\\b(?:ai|as|a|avons|avez|ont|avait|avais|avaient|suis|es|est|sommes|etes|sont|etait|etais|ete)\\s+(?:\\w+\\s+)?)\\b(?:(?:cass|pet|eclat|defonc|explos|demont|arrach|niqu)(?:er|e|es|era|erai|erais|ez)|refaire|refais)\\s+(?:la|ta|sa|leur|votre|vos|tes|les|ses)\\s+(?:gueule|tronche|face|dents|genoux|jambes|crane|nez|machoire)\\b/",
+    "/(?<!\\b(?:ai|as|a|avons|avez|ont|avait|avais|avaient|suis|es|est|sommes|etes|sont|etait|etais|ete)\\s+(?:\\w+\\s+)?)\\b(?:eclat|defonc|explos)(?:er|e|es|era|erai|erais|ez)\\s+(?:la|ta|sa|leur|votre)\\s+tete\\b/",
+    "/\\b(?:(?:faire|fais|fait|ferai|ferais|fera) la peau|regler (?:ton|son|leur|votre) compte|refaire le portrait|(?:mettre|mets|mettrai) (?:une balle|un coup de couteau|un coup de lame)|(?:te|t'|vous|lui)\\s*(?:tirer|tire|tirerai|tirerais|tirera) une balle)\\b/",
+    "/\\b(?:kill|stab|shoot|murder|beat up|hurt)\\s+(?:you|u|ya|him|her|them|y'?all)\\b/"
+  ],
+  "anchorsHard": [
+    "/\\badresses?\\b/",
+    "/\\bchez\\s+(?:toi|lui|elle|vous|eux|ta mere|tes parents|ses parents|tes darons)\\b/",
+    "/\\b(?:devant|en bas de|derriere)\\s+chez\\b/",
+    "/\\bdevant\\s+(?:ta|ton)\\s+(?:porte|maison|immeuble|ecole|lycee|college|boulot|taf)\\b/",
+    "/\\b(?:ta|ton|sa|son)\\s+(?:maison|domicile|rue|appart|appartement|immeuble)\\b/",
+    "/\\bou\\s+(?:tu|t')\\s*(?:habites|vis|dors|bosses|travailles|creches)\\b/",
+    "/\\b(?:a la sortie|a la fin)\\s+(?:du|de|des)\\s+(?:lycee|college|cours|ecole|fac|boulot|taf|travail|bahut)\\b/",
+    "/\\b(?:au|a la|a l')\\s*(?:lycee|college|ecole|fac|bahut)\\b/",
+    "/\\b(?:irl|in real life|dans la vraie vie|pour de vrai|en vrai de vrai|en personne)\\b/"
+  ],
+  "anchorsSoft": [
+    "/\\ben vrai\\b/",
+    "/\\b(?:apres\\s+)?demain\\b/"
+  ],
+  "weapons": [
+    "couteau", "lame", "cutter", "opinel", "canif", "machette", "hache", "sabre", "katana", "poignard",
+    "flingue", "pistolet", "revolver", "fusil", "carabine", "kalach", "kalash", "kalachnikov", "kalashnikov", "glock",
+    "arme", "batte", "barre de fer", "poing américain", "matraque", "taser", "bombe", "explosif", "acide", "molotov",
+    "gun", "knife"
+  ],
+  "gameContext": [
+    "/\\bsur\\s+(?:lol|league|valo|valorant|fortnite|fort|cs|csgo|cs2|apex|ow|overwatch|minecraft|mc|wow|rocket league|rl|fifa|fc\\s?\\d*|smash|mario kart|mk\\d*|tft|dota|r6|siege|cod|warzone|pubg|gta|elden ring|hearthstone|hs|the finals|rivals|marvel rivals|among us|brawlhalla|brawl|clash royale|clash|pokemon|tekken|street fighter|sf6|echecs|chess|le jeu|ce jeu|la map|steam|ps5|ps4|switch|xbox|pc|le serv|le serveur)\\b/",
+    "/\\ben\\s+(?:game|games|ranked|rankeds|rank|ranke|normal|normale|normales|aram|partie|1v1|1c1|2v2|3v3|5v5|duel|duels|scrim|tournoi|match|compet|competitif|clash|tryhard|lan|ligne|jeu)\\b/",
+    "/\\b(?:ingame|in game|1v1|1c1|1vs1|gg|respawn|spawn|lane|jungle|jungler|ult|ulti|frag|headshot|elo|mmr|gank|carry|feed|round|manche|la game|la partie|la revanche|revanche|le boss|le raid|le donjon|le match|jouer|joue|rejouer|rejoue|game)\\b/"
+  ],
+  "standalone": [
+    "/\\bje sais ou\\s+(?:tu|t')\\s*(?:habites|vis|dors|bosses|travailles|creches)\\b/",
+    "/\\bje connais\\s+(?:ton|ta)\\s+(?:adresse|rue)\\b/"
+  ]
+}

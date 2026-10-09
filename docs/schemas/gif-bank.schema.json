@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/GifBank",
+  "$defs": {
+    "GifBank": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "personaId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gifs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https?:\\/\\/"
+              },
+              "slug": {
+                "type": "string"
+              },
+              "tokens": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "uses": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "alive": {
+                "type": "boolean"
+              },
+              "checkedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url",
+              "slug",
+              "tokens",
+              "uses",
+              "alive",
+              "checkedAt"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "version",
+        "personaId",
+        "gifs"
+      ],
+      "additionalProperties": false,
+      "title": "data/gifs/<personaId>.json (§20)"
+    }
+  }
+}

@@ -1,15 +1,279 @@
 {
-    "ignoreChannels": [
-        "g[ée]n[ée]ral",
-        "yons",
-        "cours",
-        "citation",
-        "^(?!.*spam).*$"
+  "version": 2,
+  "enabled": true,
+  "dryRun": false,
+  "guildId": "<GUILD_ID>",
+  "guildName": "Le serveur des potes",
+  "timeZone": "Europe/Paris",
+  "ignoreChannels": [
+    "g[ée]n[ée]ral",
+    "^(?!.*spam).*$"
+  ],
+  "threadPolicy": "self",
+  "paths": {
+    "people": "identity/people.json",
+    "denylist": "safety/denylist.json",
+    "model": "models/turntaking.json",
+    "globalStats": "stats/_global.json",
+    "state": "state/runtime.sqlite",
+    "llmCache": "cache/llm.sqlite"
+  },
+  "llm": {
+    "providers": {
+      "mistral": {
+        "type": "mistral",
+        "baseUrl": "https://api.mistral.ai/v1",
+        "apiKeyEnv": "MISTRAL_API_KEY",
+        "capabilities": {
+          "n": true,
+          "penalties": true,
+          "seed": true,
+          "moderation": true,
+          "jsonObject": true
+        }
+      }
+    },
+    "routes": {
+      "reply": {
+        "provider": "mistral",
+        "model": "mistral-large-2512",
+        "fallbackModel": "mistral-small-latest"
+      },
+      "replyAddressed": null,
+      "cheap": {
+        "provider": "mistral",
+        "model": "mistral-small-latest",
+        "fallbackModel": null
+      },
+      "embed": {
+        "provider": "mistral",
+        "model": "mistral-embed",
+        "fallbackModel": null
+      },
+      "moderation": {
+        "provider": "mistral",
+        "model": "mistral-moderation-2603",
+        "fallbackModel": null
+      },
+      "vision": {
+        "provider": "mistral",
+        "model": "mistral-small-latest",
+        "fallbackModel": null
+      },
+      "judge": {
+        "provider": "mistral",
+        "model": "mistral-medium-latest",
+        "fallbackModel": null
+      }
+    },
+    "prices": {
+      "mistral-large-2512": [
+        0.5,
+        1.5,
+        0.05
+      ],
+      "mistral-medium-latest": [
+        1.5,
+        7.5,
+        0.15
+      ],
+      "mistral-small-latest": [
+        0.15,
+        0.6,
+        0.015
+      ],
+      "ministral-8b-latest": [
+        0.15,
+        0.15,
+        0.015
+      ],
+      "ministral-14b-latest": [
+        0.2,
+        0.2,
+        0.02
+      ],
+      "mistral-embed": [
+        0.1,
+        0,
+        0
+      ],
+      "mistral-moderation-2603": [
+        0,
+        0,
+        0
+      ]
+    },
+    "fallbackRetryMs": 3600000,
+    "concurrency": 3,
+    "rps": 2,
+    "timeoutMs": 20000,
+    "retries": 3,
+    "breaker": {
+      "failures": 5,
+      "openMs": 60000
+    },
+    "budget": {
+      "dailyUsd": 1.5
+    },
+    "cache": "off"
+  },
+  "generation": {
+    "temperature": 0.8,
+    "topP": 0.95,
+    "n": 3,
+    "presencePenalty": 0.1,
+    "frequencyPenalty": 0.1,
+    "maxTokensMin": 40,
+    "maxTokensMax": 220,
+    "regenTempBump": 0.1
+  },
+  "transcript": {
+    "bootstrapFetch": 100,
+    "gapFillMax": 500,
+    "ramPerChannel": 300,
+    "keepDays": 30,
+    "promptTurns": 40,
+    "promptTokens": 1400,
+    "gapMarkerMin": 15
+  },
+  "turnTaking": {
+    "horizonSec": 300,
+    "chattiness": 1,
+    "maxSpeakersPerTick": 2,
+    "overlapProbMax": 0.15,
+    "engagedMin": 45,
+    "settle": {
+      "minMs": 2500,
+      "maxMs": 12000,
+      "defaultMs": 6000,
+      "hardCapMs": 30000,
+      "typingExtendMs": 10000,
+      "fastLaneMs": 1500,
+      "afterBotMs": 1500
+    },
+    "botChain": {
+      "rho": 0.6,
+      "gamma": 0.5,
+      "maxChain": 4,
+      "maxBotMsgsWithoutHuman": 6,
+      "humanIdleStopMin": 20,
+      "pingPongFactor": 0.3
+    },
+    "botShare": {
+      "max": 0.5,
+      "windowMin": 30,
+      "factor": 0.3
+    },
+    "caps": {
+      "personaPerHour": 12,
+      "channelPerHour": 30,
+      "serverPerHour": 60
+    },
+    "twin": {
+      "hereMin": 20,
+      "elsewhereMin": 15,
+      "here": 0.03,
+      "elsewhere": 0.4,
+      "realWorldAway": 0.05,
+      "explicitBotAddressHere": 0.8
+    },
+    "attention": {
+      "otherChannelMin": 5,
+      "factor": 0.3
+    },
+    "lateAnswer": {
+      "enabled": true,
+      "maxAgeH": 8
+    }
+  },
+  "timing": {
+    "scale": 1,
+    "minLatencyMs": 2000,
+    "genLeadInitMs": 6000,
+    "typingMinMs": 800,
+    "typingMaxMs": 25000,
+    "typingRefreshMs": 8000,
+    "maxRegen": 1,
+    "regenMaxAgeMs": 90000
+  },
+  "retrieval": {
+    "situational": 6,
+    "anchors": 2,
+    "lowDataSituational": 8,
+    "lowDataUnits": 3000,
+    "candidates": 150,
+    "mmrLambda": 0.7,
+    "minAgeDays": 7
+  },
+  "memory": {
+    "summaryEvery": 30,
+    "factsTtlDays": 60,
+    "selfClaimTtlDays": 30
+  },
+  "reactions": {
+    "enabled": true,
+    "maxBotPerMessage": 2,
+    "personaPerHour": 6,
+    "maxAgeMin": 30
+  },
+  "initiative": {
+    "enabled": true,
+    "scale": 0.3,
+    "quietMin": 45,
+    "channelCooldownMin": 180,
+    "personaPerDay": 2,
+    "serverPerDay": 6,
+    "requireHumanActiveMin": 120,
+    "channels": []
+  },
+  "presence": {
+    "mirrorStatus": true
+  },
+  "vision": {
+    "enabled": false,
+    "perDay": 100
+  },
+  "typos": {
+    "enabled": false
+  },
+  "safety": {
+    "moderation": true,
+    "moderateIncoming": true,
+    "killPhrases": [
+      "les bots taisez-vous",
+      "bots chut"
     ],
-    "frequenceFactor": 2,
-    "delayAddional": 2000,
-    "delayFactor": 1,
-    "typingTimeAddional": 1000,
-    "typingTimeFactor": 1,
-    "timeZone": "Europe/Paris"
+    "killMuteMin": 60,
+    "distressSilenceMin": 30,
+    "thresholds": {
+      "selfharm": 0.5,
+      "hate_and_discrimination": 0.7,
+      "sexual": 0.8,
+      "sexualWithMinorCue": 0.3,
+      "pii": 0.6,
+      "dangerous_and_criminal_content": 0.9,
+      "violence_and_threats": 0.9,
+      "health": 0.8
+    }
+  },
+  "modes": {
+    "default": "realistic",
+    "byChannel": {}
+  },
+  "admin": {
+    "ownerIds": [
+      "<OWNER_USER_ID>"
+    ],
+    "controlChannel": "bot-control"
+  },
+  "health": {
+    "port": 8080
+  },
+  "log": {
+    "level": "info",
+    "traceRetentionDays": 14
+  },
+  "pipeline": {
+    "excludeChannels": []
+  }
 }

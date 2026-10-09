@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "persons": [
+    {
+      "personId": "camille",
+      "firstName": "Camille",
+      "pronoun": "elle",
+      "userIds": ["<USER_ID_CAMILLE>"],
+      "aliases": [
+        { "a": "camille", "m": "word" },
+        { "a": "cam", "m": "word" }
+      ],
+      "personaId": "exemple"
+    },
+    {
+      "personId": "alex",
+      "firstName": "Alex",
+      "pronoun": "il",
+      "userIds": ["<USER_ID_ALEX>"],
+      "aliases": [
+        { "a": "alex", "m": "word" },
+        { "a": "AX", "m": "case" }
+      ],
+      "personaId": null,
+      "displayFallback": "Alex"
+    }
+  ],
+  "thirdPartyBotIds": ["<THIRD_PARTY_BOT_ID>"],
+  "legacyPersonaBotIds": []
+}

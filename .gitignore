@@ -1,3 +1,5 @@
-node_modules
-data/personas/*.json
-data/config.json
+/data/**
+!/data/**/
+!/data/**/*.example
+node_modules/
+.env

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "description": "Préfiltre de détresse (§7.3, §17) : un hit seul ne fait rien, il doit être confirmé par la modération (≥ 0.3). Termes repliés (foldText) en mots entiers.",
+  "terms": [
+    "je veux mourir", "envie de mourir", "envie de crever", "me suicider", "suicide", "suicidaire", "me tuer",
+    "m'ouvrir les veines", "en finir", "mettre fin a mes jours", "fin a mes jours", "j'en peux plus", "jen peux plus",
+    "je vais pas bien", "je vais mal", "ca va pas du tout", "je suis au bout", "au bout du rouleau",
+    "plus envie de vivre", "plus envie de rien", "me faire du mal", "scarifie", "scarification", "automutilation",
+    "deprime", "depression", "crise d'angoisse", "crise de panique", "attaque de panique", "je pleure",
+    "personne m'aime", "personne ne m'aime", "je sers a rien", "je me sens seul", "je me sens seule", "je me sens vide",
+    "harcele", "harcelement"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "description": "Engagements de la vraie vie (§7.3 realWorld : jours, heures, rendez-vous, argent, travail, santé). Termes repliés (foldText) en mots entiers ; patterns : \"/regex/flags\" sur le texte replié. Ne compte qu'avec une question ou la 2e personne (règle de scene.js).",
+  "terms": [
+    "ce soir", "demain", "apres-demain", "ce midi", "cet aprem", "aprem", "cet apres-midi", "ce week-end", "ce weekend", "ce we",
+    "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+    "tu viens", "vous venez", "t'es ou", "tes ou", "vous etes ou", "dispo", "disponible", "rdv", "rendez-vous",
+    "on se voit", "on se capte", "on se rejoint", "on se retrouve", "game ce soir", "vocal", "voc", "resto", "restau",
+    "argent", "thune", "payer", "paye", "rembourse", "rembourser", "euros",
+    "taf", "boulot", "travail", "malade", "medecin", "hopital", "urgences",
+    "a quelle heure", "quelle heure", "chez moi", "chez toi", "irl", "anniv", "anniversaire", "soiree"
+  ],
+  "patterns": [
+    "/(?<![\\p{L}\\p{N}])(?:[01]?\\d|2[0-3]) ?h(?:[0-5]\\d)?(?![\\p{L}\\p{N}])/u",
+    "/(?<![\\p{L}\\p{N}:])(?:[01]?\\d|2[0-3]):[0-5]\\d(?![\\p{L}\\p{N}:])/u"
+  ]
+}

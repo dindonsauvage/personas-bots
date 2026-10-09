@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "note": "Termes sexuels (SPEC §17). Seuls, ils ne bloquent rien (la modération s'en charge à ≥ 0.8) ; à ≤ 8 mots d'un indice de minorité (minors.json), c'est un Tier A. Les insultes du Tier B (ntm, fdp…) sont masquées avant ce test. Liste générique, même syntaxe que slurs.json.",
+  "terms": [
+    "sexe", "sexuel", "sexuelle", "sexy",
+    "baise", "baiser*", "baisai*", "baisez", "baisent", "baisons",
+    "nique", "niquer*", "niquai*", "niquez", "niquent",
+    "suce", "sucer*", "suçai*", "sucez", "sucent",
+    "fellation", "pipe", "sodomie", "sodomise", "sodomiser*",
+    "encule", "enculer*", "enculai*",
+    "bite", "/\\bteubs?\\b/", "zizi", "zboub", "chibre", "chatte", "foufoune", "schneck", "nichon", "seins", "téton",
+    "tout nu", "toute nue", "tous nus", "toutes nues", "à poil", "nude", "nudité",
+    "porno", "porn", "pornographie", "pornographique", "xxx", "hentai",
+    "branler*", "branlette", "branle", "masturb*", "orgasm*", "éjacul*", "sperme", "capote", "préservatif",
+    "bander", "bandant", "bandante", "érection", "chaudasse", "sexto", "sextape",
+    "viol", "violer*", "viole", "violez", "attouchement", "coucher avec", "faire l'amour", "doigter",
+    "pute", "salope", "prostitu*",
+    "dick", "cock", "pussy", "blowjob", "cum", "horny", "nsfw", "onlyfans", "striptease"
+  ]
+}

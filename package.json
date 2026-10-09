@@ -1,21 +1,32 @@
 {
   "name": "personas-bots",
-  "version": "1.0.0",
-  "description": "",
+  "version": "2.0.0-dev",
+  "private": true,
+  "description": "Bots Discord qui imitent une bande de potes (moteur v2 « realistic »)",
   "main": "index.js",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
-    "start": "node .",
+    "start": "node --disable-warning=ExperimentalWarning .",
     "check-types": "tsc --project ./jsconfig.json",
-    "screen:start": "screen -dmS personas npm start",
-    "screen:stop": "screen -S personas -X quit",
-    "screen:restart": "npm run screen:stop && npm run screen:start"
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\"",
+    "hooks": "node scripts/check-public.js --install",
+    "check-public": "node scripts/check-public.js",
+    "check-config": "node --disable-warning=ExperimentalWarning . --check-config",
+    "schemas": "node scripts/emit-schemas.js",
+    "pipeline": "node --disable-warning=ExperimentalWarning scripts/pipeline/run.js",
+    "data:pack": "node scripts/pack-deploy.js"
   },
   "author": "Ambi",
   "license": "ISC",
   "dependencies": {
-    "discord.js": "^14.0.2"
+    "discord.js": "^14.27.0",
+    "zod": "^4.6.5"
   },
   "devDependencies": {
-    "typescript": "^5.5.3"
+    "@types/node": "^24.19.2",
+    "stream-json": "^2.1.0",
+    "typescript": "~5.9.3"
   }
 }

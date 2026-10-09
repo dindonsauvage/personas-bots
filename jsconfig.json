@@ -1,24 +1,25 @@
 {
-    "compilerOptions": {
-      "strict": true,
-      "noImplicitAny": true,
-      "strictFunctionTypes": true,
-      "strictPropertyInitialization": true,
-      "strictBindCallApply": true,
-      "noImplicitThis": true,
-      "noImplicitReturns": true,
-      "alwaysStrict": true,
-      "esModuleInterop": true,
-      "checkJs": true,
-      "allowJs": true,
-      "declaration": true,
-      "target": "ES2016",
-      "module": "ESNext",
-      "moduleResolution": "node"
-    },
-    "include": [
-      "./**/*.js"
-    ],
-    "verbose": true
-  }
-  
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noImplicitReturns": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "index.js",
+    "src/**/*.js",
+    "scripts/**/*.js",
+    "sim/**/*.js",
+    "eval/**/*.js",
+    "test/**/*.js"
+  ]
+}

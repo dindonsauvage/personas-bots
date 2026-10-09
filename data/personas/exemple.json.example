@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "id": "exemple",
+  "enabled": false,
+  "personId": "camille",
+  "discord": {
+    "tokenEnv": "DISCORD_TOKEN_EXEMPLE",
+    "token": null,
+    "botUserId": "<BOT_USER_ID>"
+  },
+  "botAliases": ["camille-bot", "bot camille", "fausse camille"],
+  "files": {
+    "bible": "bibles/exemple.md",
+    "stats": "stats/camille.json",
+    "lexicon": "stats/camille.lexicon.json",
+    "charlm": "stats/camille.charlm.json.gz",
+    "index": "index/exemple.sqlite",
+    "gifs": "gifs/exemple.json"
+  },
+  "ignoreChannels": [],
+  "llm": { "model": null, "temperature": 0.8, "n": null },
+  "scales": { "speak": 1, "latency": 1, "reactions": 1, "initiative": 1, "length": 1, "mentions": 1 },
+  "affinityOverrides": { "alex": 1.3 },
+  "replyPing": false,
+  "initiative": {
+    "enabled": true,
+    "channels": [],
+    "seeds": [{ "between": ["18:00", "23:00"], "seed": "propose une partie en ligne" }]
+  },
+  "safety": { "extraDeny": [] },
+  "mode": null
+}

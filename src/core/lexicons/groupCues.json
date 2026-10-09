@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "description": "Indices d'adresse au groupe (§7.1), termes repliés (foldText) cherchés en mots entiers. @everyone/@here viennent des mentions, pas d'ici.",
+  "terms": [
+    "vous", "qqn", "qlqn", "quelqu'un", "quelquun", "les gars", "les mecs", "les gens", "les kheys", "les boys",
+    "tout le monde", "tlm", "y'a qui", "ya qui", "y a qui", "y'a quelqu'un", "ya quelqu'un",
+    "ca vous dit", "qui est chaud", "qui est dispo", "qui veut", "qui vient", "qui joue", "qui est la",
+    "on est combien", "la team"
+  ]
+}

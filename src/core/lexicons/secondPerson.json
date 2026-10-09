@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Deuxième personne du singulier (§7.1 continuité). Termes repliés (foldText) en mots entiers ; « t' » couvre t'es, t'as, t'étais…",
+  "terms": ["tu", "t'", "toi", "ton", "ta", "tes", "te", "tas"]
+}

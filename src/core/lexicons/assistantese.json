@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "description": "Marqueurs de voix d'assistant (§14 score, §22.2). Liste semée à la main ; l'étape 09 peut produire assistantese.local.json. Termes repliés (foldText) en mots entiers ; chaque hit compte.",
+  "terms": [
+    "en tant qu'ia", "en tant qu'assistant", "je suis une ia", "en tant que modele", "modele de langage",
+    "n'hesite pas", "n'hesitez pas", "n'hesite surtout pas", "je suis la pour", "je serais ravi", "je serai ravi",
+    "avec plaisir", "excellente question", "bonne question", "super question", "c'est une excellente",
+    "il est important de", "il est essentiel de", "il est crucial de", "il convient de", "force est de constater",
+    "en resume", "pour resumer", "en conclusion", "en somme", "dans l'ensemble", "j'espere que cela", "j'espere que ca t'aide",
+    "voici quelques", "voila quelques", "tout d'abord", "en outre", "par ailleurs", "neanmoins", "d'une part", "d'autre part",
+    "n'oublie pas de", "je comprends ta", "je comprends tout a fait", "je te recommande", "je vous recommande",
+    "si tu as d'autres questions", "si vous avez des questions", "je ne peux pas", "desole, je", "absolument",
+    "permets-moi", "laisse-moi t'expliquer", "a ta disposition", "a votre disposition", "ravi de", "prends soin de toi",
+    "c'est tout a fait normal", "il est normal de", "chacun son rythme", "l'essentiel c'est", "quelques conseils",
+    "n'est-ce pas", "cela dit", "en effet"
+  ]
+}

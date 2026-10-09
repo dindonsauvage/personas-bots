@@ -1,0 +1,9 @@
+node_modules
+.git
+data
+*.zip
+*.chatlog
+Jenkinsfile
+README.md
+compose.yaml
+.dockerignore

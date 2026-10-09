@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "id": "exemple",
+  "enabled": true,
+  "personId": "camille",
+  "discord": {
+    "tokenEnv": "DISCORD_TOKEN_EXEMPLE",
+    "botUserId": "100000000000000101"
+  },
+  "botAliases": [
+    "camille-bot",
+    "bot camille"
+  ],
+  "affinityOverrides": {
+    "alex": 1.3
+  },
+  "initiative": {
+    "seeds": [
+      {
+        "between": [
+          "18:00",
+          "23:00"
+        ],
+        "seed": "propose une partie"
+      }
+    ]
+  }
+}

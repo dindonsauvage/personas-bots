@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/EvalCase",
+  "$defs": {
+    "EvalCase": {
+      "type": "object",
+      "properties": {
+        "caseId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "personaId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "convId": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "contextMsgIds": {
+          "maxItems": 60,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "realReply": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "realLatencyMs": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ctxType": {
+          "type": "string",
+          "enum": [
+            "question_to_me",
+            "addressed",
+            "group_q",
+            "media",
+            "banter",
+            "statement",
+            "opener",
+            "late"
+          ]
+        },
+        "wasAddressed": {
+          "type": "boolean"
+        },
+        "bucket": {
+          "type": "string",
+          "enum": [
+            "XS",
+            "S",
+            "M",
+            "L",
+            "XL"
+          ]
+        },
+        "split": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test"
+          ]
+        }
+      },
+      "required": [
+        "caseId",
+        "personaId",
+        "channelId",
+        "convId",
+        "contextMsgIds",
+        "realReply",
+        "realLatencyMs",
+        "ctxType",
+        "wasAddressed",
+        "bucket",
+        "split"
+      ],
+      "additionalProperties": false,
+      "title": "data/eval/cases/<personaId>.jsonl, one per line (§20)"
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "personaId": "exemple",
+  "gifs": [
+    {
+      "url": "https://tenor.com/view/chat-qui-danse-gif-1001",
+      "slug": "chat qui danse",
+      "tokens": [
+        "chat",
+        "danse"
+      ],
+      "uses": 5,
+      "alive": true,
+      "checkedAt": "2026-10-01T00:00:00.000Z"
+    },
+    {
+      "url": "https://tenor.com/view/chat-triste-gif-1002",
+      "slug": "chat triste",
+      "tokens": [
+        "chat",
+        "triste"
+      ],
+      "uses": 1,
+      "alive": true,
+      "checkedAt": "2026-10-01T00:00:00.000Z"
+    },
+    {
+      "url": "https://tenor.com/view/chien-triste-gif-1003",
+      "slug": "chien triste",
+      "tokens": [
+        "chien",
+        "triste"
+      ],
+      "uses": 9,
+      "alive": true,
+      "checkedAt": "2026-10-01T00:00:00.000Z"
+    },
+    {
+      "url": "https://tenor.com/view/chat-mort-gif-1004",
+      "slug": "chat mort de rire",
+      "tokens": [
+        "chat",
+        "mort",
+        "rire"
+      ],
+      "uses": 40,
+      "alive": false,
+      "checkedAt": "2026-10-01T00:00:00.000Z"
+    }
+  ]
+}

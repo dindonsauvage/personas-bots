@@ -1,0 +1,121 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Sc = require('../../src/post/score');
+const { CharLmSchema } = require('../../src/data/schemas');
+const { makeCharLm } = require('../fixtures/synthetic');
+const { fixtures, makePlan } = require('../fixtures/post');
+const { readCorpus } = require('../fixtures/post/generate');
+
+/** @typedef {import('../../src/types').CharLm} CharLm */
+
+/** @param {CharLm} lm */
+const symbols = (lm) => [...Array.from(lm.vocab), Sc.EOS, Sc.UNK];
+
+test('trainCharLm: §20 format, consistent counts, deterministic and schema-valid', () => {
+  const texts = ['jsp mdr', 'mdr jsp', 'c zinzin'];
+  const lm = Sc.trainCharLm(texts, { minCharCount: 1 });
+  assert.equal(lm.order, 4);
+  assert.deepEqual(Sc.trainCharLm(texts, { minCharCount: 1 }), lm);
+  assert.equal(CharLmSchema.safeParse(lm).success, true);
+  for (const [h, row] of Object.entries(lm.ctx)) {
+    assert.ok(Array.from(h).length <= 3);
+    assert.equal(lm.total[h], Object.values(row).reduce((a, b) => a + b, 0));
+    assert.equal(lm.wb[h], Object.keys(row).length);
+  }
+  // unigram history: every symbol of the 3 texts + one EOS each
+  assert.equal(lm.total[''], texts.reduce((n, t) => n + Array.from(t).length + 1, 0));
+  assert.equal(lm.ctx['\u0002\u0002\u0002'].j, 1);
+  // rare characters become UNK
+  const rare = Sc.trainCharLm(['aaa b', 'aaa'], { minCharCount: 2 });
+  assert.equal(rare.vocab, 'a');
+  assert.ok(rare.ctx[''][Sc.UNK] >= 2);
+});
+
+test('pruning keeps "" and 1-symbol histories and at most maxContexts histories', () => {
+  const person = readCorpus().person;
+  const full = Sc.trainCharLm(person, { minCharCount: 1 });
+  const pruned = Sc.trainCharLm(person, { minCharCount: 1, maxContexts: 100 });
+  assert.ok(Object.keys(full.ctx).length > 100);
+  const short = Object.keys(full.ctx).filter((h) => Array.from(h).length <= 1);
+  assert.equal(Object.keys(pruned.ctx).length, Math.max(100, short.length));
+  for (const h of short) assert.ok(pruned.ctx[h]);
+});
+
+test('Witten–Bell probabilities sum to 1 over vocab ∪ {EOS, UNK}, with or without lower orders', () => {
+  const { personLm } = fixtures();
+  for (const h of [[], ['m'], ['m', 'd'], ['\u0002', '\u0002', '\u0002'], ['z', 'i', 'n'], ['§', '§', '§']]) {
+    const s = symbols(personLm).reduce((a, c) => a + Sc.charProb(personLm, h, c), 0);
+    assert.ok(Math.abs(s - 1) < 1e-9, `${JSON.stringify(h)} → ${s}`);
+  }
+  // WP0's fixture LM stores only 3-symbol histories: lower orders fall back to the uniform base
+  const tiny = makeCharLm();
+  const s = symbols(tiny).reduce((a, c) => a + Sc.charProb(tiny, [' ', 'j', 's'], c), 0);
+  assert.ok(Math.abs(s - 1) < 1e-9);
+  const { logp, n } = Sc.logProb(personLm, '');
+  assert.equal(n, 1);
+  assert.ok(Number.isFinite(logp) && logp < 0);
+  assert.ok(Number.isFinite(Sc.logProb(personLm, '漢字 ☃').logp));
+});
+
+test('lmZ: the person’s own style scores above the server style; dev replies average 0', () => {
+  const { personLm, serverLm } = fixtures();
+  const own = Sc.lmZ(['jsp frr c zinzin mdr'], personLm, serverLm);
+  const formal = Sc.lmZ(['Je ne sais pas, je pense que oui.'], personLm, serverLm);
+  assert.ok(own > formal + 2, `own ${own} formal ${formal}`);
+  const dev = readCorpus().personDev.map((t) => Sc.lmZ([t], personLm, serverLm));
+  const mean = dev.reduce((a, b) => a + b, 0) / dev.length;
+  assert.ok(Math.abs(mean) < 0.01, `dev mean ${mean}`);
+  assert.equal(Sc.lmZ(['Bonjour, comment allez-vous ?'], personLm, serverLm), -5, 'clamped');
+  assert.equal(Sc.lmZ(['jsp'], null, serverLm), 0);
+  assert.equal(Sc.lmZ(['[gif: chat]'], personLm, serverLm), 0);
+});
+
+test('featLL prefers the person’s measured features', () => {
+  const { stats } = fixtures();
+  const plan = makePlan({ bucket: 'S', parts: 1 });
+  const typical = Sc.featLL(['jsp ce que tu racontes mdr'], stats, plan);
+  const atypical = Sc.featLL(['Je ne sais pas du tout ce que tu racontes. 😂😂😂', 'Vraiment.', 'Bref.'], stats, plan);
+  assert.ok(typical > atypical + 3, `typical ${typical} atypical ${atypical}`);
+  assert.equal(Sc.featLL(['[gif: chat]'], stats, plan), 0);
+  // without a plan the bucket probability comes from the word quantiles
+  assert.ok(Number.isFinite(Sc.featLL(['ouais'], stats, null)));
+});
+
+test('quantile CDF and bucket probabilities', () => {
+  const q = Array.from({ length: 21 }, (_, i) => i * 5);
+  assert.equal(Sc.cdfFromQuantiles(q, -1), 0);
+  assert.equal(Sc.cdfFromQuantiles(q, 50), 0.5);
+  assert.equal(Sc.cdfFromQuantiles(q, 1000), 1);
+  const p = Sc.bucketProbsFromQuantiles(fixtures().stats.length.words);
+  assert.equal(p.length, 5);
+  assert.ok(Math.abs(p.reduce((a, b) => a + b, 0) - 1) < 1e-9);
+  assert.ok(p.every((x) => x >= 0));
+});
+
+test('planFit: 1 same bucket, 0.5 adjacent, 0 otherwise or without a plan', () => {
+  const plan = makePlan({ bucket: 'S' });
+  assert.equal(Sc.planFit(['un deux trois quatre cinq'], plan), 1);
+  assert.equal(Sc.planFit(['ok'], plan), 0.5);
+  assert.equal(Sc.planFit([Array.from({ length: 30 }, () => 'mot').join(' ')], plan), 0);
+  assert.equal(Sc.planFit(['ok'], null), 0);
+});
+
+test('assistantese hits: default list, injected phrases and /regex/ entries, accent- and case-blind', () => {
+  assert.equal(Sc.assistanteseHits(['N’hésite pas si tu as besoin, je suis là pour ça']), 2);
+  assert.equal(Sc.assistanteseHits(['hésite pas mdr']), 1);
+  assert.equal(Sc.assistanteseHits(['ouais grave']), 0);
+  const custom = ['bonne journée', '/\\bje reste (?:a|à) ta disposition\\b/'];
+  assert.equal(Sc.assistanteseHits(['Bonne journée ! je reste à ta disposition'], custom), 2);
+});
+
+test('S = 1.0·lmZ + 0.8·featLL + 0.6·planFit − ticOver − rep − 0.8·assistantese', () => {
+  const f = fixtures();
+  const ctx = { stats: f.stats, plan: makePlan(), charLm: f.personLm, serverLm: f.serverLm };
+  const b = Sc.scoreBreakdown({ lines: ['jsp ce que tu racontes'], ticOver: 1, rep: 0.3 }, ctx);
+  const expected = b.lmZ + 0.8 * b.featLL + 0.6 * b.planFit - 1 - 0.3 - 0.8 * b.assistantese;
+  assert.ok(Math.abs(b.S - expected) < 1e-12);
+  assert.equal(Sc.score({ lines: ['jsp ce que tu racontes'], ticOver: 1, rep: 0.3 }, ctx), b.S);
+  // precomputed assistantese hits (counted before idiolect) are kept when higher
+  assert.equal(Sc.scoreBreakdown({ lines: ['ok'], assistantese: 2 }, ctx).assistantese, 2);
+});

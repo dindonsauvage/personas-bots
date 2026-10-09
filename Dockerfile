@@ -1,12 +1,8 @@
-FROM node:lts-slim
-
+FROM node:24-slim
 WORKDIR /app
-
-COPY ./*.js ./
-COPY ./*.json ./
-
-RUN mkdir -p data/personas
-
-RUN npm ci
-
-CMD ["node", "index.js"]
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY index.js ./
+COPY src ./src
+USER node
+CMD ["node", "--disable-warning=ExperimentalWarning", "index.js"]

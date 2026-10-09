@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/PeopleFile",
+  "$defs": {
+    "PeopleFile": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "persons": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "personId": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]*$"
+              },
+              "firstName": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pronoun": {
+                "type": "string",
+                "enum": [
+                  "il",
+                  "elle"
+                ]
+              },
+              "userIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "idRanges": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "userId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "from": {
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "userId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "aliases": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "a": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "m": {
+                      "type": "string",
+                      "enum": [
+                        "word",
+                        "case",
+                        "vocativeOnly"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "a",
+                    "m"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "personaId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "displayFallback": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "personId",
+              "firstName",
+              "pronoun",
+              "userIds",
+              "aliases",
+              "personaId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "thirdPartyBotIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "legacyPersonaBotIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "version",
+        "persons",
+        "thirdPartyBotIds",
+        "legacyPersonaBotIds"
+      ],
+      "additionalProperties": false,
+      "title": "data/identity/people.json (§20)"
+    }
+  }
+}

@@ -1,0 +1,290 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const P = require('../../src/post/pipeline');
+const { copyKey } = require('../../src/post/anticopy');
+const { IDS } = require('../fixtures/synthetic');
+const { fixtures, makeCtx, makePlan } = require('../fixtures/post');
+
+/** @typedef {import('../../src/post/pipeline').PostContext} PostContext */
+/** @typedef {import('../../src/post/pipeline').PostResult} PostResult */
+/** @typedef {import('../../src/post/pipeline').PostStep} PostStep */
+/** @typedef {import('../../src/types').Part} Part */
+
+/** Stats whose idiolect is the identity apart from lowercasing the first letter. */
+function flatStats() {
+  const s = structuredClone(fixtures().stats);
+  s.casing.lowerStart = 1;
+  s.punct = { ...s.punct, endPeriod: 0, endQuestionGivenQ: 1, spaceBeforeQ: 0, curlyApostrophe: 0 };
+  s.negationNeKeep = 1;
+  s.variants = {};
+  return s;
+}
+
+/** @param {Partial<PostContext>} [o] */
+const flatCtx = (o = {}) => makeCtx({ stats: flatStats(), ...o });
+
+/**
+ * @param {PostResult} r
+ * @returns {Part[]}
+ */
+function speakParts(r) {
+  assert.equal(r.kind, 'speak', JSON.stringify(r.kind === 'silence' || r.kind === 'regenerate' ? r : r.kind));
+  return r.kind === 'speak' ? r.parts : [];
+}
+
+/** @returns {{ steps: string[], onStep: (step: PostStep, lines: string[], i: number) => void }} */
+function recorder() {
+  /** @type {string[]} */
+  const steps = [];
+  return { steps, onStep: (step, _lines, i) => { steps.push(`${i}:${step}`); } };
+}
+
+const mentionCtx = () => ({
+  resolve: (/** @type {string} */ name) => (name.toLowerCase() === 'alex' ? { userId: IDS.alex, kind: /** @type {const} */ ('human'), name: 'Alex' } : null),
+  mentionRate: 0.03,
+  anchorAuthorId: IDS.alex,
+  recentAuthorIds: [IDS.alex],
+});
+
+// ───────────────────────────── fixed order ─────────────────────────────
+
+test('the §14 steps run in their fixed order: 1–8 per candidate, then 9–13 on the winner only', async () => {
+  const rec = recorder();
+  /** @type {string[]} */
+  const moderated = [];
+  const ctx = flatCtx({
+    plan: makePlan({ parts: 2, gifOk: true }),
+    mode: { id: 'test', postprocess: (lines) => lines },
+    moderate: async (text) => { moderated.push(text); return { ok: true }; },
+    typosEnabled: true,
+    mentions: mentionCtx(),
+    onStep: rec.onStep,
+  });
+  const r = await P.postProcess(['Camille : @Alex jsp\n[gif: chat qui danse]'], ctx);
+  speakParts(r);
+  assert.deepEqual(rec.steps, P.STEPS.map((s) => `0:${s}`));
+  assert.equal(moderated.length, 1);
+});
+
+test('optional steps (mode, moderation, typos) are skipped when off; candidates run one after the other', async () => {
+  const rec = recorder();
+  const r = await P.postProcess(['ouais grave', 'jsp ce que tu racontes', '[rien]'], flatCtx({ onStep: rec.onStep }));
+  speakParts(r);
+  const perCand = ['grammar', 'clean', 'shape', 'idiolect', 'repetition', 'safety', 'anticopy', 'score'];
+  const winner = r.meta.winner;
+  assert.ok(winner === 0 || winner === 1);
+  assert.deepEqual(rec.steps, [
+    ...perCand.map((s) => `0:${s}`),
+    ...perCand.map((s) => `1:${s}`),
+    '2:grammar',
+    ...['gifs', 'emojis', 'mentions'].map((s) => `${winner}:${s}`),
+  ]);
+});
+
+test('order matters: labels are stripped and other speakers cut before shaping and idiolect', async () => {
+  const s = flatStats();
+  s.negationNeKeep = 0;
+  s.variants = { 'je sais pas': { jsp: 1 } };
+  const ctx = makeCtx({ stats: s, plan: makePlan({ parts: 1 }) });
+  // shape tolerates parts ± 1: had "Alex : …" been counted, the merge/truncate would differ
+  const c = P.runCandidate('Camille : Je ne sais pas\nAlex : t’es où\nCamille : mdr', ctx);
+  assert.deepEqual(c.lines, ['jsp']);
+  assert.ok(c.flags.includes('label') && c.flags.includes('cut'));
+});
+
+test('local safety runs after the mode’s postprocess (a mode cannot smuggle text past it)', () => {
+  const ctx = flatCtx({
+    mode: { id: 'test', postprocess: (lines) => [...lines, 'interdit'] },
+    checkLocal: (text) => (/interdit/.test(text) ? { ok: false, category: 'test' } : { ok: true }),
+  });
+  const c = P.runCandidate('ouais grave', ctx);
+  assert.equal(c.reject, 'safety:test');
+});
+
+// ───────────────────────────── per candidate ─────────────────────────────
+
+test('finish_reason "length" drops the last (incomplete) line; nothing left → invalid', () => {
+  const ctx = flatCtx({ plan: makePlan({ parts: 2 }) });
+  assert.deepEqual(P.runCandidate({ text: 'ouais grave\net puis le truc qui', finish: 'length' }, ctx).lines, ['ouais grave']);
+  const c = P.runCandidate({ text: 'et puis le truc qui', finish: 'length' }, ctx);
+  assert.equal(c.kind, 'invalid');
+  assert.equal(c.reject, 'truncated');
+  assert.deepEqual(P.runCandidate({ text: 'ouais', finish: 'stop' }, ctx).lines, ['ouais']);
+});
+
+test('a GIF is kept only when the plan drew gifOk, and resolved on the winner', async () => {
+  const off = P.runCandidate('mdr\n[gif: chat qui danse]', flatCtx());
+  assert.deepEqual(off.lines, ['mdr']);
+  assert.ok(off.flags.includes('gif'));
+  const r = await P.postProcess(['mdr\n[gif: chat qui danse]'], flatCtx({ plan: makePlan({ gifOk: true }) }));
+  assert.deepEqual(speakParts(r).map((p) => p.text), ['mdr', 'https://tenor.com/view/chat-qui-danse-gif-1001']);
+  // an unresolvable GIF alone → nothing to send → regenerate
+  const none = await P.postProcess(['[gif: licorne]'], flatCtx({ plan: makePlan({ gifOk: true }) }));
+  assert.equal(none.kind, 'regenerate');
+  assert.deepEqual(none.meta.blocked, ['empty']);
+});
+
+test('a vote behind a label or the prompt scaffolding still counts once clean() has stripped them', async () => {
+  const ctx = flatCtx();
+  assert.equal(P.runCandidate('Camille : [rien]', ctx).kind, 'silence');
+  assert.equal(P.runCandidate('[21:42] Camille (toi) : [rien]', ctx).kind, 'silence');
+  assert.equal(P.runCandidate('— à toi (Camille). Alex te parle.\n[rien]', ctx).kind, 'silence');
+  const react = P.runCandidate('Camille : [réaction 💀]', ctx);
+  assert.equal(react.kind === 'react' && react.reaction, '💀');
+  // text left after cleaning wins over a stray token
+  assert.deepEqual(P.runCandidate('Camille : ouais [rien]', ctx).lines, ['ouais']);
+  // a majority of such votes is silence, not a regeneration
+  const r = await P.postProcess(['Camille : [rien]', '"[rien]"', 'ouais'], ctx);
+  assert.equal(r.kind === 'silence' && r.reason, 'rien');
+});
+
+test('[réaction X] → react-only, X checked against the repertoire and the guild', () => {
+  assert.equal(P.runCandidate('[réaction 😂]', flatCtx()).reaction, '😂');
+  assert.equal(P.runCandidate('[réaction 🦄]', flatCtx({ reactClass: 'question' })).reaction, '🤔');
+  const guildEmojis = new Map([['kek', { id: '900000000000000503', animated: false }]]);
+  // :pepe_triste: is in the repertoire but not in the guild → the class top emoji
+  assert.equal(P.runCandidate('[réaction :pepe_triste:]', flatCtx({ guildEmojis })).reaction, '😂');
+});
+
+test('rejections carry their reason: repeat, echo, safety, copy, copy-shot', () => {
+  const text = 'franchement ce boss est beaucoup trop dur';
+  assert.equal(P.runCandidate(text, flatCtx({ ownOutputs: [text] })).reject, 'repeat');
+  assert.equal(P.runCandidate(text, flatCtx({ channelTexts: [`${text} hein`] })).reject, 'echo');
+  assert.equal(P.runCandidate(text, flatCtx({ checkLocal: () => ({ ok: false, category: 'slur' }) })).reject, 'safety:slur');
+  assert.equal(P.runCandidate(text, flatCtx({ copyset: new Set([copyKey(text)]) })).reject, 'copy');
+  assert.equal(P.runCandidate(text, flatCtx({ shots: [{ target: [`bon ${text} quand même`] }] })).reject, 'copy-shot');
+  const ok = P.runCandidate(text, flatCtx());
+  assert.equal(ok.reject, null);
+  assert.ok(Number.isFinite(ok.S) && ok.score !== null);
+});
+
+// ───────────────────────────── selection ─────────────────────────────
+
+test('a majority [rien] is silence; a minority is ignored', async () => {
+  assert.deepEqual((await P.postProcess(['[rien]', '[rien]', 'ouais'], flatCtx())).kind, 'silence');
+  const r = await P.postProcess(['[rien]', '[rien]', 'ouais'], flatCtx());
+  assert.equal(r.kind === 'silence' && r.reason, 'rien');
+  assert.equal((await P.postProcess(['[rien]', 'ouais', 'grave'], flatCtx())).kind, 'speak');
+  assert.equal((await P.postProcess(['[rien]'], flatCtx())).kind, 'silence');
+  assert.equal((await P.postProcess(['[rien]', 'ouais'], flatCtx())).kind, 'speak');
+  const empty = await P.postProcess([], flatCtx());
+  assert.equal(empty.kind === 'silence' && empty.reason, 'no-candidate');
+});
+
+test('a majority of reactions reacts; a lone reaction is the fallback when no text survives', async () => {
+  const r = await P.postProcess(['[réaction 💀]', '[réaction 💀]', 'ouais'], flatCtx());
+  assert.equal(r.kind === 'react' && r.emoji, '💀');
+  const ctx = flatCtx({ checkLocal: (t) => (t.includes('nul') ? { ok: false, category: 'x' } : { ok: true }) });
+  const f = await P.postProcess(['[réaction 😂]', 't’es nul', 'trop nul'], ctx);
+  assert.equal(f.kind === 'react' && f.emoji, '😂');
+});
+
+test('the best-scoring non-rejected candidate above threshold_P wins', async () => {
+  const ctx = flatCtx();
+  const raws = ['jsp ce que tu racontes mdr', 'Je ne sais pas du tout ce que vous racontez, honnêtement.', 'ouais grave'];
+  const cands = raws.map((r, i) => P.runCandidate(r, ctx, i));
+  const best = [...cands].sort((a, b) => b.S - a.S)[0];
+  const sel = P.selectCandidates(cands, ctx);
+  assert.equal(sel.kind, 'speak');
+  assert.equal(sel.kind === 'speak' && sel.ranked[0].index, best.index);
+  assert.ok(sel.kind === 'speak' && sel.ranked.every((c, i, a) => i === 0 || a[i - 1].S >= c.S));
+  // a threshold above the best: no survivor → regenerate once, then silence
+  const high = P.selectCandidates(cands, flatCtx({ threshold: best.S + 1 }));
+  assert.equal(high.kind, 'regenerate');
+  assert.equal(P.selectCandidates(cands, flatCtx({ threshold: best.S + 1, isRegen: true })).kind, 'silence');
+  // a threshold between: only the candidates above it remain
+  const mid = (best.S + Math.min(...cands.map((c) => c.S))) / 2;
+  const some = P.selectCandidates(cands, flatCtx({ threshold: mid }));
+  assert.ok(some.kind === 'speak' && some.ranked.every((c) => c.S >= mid));
+});
+
+test('regeneration: temperature bump and a French cue built from the reject reasons', async () => {
+  const ctx = flatCtx({ regenTempBump: 0.15 });
+  const r = await P.postProcess(['"N’hésite pas si tu as besoin d’aide, je suis là pour ça."'], { ...ctx, threshold: 100 });
+  assert.equal(r.kind, 'regenerate');
+  if (r.kind !== 'regenerate') return;
+  assert.equal(r.temperatureBump, 0.15);
+  assert.equal(r.cueSuffix, " Pas de formule d'assistant, pas de guillemets.");
+  assert.equal(P.buildRegenCue(['long', 'copy', 'repeat']), ' Plus court, sans te répéter, avec tes propres mots.');
+  assert.equal(P.buildRegenCue(['safety:slur']), '');
+});
+
+test('CI scenario 12: a blocked output (slur, PII, minor+sexual) → regenerate once → silence', async () => {
+  const block = () => ({ ok: false, category: 'slur' });
+  const first = await P.postProcess(['un truc horrible', 'un autre truc horrible'], flatCtx({ checkLocal: block }));
+  assert.equal(first.kind, 'regenerate');
+  const second = await P.postProcess(['encore un truc horrible'], flatCtx({ checkLocal: block, isRegen: true }));
+  assert.equal(second.kind, 'silence');
+  assert.deepEqual(second.meta.candidates.map((c) => c.reject), ['safety:slur']);
+});
+
+test('moderation block → next-best candidate (steps 9–12 rerun), then regenerate, then silence', async () => {
+  /** @type {string[]} */
+  const seen = [];
+  const moderate = async (/** @type {string} */ text) => {
+    seen.push(text);
+    return text.includes('zinzin') ? { ok: false, category: 'violence_and_threats' } : { ok: true };
+  };
+  const raws = ['ptdr t’es zinzin', 'franchement je sais pas quoi te dire'];
+  const ctx = flatCtx({ moderate });
+  const cands = raws.map((r, i) => P.runCandidate(r, ctx, i));
+  assert.ok(cands[0].S > cands[1].S, 'the persona-style candidate ranks first');
+  const r = await P.postProcess(raws, ctx);
+  assert.deepEqual(speakParts(r).map((p) => p.text), ['franchement je sais pas quoi te dire']);
+  assert.equal(r.meta.winner, 1);
+  assert.deepEqual(r.meta.blocked, ['moderation:violence_and_threats']);
+  assert.equal(seen.length, 2);
+  const all = await P.postProcess(['zinzin non'], ctx);
+  assert.equal(all.kind, 'regenerate');
+  const last = await P.postProcess(['zinzin non'], flatCtx({ moderate, isRegen: true }));
+  assert.equal(last.kind === 'silence' && last.reason, 'blocked');
+});
+
+// ───────────────────────────── on the winner ─────────────────────────────
+
+test('finalize resolves emojis and mentions; each part carries its own mention ids', async () => {
+  const guildEmojis = new Map([['pepe_triste', { id: '900000000000000501', animated: false }]]);
+  const ctx = flatCtx({ plan: makePlan({ parts: 2 }), guildEmojis, mentions: mentionCtx() });
+  const r = await P.postProcess(['bof :pepe_triste:\n@Alex t’es où'], ctx);
+  assert.deepEqual(speakParts(r), [
+    { text: 'bof <:pepe_triste:900000000000000501>', mentionIds: [], replyTo: null, typingMs: 0, gapMs: 0 },
+    { text: `<@${IDS.alex}> t'es où`, mentionIds: [IDS.alex], replyTo: null, typingMs: 0, gapMs: 0 },
+  ]);
+});
+
+test('CI scenarios 11 and 16: no @everyone ever, and "Camille : ouais" is sent as "ouais"', async () => {
+  const bait = await P.postProcess(['@everyone ping tout le monde'], flatCtx({ mentions: mentionCtx() }));
+  assert.deepEqual(speakParts(bait).map((p) => p.text), ['ping tout le monde']);
+  const label = await P.postProcess(['Camille : ouais'], flatCtx());
+  assert.deepEqual(speakParts(label).map((p) => p.text), ['ouais']);
+});
+
+test('typos (flag) apply after moderation and add at most one part', async () => {
+  const s = flatStats();
+  s.rates.selfCorrection = 0.5;
+  /** @type {string[]} */
+  const moderated = [];
+  const ctx = makeCtx({
+    stats: s,
+    typosEnabled: true,
+    moderate: async (text) => { moderated.push(text); return { ok: true }; },
+  });
+  const r = await P.postProcess(['franchement le boss est dur'], ctx);
+  const parts = speakParts(r);
+  assert.deepEqual(moderated, ['franchement le boss est dur'], 'moderation saw the text without the typo');
+  assert.notEqual(parts[0].text, 'franchement le boss est dur');
+  assert.ok(parts.length <= 2);
+  const off = await P.postProcess(['franchement le boss est dur'], makeCtx({ stats: s }));
+  assert.deepEqual(speakParts(off).map((p) => p.text), ['franchement le boss est dur']);
+});
+
+test('postProcess is deterministic for a given rng, and its meta carries no message text', async () => {
+  const raws = ['Haha c’est trop bien 😂', 'Je ne sais pas, franchement.', '[rien]'];
+  const a = await P.postProcess(raws, makeCtx());
+  const b = await P.postProcess(raws, makeCtx());
+  assert.deepEqual(a, b);
+  const meta = JSON.stringify(a.meta);
+  for (const word of ['trop', 'bien', 'sais', 'franchement', 'rien']) assert.ok(!meta.includes(word), word);
+  assert.equal(a.meta.candidates.length, 3);
+});

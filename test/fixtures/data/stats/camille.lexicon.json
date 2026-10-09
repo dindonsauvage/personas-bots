@@ -1,0 +1,28 @@
+{
+  "personId": "camille",
+  "terms": [
+    {
+      "t": "jsp",
+      "z": 6.2
+    },
+    {
+      "t": "grave",
+      "z": 4.8
+    },
+    {
+      "t": "zinzin",
+      "z": 4.4
+    },
+    {
+      "t": "mdr",
+      "z": 3.1
+    }
+  ],
+  "tics": [
+    {
+      "id": "zinzin",
+      "regex": "\\bzinzin\\b",
+      "ratePerMsg": 0.01
+    }
+  ]
+}

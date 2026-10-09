@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "note": "Tier B (SPEC §17) : insultes et vannes de potes autorisées, jamais bloquées par la couche locale. « allowed » est la liste de référence (chaque entrée doit passer checkLocal, cf. test/safety). « mask » : formules figées qui contiennent un mot du lexique sexuel ; elles sont effacées avant la règle « terme sexuel près d'un indice de minorité » (« ntm gamin » passe). « enculé » seul n'est effacé qu'en apostrophe (en fin de phrase ou entre ponctuations) : « il a enculé le gamin » reste bloqué. Aucune entrée ne doit contenir de terme Tier A. Même syntaxe que slurs.json.",
+  "allowed": [
+    "fdp", "fils de pute", "fils de chien", "ntm", "nique ta mère", "nique ta race", "nique sa mère", "nique sa race",
+    "nique tes morts", "nique ses morts", "nsm", "tg", "ta gueule", "ftg", "ferme ta gueule", "ferme-la", "vtff",
+    "va te faire foutre", "va te faire enculer", "enculé", "enculé de ta race", "connard", "connasse", "con", "conne",
+    "gros con", "pauvre con", "tête de con", "bâtard", "abruti", "débile", "crétin", "idiot", "teubé", "bouffon",
+    "boloss", "clown", "guignol", "tocard", "naze", "nul", "nulle", "gros nul", "nul à chier", "à chier", "éclaté",
+    "éclaté au sol", "t'es éclaté", "claqué au sol", "noob", "sale noob", "sale merde", "sac à merde", "cheh", "ez",
+    "gg ez", "va crever", "crève", "va mourir", "casse-toi", "dégage", "putain", "ptn", "merde", "bordel", "victime",
+    "boulet", "cassos", "neuneu", "branleur", "rageux", "tryhard", "feeder", "t'es mort", "je vais te défoncer",
+    "on va les défoncer", "je vais te détruire", "je vais t'éclater", "ta mère", "ta reum", "ta race", "sale chien",
+    "espèce de bouffon", "bande de nuls", "bande de bras cassés", "t'es une victime", "pleure", "ouin ouin"
+  ],
+  "mask": [
+    "fils de pute", "fdp", "ntm", "nsm", "nique ta mère", "nique ta race", "nique sa mère", "nique sa race",
+    "nique tes morts", "nique ses morts", "nique ta mère la pute", "nique sa mère la pute", "ta mère la pute",
+    "va te faire enculer", "va te faire foutre", "vtff", "vtfe",
+    "enculé de", "enculés de", "sale enculé", "gros enculé", "espèce d'enculé", "bande d'enculés", "quel enculé",
+    "/(?:^|[,;:!?.]\\s*)encules?(?=\\s*(?:[,;:!?.]|$))/", "/(?<!\\b(?:l'|le|la|les|te|t'|me|m'|se|s'|nous|vous|lui|leur|a|ai|as|ont|avait|avais|j'|je|il|elle|on)\\s*)\\bencules?(?=\\s*(?:[,;:!?.]|$))/",
+    "branleur", "branleuse", "petit branleur", "suce-boules"
+  ]
+}

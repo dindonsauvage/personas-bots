@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "settleByUserId": {
+    "100000000000000001": {
+      "q80IntraGapMs": 9000,
+      "pBurst2": 0.3
+    },
+    "100000000000000002": {
+      "q80IntraGapMs": 4000,
+      "pBurst2": 0.2
+    }
+  },
+  "convGapMinByChannel": {
+    "900000000000000101": 30,
+    "900000000000000102": 45
+  },
+  "serverMeans": {
+    "typing": {
+      "cps": 5,
+      "overheadMs": 1200
+    },
+    "casing": {
+      "lowerStart": 0.85,
+      "allCapsMsg": 0.03
+    },
+    "punct": {
+      "endPeriod": 0.05,
+      "endQuestionGivenQ": 0.6,
+      "spaceBeforeQ": 0.3,
+      "multiExcl": 0.02,
+      "ellipsis": 0.04,
+      "curlyApostrophe": 0
+    }
+  },
+  "inlineEmojiMap": {
+    ":joy:": "😂",
+    ":skull:": "💀"
+  }
+}

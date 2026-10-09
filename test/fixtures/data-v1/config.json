@@ -1,0 +1,16 @@
+{
+  "ignoreChannels": [
+    "g[ée]n[ée]ral",
+    "^(?!.*spam).*$"
+  ],
+  "frequenceFactor": 2,
+  "delayAddional": 2000,
+  "timeZone": "Europe/Paris",
+  "mistralApiKey": "<MISTRAL_API_KEY>",
+  "mistralModel": "mistral-small-latest",
+  "botChainMax": 3,
+  "realNames": {
+    "camille_du_93": "Camille",
+    "alex_x": "Alex"
+  }
+}

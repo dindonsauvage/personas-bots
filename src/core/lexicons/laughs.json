@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "description": "Rires du chat FR. tokens : formes exactes d'un token replié (foldText) ; tokenPatterns : \"/regex/flags\" ancrées sur UN token replié ; emojis : emojis de rire. Sert à laughOnly, banter, aux réactions et à la position vocative.",
+  "tokens": [
+    "mdr", "mdrr", "ptdr", "ptdrr", "xptdr", "lol", "lool", "lmao", "lmfao", "rofl", "xd", "xdd", "jpp",
+    "haha", "hahaha", "ahah", "ahahah", "hihi", "hehe", "hoho", "mouahaha", "kek", "mdrptdr"
+  ],
+  "tokenPatterns": [
+    "/^a?(?:h+a+){2,}h*$/iu",
+    "/^a+(?:h+a+)+h*$/iu",
+    "/^(?:h+[eiou]+){2,}h*$/iu",
+    "/^m+d+r+$/iu",
+    "/^x*p+t+d+r+$/iu",
+    "/^l+(?:o+l+)+$/iu",
+    "/^x+d+$/iu",
+    "/^j+p+p+$/iu",
+    "/^mou?a?h+a+(?:h+a+)+h*$/iu"
+  ],
+  "emojis": ["😂", "🤣", "💀", "😭", "☠️", "😹", "😆", "😅"]
+}

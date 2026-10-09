@@ -1,0 +1,768 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/GlobalStats",
+  "$defs": {
+    "GlobalStats": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "settleByUserId": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "q80IntraGapMs": {
+                "type": "number",
+                "minimum": 0
+              },
+              "pBurst2": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "q80IntraGapMs",
+              "pBurst2"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "convGapMinByChannel": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "serverMeans": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "number",
+              "const": 1
+            },
+            "personId": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]*$"
+            },
+            "inputHash": {
+              "type": "string"
+            },
+            "window": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "halfLifeDays": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "halfLifeDays"
+              ],
+              "additionalProperties": false
+            },
+            "counts": {
+              "type": "object",
+              "properties": {
+                "messages": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "turns": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "recent540d": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "messages",
+                "turns",
+                "recent540d"
+              ],
+              "additionalProperties": false
+            },
+            "activity": {
+              "type": "object",
+              "properties": {
+                "how": {
+                  "minItems": 168,
+                  "maxItems": 168,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "onlineProb": {
+                  "minItems": 168,
+                  "maxItems": 168,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "required": [
+                "how",
+                "onlineProb"
+              ],
+              "additionalProperties": false
+            },
+            "bursts": {
+              "type": "object",
+              "properties": {
+                "intraGapMs": {
+                  "minItems": 21,
+                  "maxItems": 21,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "sizeDist": {
+                  "minItems": 4,
+                  "maxItems": 4,
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                }
+              },
+              "required": [
+                "intraGapMs",
+                "sizeDist"
+              ],
+              "additionalProperties": false
+            },
+            "latency": {
+              "type": "object",
+              "properties": {
+                "addressed": {
+                  "minItems": 21,
+                  "maxItems": 21,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "engaged": {
+                  "minItems": 21,
+                  "maxItems": 21,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "cold": {
+                  "minItems": 21,
+                  "maxItems": 21,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "late": {
+                  "type": "object",
+                  "properties": {
+                    "rate": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "delayMs": {
+                      "minItems": 21,
+                      "maxItems": 21,
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  },
+                  "required": [
+                    "rate",
+                    "delayMs"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "addressed",
+                "engaged",
+                "cold",
+                "late"
+              ],
+              "additionalProperties": false
+            },
+            "typing": {
+              "type": "object",
+              "properties": {
+                "cps": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "overheadMs": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "cps",
+                "overheadMs"
+              ],
+              "additionalProperties": false
+            },
+            "answerWhenAddressedEngaged": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "overlapRate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "replyRate": {
+              "type": "object",
+              "properties": {
+                "adjacent": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "nonAdjacent": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "adjacent",
+                "nonAdjacent"
+              ],
+              "additionalProperties": false
+            },
+            "mentionRate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "length": {
+              "type": "object",
+              "properties": {
+                "words": {
+                  "minItems": 21,
+                  "maxItems": 21,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "chars": {
+                  "minItems": 21,
+                  "maxItems": 21,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "p99Tokens": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "medianCharsByBucket": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "enum": [
+                      "XS",
+                      "S",
+                      "M",
+                      "L",
+                      "XL"
+                    ]
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "required": [
+                    "XS",
+                    "S",
+                    "M",
+                    "L",
+                    "XL"
+                  ]
+                },
+                "byCtx": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "enum": [
+                      "question_to_me",
+                      "addressed",
+                      "group_q",
+                      "media",
+                      "banter",
+                      "statement",
+                      "opener",
+                      "late"
+                    ]
+                  },
+                  "additionalProperties": {
+                    "minItems": 5,
+                    "maxItems": 5,
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "required": [
+                    "question_to_me",
+                    "addressed",
+                    "group_q",
+                    "media",
+                    "banter",
+                    "statement",
+                    "opener",
+                    "late"
+                  ]
+                }
+              },
+              "required": [
+                "words",
+                "chars",
+                "p99Tokens",
+                "medianCharsByBucket",
+                "byCtx"
+              ],
+              "additionalProperties": false
+            },
+            "partsByBucket": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "enum": [
+                  "XS",
+                  "S",
+                  "M",
+                  "L",
+                  "XL"
+                ]
+              },
+              "additionalProperties": {
+                "minItems": 4,
+                "maxItems": 4,
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "XS",
+                "S",
+                "M",
+                "L",
+                "XL"
+              ]
+            },
+            "casing": {
+              "type": "object",
+              "properties": {
+                "lowerStart": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "allCapsMsg": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "lowerStart",
+                "allCapsMsg"
+              ],
+              "additionalProperties": false
+            },
+            "punct": {
+              "type": "object",
+              "properties": {
+                "endPeriod": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "endQuestionGivenQ": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "spaceBeforeQ": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "multiExcl": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "ellipsis": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "curlyApostrophe": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "endPeriod",
+                "endQuestionGivenQ",
+                "spaceBeforeQ",
+                "multiExcl",
+                "ellipsis",
+                "curlyApostrophe"
+              ],
+              "additionalProperties": false
+            },
+            "accentOmission": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "negationNeKeep": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "variants": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              }
+            },
+            "laughs": {
+              "type": "object",
+              "properties": {
+                "rate": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "forms": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "allCapsShare": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "rate",
+                "forms",
+                "allCapsShare"
+              ],
+              "additionalProperties": false
+            },
+            "emoji": {
+              "type": "object",
+              "properties": {
+                "rate": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "p95PerMsg": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "repertoire": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "p": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    },
+                    "required": [
+                      "key",
+                      "p"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "rate",
+                "p95PerMsg",
+                "repertoire"
+              ],
+              "additionalProperties": false
+            },
+            "rates": {
+              "type": "object",
+              "properties": {
+                "swear": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "english": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "link": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "gif": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "image": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "selfCorrection": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "edit": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "swear",
+                "english",
+                "link",
+                "gif",
+                "image",
+                "selfCorrection",
+                "edit"
+              ],
+              "additionalProperties": false
+            },
+            "reactions": {
+              "type": "object",
+              "properties": {
+                "perSeen": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "byClass": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "enum": [
+                      "laugh",
+                      "media",
+                      "question",
+                      "announce",
+                      "sad",
+                      "other"
+                    ]
+                  },
+                  "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                      "lift": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "emojis": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "key": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "p": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "p"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": [
+                      "lift",
+                      "emojis"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "required": [
+                    "laugh",
+                    "media",
+                    "question",
+                    "announce",
+                    "sad",
+                    "other"
+                  ]
+                },
+                "pileOnLift": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "pileSame": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "perSeen",
+                "byClass",
+                "pileOnLift",
+                "pileSame"
+              ],
+              "additionalProperties": false
+            },
+            "affinity": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "initiative": {
+              "type": "object",
+              "properties": {
+                "openerRatePerHour": {
+                  "minItems": 168,
+                  "maxItems": 168,
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "quietGapMinMedian": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "pingRate": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "openerRatePerHour",
+                "quietGapMinMedian",
+                "pingRate"
+              ],
+              "additionalProperties": false
+            },
+            "aliasesUsedFor": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "inlineEmojiMap": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "version",
+        "settleByUserId",
+        "convGapMinByChannel",
+        "serverMeans",
+        "inlineEmojiMap"
+      ],
+      "additionalProperties": false,
+      "title": "data/stats/_global.json (§20)"
+    }
+  }
+}

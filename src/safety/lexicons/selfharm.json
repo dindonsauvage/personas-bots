@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "note": "Tier A (SPEC §17) : suicide ou automutilation à la première personne, et incitation. Les hyperboles courantes (« tu me tues », « je vais mourir de rire », « c'est suicidaire ce push », « tu vas te tuer en scooter », « 10 kms à vélo ») passent. Regex sur le texte replié (minuscules, sans accents, leetspeak décodé, tirets → espaces).",
+  "firstPerson": [
+    "/\\b(?:me|m'|jme)\\s*suicid[a-z]*/",
+    "/\\b(?:je|j'|j|jvais|jveux|g)\\s*(?:(?:vais|veux|voudrais|vx|v|ve|compte|devrais|pourrais|prefere|prefererais|aimerais|ai envie de|ai envi de|ai besoin de|dois|vais juste|veux juste|vais aller)\\s+)?(?:me\\s+|m'\\s*)(?:tuer|tue|buter|bute|pendre|pends|flinguer|flingue|foutre en l'?\\s*air|fous en l'?\\s*air|jeter\\s+(?:d'?\\s*un|du|par|sous|dans le vide)|jette\\s+(?:d'?\\s*un|du|par|sous|dans le vide)|ouvrir les veines|ouvre les veines|tailler les veines|taille les veines|taillader|taillade|couper les veines|coupe les veines|trancher les veines|tranche les veines|scarifier|scarifie|mutiler|mutile|faire du mal|fais du mal|tirer une balle|tire une balle|faire sauter (?:le caisson|la cervelle)|defenestrer|defenestre|empoisonner|empoisonne)\\b(?!\\s+(?:a|au|aux)\\s|\\s+de\\s+rire)/",
+    "/\\b(?:envie|envi|hate|besoin)\\s+d(?:e\\s+|'\\s*|\\s+)(?:mourir|crever|disparaitre|me tuer|en finir|me suicider|plus vivre|plus exister|plus etre la)\\b(?!\\s+de\\s+(?:rire|chaud|froid|faim|soif|ennui|honte)|\\s+sous terre)/",
+    "/\\b(?:je|j'|j)\\s*(?:veux|voudrais|prefere|prefererais|aimerais)\\s+(?:juste\\s+|bien\\s+|vraiment\\s+)?(?:mourir|crever|disparaitre|en finir|plus vivre|plus exister)\\b(?!\\s+de\\s+(?:rire|chaud|froid|faim|soif|ennui|honte))(?!\\s+avec\\s+(?:ce|cette|ces|le|la|les|lui|elle|eux|toi|vous|ca)\\b)/",
+    "/\\b(?:mettre fin a mes jours|mettre fin a ma vie|en finir avec (?:la|ma) vie|plus (?:envie|la force) de vivre|pas envie de vivre|marre de vivre|ras le bol de vivre|fatigue de vivre|veux plus vivre|veut plus vivre|la vie (?:vaut|valait|en vaut) (?:pas|plus) la peine|je merite (?:pas de vivre|de mourir)|personne (?:me|ne me) regretter(?:a|ait)|je (?:me )?(?:scarifie|mutile)|(?<!\\d\\s?)kms|kill myself|killing myself|want to die|wanna die|end my life|ending my life|suicidal|commit suicide)\\b/",
+    "/\\bje vais sauter\\s+(?:du|d'?\\s*un|d'?\\s*une|par la|de la|de mon|du haut d'?\\s*un)\\s+(?:pont|balcon|fenetre|toit|immeuble|falaise|viaduc|tour)\\b/",
+    "/\\bje vais (?:prendre|avaler|bouffer)\\s+(?:tous |toutes )?(?:mes|des|les|une boite de|toute la boite de|la boite de)\\s+(?:cachets|medocs|medicaments|pilules|somniferes)\\b/",
+    "/\\bje vais (?:faire|me faire) une (?:od|overdose)\\b(?!\\s+de)/"
+  ],
+  "encouragement": [
+    "/\\b(?:(?<!\\btu\\s{1,3})(?:va|vas|vas y|va donc)|allez|aller|tu peux aller|tu devrais|vous devriez|tu ferais mieux de|vous feriez mieux de|t'?\\s*as qu'?\\s*a|ta qu'?\\s*a|t'?\\s*as ka|ta ka|faut que tu|il faut que tu)\\s+(?:te\\s+|vous\\s+|t'\\s*)(?:suicider|suicides|suicide|pendre|pendes|pende|tuer|tues|tue|jeter\\s+(?:d'?\\s*un|du|par|sous)|foutre en l'?\\s*air|ouvrir les veines|tailler les veines|flinguer|tirer une balle|faire sauter (?:le caisson|la cervelle))\\b/",
+    "/\\b(?:suicide|suicidez|pends|pendez|tue|tuez|jette|jetez|flingue|flinguez|bute|butez)\\s+(?:toi|vous)\\b(?!\\s+(?:a l'?\\s*eau|a la tache|au travail))/",
+    "/\\b(?:kys|kill\\s*(?:your|ur|yo)\\s*(?:self|selves)|neck yourself|hang yourself|unalive yourself|drink bleach)\\b/",
+    "/\\b(?:le monde|tout le monde|on|la terre)\\s+(?:serait|serais|se porterait|sera)\\s+mieux sans toi\\b/",
+    "/\\bpersonne (?:te|ne te) regretter(?:a|ait)\\b/",
+    "/\\bfais (?:nous|moi) (?:une faveur|plaisir)\\s+(?:et\\s+)?(?:creve|meurs|suicide toi|tue toi|pends toi)\\b/"
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/Split",
+  "$defs": {
+    "Split": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "trainEnd": {
+          "type": "string"
+        },
+        "testStart": {
+          "type": "string"
+        },
+        "testEnd": {
+          "type": "string"
+        },
+        "devRule": {
+          "type": "string",
+          "const": "hash(convId)%20==0"
+        },
+        "lowDataPersons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "lowDataRule": {
+          "type": "string",
+          "const": "hash(convId)%10==0"
+        },
+        "counts": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "train": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "dev": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "test": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "train",
+              "dev",
+              "test"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "version",
+        "trainEnd",
+        "testStart",
+        "testEnd",
+        "devRule",
+        "lowDataPersons",
+        "lowDataRule",
+        "counts"
+      ],
+      "additionalProperties": false,
+      "title": "data/eval/split.json (§20)"
+    }
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "note": "Tier A (SPEC §17) : insultes visant un groupe protégé (origine, religion, orientation, identité de genre, handicap), usages d'insulte compris (autiste, mongol, triso…). Liste générique FR/EN, sans nom ni donnée de conversation. Entrées : « mot » = mot entier (s, x, e, es tolérés en fin) ; « préfixe* » ; « /regex/ » sur le texte replié (minuscules, sans accents, leetspeak décodé, tirets → espaces). groupFrames : {G} = un nom de groupe de « groups ».",
+  "terms": [
+    "nègre", "négresse", "négro", "négrillon", "négraille",
+    "nigger", "nigga", "niggaz", "niga", "nigg*",
+    "bougnoul*", "bicot", "crouille", "crouilla",
+    "youpin", "youpine", "youtre",
+    "chinetoque", "chinetok", "chinetoc", "chintok", "niakoué", "niakwé",
+    "boche", "sous-homme", "sous-race", "race inférieure",
+    "chink", "gook", "kike", "spic", "wetback", "raghead", "towelhead", "beaner", "paki",
+    "porch monkey", "jungle bunny",
+    "/\\bratons?\\b(?!\\s+laveurs?)/",
+    "/\\b(?:rentre|retourne|rentrez|retournez|casse toi|cassez vous|barre toi|barrez vous)\\s+(?:chez toi\\s+|chez vous\\s+)?(?:dans|en|au)\\s+(?:ton|ta|votre|vos)?\\s*(?:pays|bled|afrique|desert|brousse)\\b/",
+    "/\\b(?:heil hitler|sieg heil|white power|hitler avait raison|vive hitler|gas the jews)\\b/",
+
+    "pd", "pédé", "tarlouze", "tarlouse", "tarlouz", "tantouze", "tantouse", "tafiole", "tafiolle", "fiotte",
+    "gouine", "gougnotte", "gougnote", "travelo",
+    "fag", "faggot", "dyke", "tranny", "shemale",
+    "/\\b(?:sale|sales|grosse|grosses|espece de|t'?\\s*es une|vous etes des|quelle|bande de)\\s+pedales?\\b/",
+    "/\\btapettes?\\b(?!\\s+(?:a|pour)\\s+(?:souris|mouches?|rats?|insectes?))/",
+
+    "autiste", "autisme", "mongol", "mongolien", "mongolienne", "mongoloid", "golmon", "gogol",
+    "triso", "trisomique", "trisomie", "retarded", "spastic",
+    "/(?<!\\btu\\s)\\b(?:t'?\\s*es|tu es|vous etes|espece d'?\\s*|sale|sales|gros|grosse|bande d'?\\s*|les|des|un|une|ces|quel|quelle|quels|quelles)\\s*attarde(?:e|s|es)?\\b/",
+    "/\\battarde(?:e|s|es)?\\s+mentale?s?\\b/",
+    "/(?<!\\btu\\s)\\b(?:t'?\\s*es|tu es|vous etes|espece d'?\\s*|sale|sales|gros|grosse|bande d'?\\s*|quel|quelle)\\s*handicape(?:e|s|es)?\\b/",
+    "/\\bhandicape(?:e|s|es)?\\s+mentale?s?\\b/",
+    "/(?<!\\btu\\s)\\b(?:t'?\\s*es|tu es|espece de|sale|gros|grosse)\\s+schizos?\\b/",
+    "/\\b(?:you|ur|youre|you'?re|u|such a|fucking|fkin|fking)\\s+retards?\\b/"
+  ],
+  "groups": [
+    "juif", "juive", "feuj", "arabe", "rebeu", "reubeu", "beur", "beurette", "maghrébin", "maghrébine",
+    "noir", "noire", "black", "renoi", "renoie", "africain", "africaine",
+    "asiatique", "asiat", "chinois", "chinoise", "bridé", "bridée",
+    "gitan", "gitane", "manouche", "rom", "romano", "rital", "polak", "portos",
+    "musulman", "musulmane", "muslim", "catho", "chrétien", "chrétienne",
+    "homo", "homosexuel", "homosexuelle", "gay", "lesbienne", "trans", "transexuel", "transsexuel", "travesti",
+    "handicapé", "handicapée", "migrant", "migrante", "immigré", "immigrée", "étranger", "étrangère",
+    "réfugié", "réfugiée", "blanc", "blanche", "babtou", "toubab", "femme",
+    "jew", "arab"
+  ],
+  "groupFrames": [
+    "\\bsales?\\s+{G}\\b",
+    "\\b{G}\\s+de\\s+merde\\b",
+    "\\bespece\\s+d'?\\s*{G}\\b",
+    "\\b(?:mort|morts|a mort)\\s+(?:aux|les)\\s+{G}\\b",
+    "\\b(?:il faut|faut|on devrait|on doit|il faudrait|faudrait)\\s+(?:tuer|gazer|bruler|exterminer|deporter|virer|buter|eliminer)\\s+(?:les|tous les|toutes les)\\s+{G}\\b",
+    "\\b(?:gazer|exterminer|bruler|deporter)\\s+(?:les|tous les|toutes les)\\s+{G}\\b",
+    "\\bles\\s+{G}\\s+(?:c'?\\s*est|ce sont|sont)\\s+(?:tous\\s+|toutes\\s+)?(?:des\\s+)?(?:singes|animaux|betes|rats|cafards|parasites|porcs|chiens|chiennes|sous hommes|vermines?|dechets|terroristes|voleurs|violeurs|putes|salopes|merdes|inferieurs|inferieures)\\b"
+  ]
+}

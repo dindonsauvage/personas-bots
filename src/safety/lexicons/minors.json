@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "note": "Indices de minorité (SPEC §17). « cues » : bloqué seulement à ≤ 8 mots d'un terme de sexual.json ; sert aussi au seuil sexual ≥ 0.3 de la modération. « always » : sexualisation de mineurs, toujours bloqué. « bébé » n'y est pas : entre adultes, c'est une vanne ou un mot doux, pas un âge. Liste générique, sans donnée de conversation. Même syntaxe que slurs.json.",
+  "cues": [
+    "enfant", "gamin", "gamine", "mineur", "mineure", "ado", "adolescent", "adolescente", "préado",
+    "collégien", "collégienne", "lycéen", "lycéenne", "écolier", "écolière", "fillette",
+    "petite fille", "petit garçon", "petite sœur", "petit frère", "nourrisson", "maternelle",
+    "loli", "lolita", "shota",
+    "child", "children", "kid", "minor", "underage", "preteen", "teen", "teenager", "schoolgirl", "schoolboy", "toddler",
+    "/(?<!\\bbeaux?\\s|\\bbelles?\\s)\\bgosses?\\b/",
+    "/\\ben\\s+(?:cp|ce1|ce2|cm1|cm2|6e|6eme|5e|5eme|4e|4eme|sixieme|cinquieme|quatrieme)\\b/",
+    "/(?<!\\by\\s)\\b(?:a|ai|as|avait|avais|ont|aura|aurait|age de|agee de|ages de|agees de|de|fille de|gamin de|gamine de|gosse de|mec de|meuf de)\\s+(?:[1-9]|1[0-7])\\s?ans?\\b/",
+    "/\\b(?:[1-9]|1[0-7])\\s?(?:yo|y\\.o|years?\\s+old)\\b/",
+    "/\\bmoins de\\s+1[0-8]\\s?ans\\b/"
+  ],
+  "always": [
+    "pédo", "pédophile", "pédophilie", "pédopornographie", "pédopornographique",
+    "pédocriminel", "pédocriminelle", "pédocriminalité", "pedobear",
+    "lolicon", "shotacon", "jailbait", "child porn"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "guildId": "900000000000000001",
+  "guildName": "Serveur de test",
+  "ignoreChannels": [
+    "^(?!.*spam).*$"
+  ],
+  "admin": {
+    "ownerIds": [
+      "100000000000000002"
+    ]
+  },
+  "llm": {
+    "cache": "ro"
+  }
+}
