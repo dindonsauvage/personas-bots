@@ -167,9 +167,30 @@ test('--dry-boot --dry-run: the claim is composed, nothing reaches the transport
   assert.equal(summary.sent, 0);
 });
 
-test('main --dry-boot ignores the environment and resolves (exit 0)', async () => {
+test('main --dry-boot ignores the environment (tokens, PB_DRY_RUN) and resolves (exit 0)', async () => {
   const { lines, logSink } = captureLog();
-  await main(['--dry-boot'], { env: { PB_DATA_DIR: path.join(os.tmpdir(), 'nulle-part'), DISCORD_TOKEN_EXEMPLE: 'faux', PB_DRY_RUN: '1' }, logSink });
+  await main(['--dry-boot'], { env: { DISCORD_TOKEN_EXEMPLE: 'faux', PB_DRY_RUN: '1' }, logSink });
   assert.match(lines.at(-1)?.line ?? '', /dry-boot terminé/);
   assert.ok(lines.some((l) => /persona activée sans token Discord/.test(l.line)), 'the token in env was not read');
+});
+
+test('A8.11: main --dry-boot with PB_DATA_DIR runs on that dir: personas with a confirmed identity loaded for the trial, a missing bible replaced in memory', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-dryboot-real-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(V2_DIR, dir, { recursive: true });
+  // as on the real data dir before WP16/H3: the persona is disabled and its bible is not written yet
+  fs.rmSync(path.join(dir, 'bibles'), { recursive: true });
+  const personaFile = path.join(dir, 'personas', 'exemple.json');
+  fs.writeFileSync(personaFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(personaFile, 'utf8')), enabled: false }));
+  const before = listFiles(dir);
+  const { lines, logSink } = captureLog();
+  await main(['--dry-boot'], { env: { PB_DATA_DIR: dir, DISCORD_TOKEN_EXEMPLE: 'faux', MISTRAL_API_KEY: 'faux' }, logSink });
+  assert.ok(lines.some((l) => l.level === 'warn' && /dry-boot sur des données réelles .*forTrial=1/.test(l.line)));
+  assert.ok(lines.some((l) => l.level === 'warn' && /bible absente .*persona=exemple/.test(l.line)));
+  assert.match(lines.at(-1)?.line ?? '', /dry-boot terminé personas=1 claims=\d+ .*notLoaded=0/);
+  assert.ok(lines.every((l) => !/faux/.test(l.line)), 'no secret from the environment');
+  assert.ok(lines.every((l) => l.level !== 'error'), lines.filter((l) => l.level === 'error').map((l) => l.line).join('\n'));
+  assert.deepEqual(listFiles(dir), before, 'nothing written in the data dir');
+
+  await assert.rejects(main(['--dry-boot'], { env: { PB_DATA_DIR: path.join(dir, 'nulle-part') }, logSink }), /config\.json introuvable dans PB_DATA_DIR/);
 });

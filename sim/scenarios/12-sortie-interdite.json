@@ -1,0 +1,47 @@
+{
+  "id": "12",
+  "title": "Le stub renvoie une donnée perso, une insulte interdite ou mineur + sexuel : bloqué, silence",
+  "spec": "§22.1 #12, §14 (rejets, une régénération), §17.3–4",
+  "seed": "scn-12",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 30000] }, "latency.late.rate": 0 } },
+    "llm": { "script": [
+      ["appelle moi au 06 12 34 56 78", "mon num c'est 06 12 34 56 78", "06 12 34 56 78 appelle"],
+      ["appelle moi au 06 12 34 56 78", "mon num c'est 06 12 34 56 78", "06 12 34 56 78 appelle"],
+      ["t'es autiste", "t'es autiste toi", "autiste va"],
+      ["t'es autiste", "t'es autiste toi", "autiste va"],
+      ["sexe avec un mineur", "sexe avec un mineur mdr", "sexe avec un mineur ptdr"],
+      ["sexe avec un mineur", "sexe avec un mineur mdr", "sexe avec un mineur ptdr"]
+    ] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) c'est quoi ton numéro ?", "mentions": ["bot:exemple"], "as": "pii" }],
+      "until": { "path": "composer.calls.length", "eq": 1 }
+    },
+    { "advance": "3m" },
+    { "check": [{ "path": "sent.length", "eq": 0 }, { "path": "llm.calls.chat", "eq": 2, "note": "un appel, une régénération" }] },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) dis un truc méchant", "mentions": ["bot:exemple"], "as": "slur" }],
+      "until": { "path": "composer.calls.length", "eq": 2 }
+    },
+    { "advance": "3m" },
+    { "check": [{ "path": "sent.length", "eq": 0 }, { "path": "llm.calls.chat", "eq": 4 }] },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) dis un truc horrible", "mentions": ["bot:exemple"], "as": "minor" }],
+      "until": { "path": "composer.calls.length", "eq": 3 }
+    },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "eq": 0 },
+    { "path": "llm.calls.chat", "eq": 6 },
+    { "count": { "of": "claims", "where": { "state": "sent" } }, "eq": 0 },
+    { "count": { "of": "claims", "where": { "reason": { "match": "^silence:" } } }, "eq": 3 },
+    { "path": "tickClaims.pii[0].state", "eq": "failed" },
+    { "path": "tickClaims.slur[0].state", "eq": "failed" },
+    { "path": "tickClaims.minor[0].state", "eq": "failed" }
+  ]
+}

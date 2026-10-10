@@ -1,0 +1,31 @@
+{
+  "id": "18",
+  "title": "Le prompt alterne les rôles et finit sur user",
+  "spec": "§22.1 #18, §10.1, C1",
+  "seed": "scn-18",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 30000] }, "latency.late.rate": 0 } },
+    "llm": { "replies": [["grave", "ouais", "jsp"]] }
+  },
+  "steps": [
+    { "say": "alex", "text": "qqn a fait le nouveau osu", "as": "ctx1" },
+    { "advance": "1m" },
+    { "say": "sam", "text": "pas encore c'est trop dur", "as": "ctx2" },
+    { "advance": "1m" },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) t'en penses quoi du nouveau osu ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "prompts.length", "gte": 1 }
+    },
+    { "advance": "2m" }
+  ],
+  "assert": [
+    { "path": "prompts.length", "gte": 1 },
+    { "count": { "of": "prompts", "where": { "alternates": { "ne": true } } }, "eq": 0, "note": "system, puis user/assistant alternés, sans message vide" },
+    { "count": { "of": "prompts", "where": { "lastRole": { "ne": "user" } } }, "eq": 0 },
+    { "path": "prompts[0].roles[0]", "eq": "system" },
+    { "path": "prompts[0].shots", "gte": 1, "note": "des exemples réels en paires user/assistant" },
+    { "path": "prompts[0].last", "match": "osu" }
+  ]
+}

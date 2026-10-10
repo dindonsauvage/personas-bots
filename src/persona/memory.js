@@ -5,7 +5,10 @@
  * - **Summary**, per channel: ≤ 120 words "where the conversation stands", written by the cheap route (JSON mode,
  *   temperature 0.2) from a neutral render of the turns since the last summary plus the previous summary, when
  *   ≥ `memory.summaryEvery` turns have fallen out of the prompt window, or when a conversation closes (gap > convGap
- *   after ≥ 10 turns). Injected only when the prompt window does not reach the start of the conversation.
+ *   after ≥ 10 turns). Injected only when the prompt window does not reach the start of the conversation; the
+ *   previous conversation's summary only while it is < 6 h old (A8.7); an initiative opener asks for the channel's
+ *   summary whatever the window and its age (`includeSummary: true`, A8.9). The injected text (resume, then running
+ *   jokes, then open questions) is capped at 120 words in total (A8.7).
  * - **Facts** `{subject, category, text, sourceIds, conf, expiresAt}`, from the same call: whitelisted categories and
  *   the safety.factAllowed privacy gate (every person's private terms included, A7.6). Plans expire at their deadline
  *   + 2 d, the others after `memory.factsTtlDays`. ≤ 5 about the people in the window, never about the persona's twin.
@@ -14,7 +17,9 @@
  *
  * Privacy and twin rules:
  * - a fact must cite (by line number) at least one HUMAN message of the batch: a bot's line never becomes a fact
- *   about a person. Its `sourceIds` are every message the call saw (reply targets quoted in "↪" included) plus the
+ *   about a person; and its subject (`qui`) must be grounded in its cited human lines (A8.7): the author of one of
+ *   them, a person one of them names or mentions, or the person one of them replies to (a bot's line naming someone
+ *   grounds nothing). Its `sourceIds` are every message the call saw (reply targets quoted in "↪" included) plus the
  *   previous summary it read (`summary:<channelId>:<uptoSeq>`), so deleting any of them deletes the fact (§12), and
  *   a summary that goes stale takes the facts derived through it along (A7.9);
  * - a deleted message marks the summaries that may contain it stale (Store.purgeMessage): a stale summary is never
@@ -123,6 +128,12 @@ const INPUT_MAX_TOKENS = 4500;
  */
 const OUTPUT_MAX_TOKENS = 1500;
 const SUMMARY_WORDS = 120;
+/** A8.7: the summary injected in a prompt (resume + running jokes + open questions) is capped at this many words. */
+const PROMPT_SUMMARY_WORDS = 120;
+/** A part of the injected summary is clipped only if at least this many words fit; else it is left out. */
+const PROMPT_SUMMARY_MIN_PART = 8;
+/** A8.7: the previous conversation's summary is injected only while it is younger than this. */
+const PREV_SUMMARY_MAX_AGE_MS = 6 * 3_600_000;
 const ITEM_WORDS = 25;
 const FACT_WORDS = 30;
 const MAX_ITEMS = 5;
@@ -450,9 +461,12 @@ function items(v, words) {
 
 /**
  * Summary text for a prompt (also the "previous summary" of the next call): resume, running jokes, open questions.
+ * With `maxWords` (the prompt, A8.7) the parts are taken in that order while they fit; the first that does not is
+ * clipped (when at least PROMPT_SUMMARY_MIN_PART words are left), the rest is left out.
  * @param {unknown} data a summaries row's data
+ * @param {number} [maxWords]
  */
-function summaryText(data) {
+function summaryText(data, maxWords = Infinity) {
   if (!isObj(data)) return '';
   /** @param {unknown} v */
   const joined = (v) => {
@@ -466,7 +480,20 @@ function summaryText(data) {
   if (jokes) parts.push(`Blagues en cours : ${jokes}`);
   const questions = joined(data.questions_ouvertes);
   if (questions) parts.push(`Questions en suspens : ${questions}`);
-  return parts.filter(Boolean).join(' ');
+  /** @type {string[]} */
+  const out = [];
+  let left = maxWords;
+  for (const p of parts.filter(Boolean)) {
+    const n = p.split(' ').filter(Boolean).length;
+    if (n <= left) {
+      out.push(p);
+      left -= n;
+      continue;
+    }
+    if (left >= PROMPT_SUMMARY_MIN_PART) out.push(clipWords(p, left));
+    break;
+  }
+  return out.join(' ');
 }
 
 /**
@@ -582,11 +609,12 @@ class Memory {
     if (o.includeSummary !== true) {
       const view = this._channelView(channelId, now, o);
       // §12: only when the window does not reach the conversation start, and only a summary of this conversation or
-      // of the one right before it
+      // of the one right before it; the one before only while it is fresh (A8.7: < 6 h)
       if (view.windowStartSeq === null || view.windowStartSeq <= view.convStartSeq) return null;
       if (s.uptoSeq < view.convStartSeq - 1) return null;
+      if (s.uptoSeq < view.convStartSeq && now - s.ts >= PREV_SUMMARY_MAX_AGE_MS) return null;
     }
-    const text = safeSentences(summaryText(s.data), this.denylist);
+    const text = safeSentences(summaryText(s.data, PROMPT_SUMMARY_WORDS), this.denylist);
     return text ? this._forViewer(text, personaId) : null;
   }
 
@@ -889,9 +917,16 @@ class Memory {
         continue;
       }
       // only what a human wrote becomes a fact about a person; a bot's line never does
-      const human = citedTurns(f.sources, shown).filter((t) => t.author.kind === 'human');
+      const cited = citedTurns(f.sources, shown);
+      const human = cited.filter((t) => t.author.kind === 'human');
       if (!human.length) {
         drop('source');
+        continue;
+      }
+      // A8.7: the subject must be someone the cited HUMAN lines are about (author, named, mentioned, replied to): a
+      // bot's line naming someone never grounds a fact about him either
+      if (!this._groundedSubjects(human).has(subject)) {
+        drop('grounding');
         continue;
       }
       if (this._isForgotten([subject, ...this._named(text)], human, forgotten)) {
@@ -976,6 +1011,30 @@ class Memory {
   /** Persons a text names. @param {string} text @returns {PersonId[]} */
   _named(text) {
     return [...new Set(this.people.matchNames(text).map((m) => m.personId))];
+  }
+
+  /**
+   * Who a fact citing these lines may be about (A8.7): their human authors, the persons they name or mention, and
+   * the persons they reply to.
+   * @param {readonly Turn[]} cited
+   * @returns {Set<PersonId>}
+   */
+  _groundedSubjects(cited) {
+    /** @type {Set<PersonId>} */
+    const out = new Set();
+    /** @param {string|null|undefined} userId */
+    const human = (userId) => {
+      if (!userId) return;
+      const c = this.people.classify(userId);
+      if (c.kind === 'human' && c.personId) out.add(c.personId);
+    };
+    for (const t of cited) {
+      if (t.author.kind === 'human' && t.author.personId) out.add(t.author.personId);
+      for (const p of this._named(t.text)) out.add(p);
+      for (const u of t.mentions?.userIds ?? []) human(u);
+      human(t.replyTo?.authorId);
+    }
+    return out;
   }
 
   /**
@@ -1106,10 +1165,13 @@ class Memory {
    * through those summaries. The latest summary is regenerated at the next summary job.
    * @param {string} messageId
    * @param {string|null} [channelId]  the event's channel (when the message itself is not stored)
+   * @param {{ purged?: boolean }} [o]  purged: Store.purgeMessage already ran for it (the Director's TranscriptStore
+   *   does it on markDeleted): only the facts derived through the stale summaries are left to purge (one facts scan
+   *   instead of two)
    * @returns {{ facts: number, summaryStale: boolean }}
    */
-  onDelete(messageId, channelId = null) {
-    const r = this.store.purgeMessage(messageId, channelId);
+  onDelete(messageId, channelId = null, o = {}) {
+    const r = o.purged ? { facts: 0, summaryStale: false } : this.store.purgeMessage(messageId, channelId);
     const ch = this.store.turns.get(messageId)?.turn.channelId ?? channelId;
     const facts = r.facts + (ch ? this._purgeStaleDerived(ch) : 0);
     this.log.debug('mémoire : message supprimé', { channel: ch, removed: facts, summaryStale: r.summaryStale });

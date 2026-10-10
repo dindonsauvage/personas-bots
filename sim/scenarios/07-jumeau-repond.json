@@ -1,0 +1,25 @@
+{
+  "id": "07",
+  "title": "Le jumeau poste après la planification : twin-answered",
+  "spec": "§22.1 #7, §9.3 règle 3",
+  "seed": "scn-07",
+  "world": {
+    "model": { "weights": { "addr": 20 }, "b": -7 },
+    "composer": { "kind": "stub", "delayMs": 3000 }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "lea", "text": "camille, ton avis sur le trailer ?", "as": "m" }],
+      "until": { "path": "activeClaim.exemple", "present": true }
+    },
+    { "capture": { "c": "activeClaim.exemple.id" } },
+    { "check": [{ "path": "tick.m.addr.bots.exemple.why", "eq": "name", "note": "vocatif, jumeau absent : 0,7, pas une adresse explicite au bot" }] },
+    { "say": "camille", "text": "il est pas fou franchement", "as": "twin" },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "claim.c.state", "eq": "cancelled" },
+    { "path": "claim.c.reason", "eq": "twin-answered" },
+    { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 0 }
+  ]
+}

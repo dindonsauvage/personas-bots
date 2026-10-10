@@ -9,6 +9,7 @@
  * - every config field has a default, so `{ "version": 2 }` is a valid global config.
  */
 const { z } = require('zod');
+const { CHANNEL_KINDS, DEFAULT_CHANNEL_KINDS } = require('../core/channelKinds');
 
 // ───────────────────────────── primitives ─────────────────────────────
 
@@ -185,6 +186,11 @@ const PersonStatsSchema = z.object({
   affinity: z.record(z.string(), NonNeg),
   /** §8.1 fatigue denominator: P's p90 of own turns per 10 min in a channel (pipeline step 05); absent = 3. */
   fatigue: z.object({ p90Per10Min: z.number().positive() }).optional(),
+  /**
+   * §14 threshold_P (AMENDMENTS A8.5): the 10th percentile of the candidate score S on real dev-split replies, written
+   * by WP15. Absent: the composer accepts the best non-rejected candidate.
+   */
+  scoreThreshold: z.number().optional(),
   initiative: z.object({ openerRatePerHour: PerHow, quietGapMinMedian: NonNeg, pingRate: Prob }),
   aliasesUsedFor: z.record(z.string(), z.array(z.string())),
 }).meta({ id: 'PersonStats', title: 'data/stats/<personId>.json (§20)' });
@@ -346,6 +352,19 @@ const DEFAULT_PRICES = {
 
 const ROUTE_NAMES = /** @type {const} */ (['reply', 'replyAddressed', 'cheap', 'embed', 'moderation', 'vision', 'judge']);
 
+/**
+ * AMENDMENTS A8.3: Mistral's rate limits are per MODEL (free tier, measured 2026-10-10: ministral-14b 30 req/min,
+ * ministral-8b 188, ministral-3b 750, embed 60, moderation 100), with a margin. A model id also matches its "-latest"
+ * and dated aliases (same quota); a model not listed here gets the rps of the route that calls it.
+ */
+const DEFAULT_MODEL_RPS = {
+  'ministral-14b-latest': 0.45,
+  'ministral-8b-latest': 2.5,
+  'ministral-3b-latest': 10,
+  'mistral-embed': 0.9,
+  'mistral-moderation-2603': 1.5,
+};
+
 const LlmSchema = z.strictObject({
   providers: z.record(Id, ProviderSchema).default(() => ({
     mistral: {
@@ -371,6 +390,12 @@ const LlmSchema = z.strictObject({
     judge: route('mistral-large-2512', 'ministral-14b-latest', 0.4),
   }),
   prices: z.record(z.string(), PriceSchema).default(() => structuredClone(DEFAULT_PRICES)),
+  /**
+   * Max call starts per second per model (A8.3), on top of the route and global limits. Absent: DEFAULT_MODEL_RPS. A
+   * configured table REPLACES the defaults (same rule as `prices`): list every model to limit; `{}` turns the
+   * per-model limits off.
+   */
+  modelRps: z.record(z.string().min(1), z.number().positive()).default(() => ({ ...DEFAULT_MODEL_RPS })),
   /** How long a tier-blocked primary model is skipped before it is retried (A1: 1 h). */
   fallbackRetryMs: NonNegInt.default(3_600_000),
   concurrency: PosInt.default(3),
@@ -410,6 +435,12 @@ const GlobalConfigSchema = z.strictObject({
   timeZone: z.string().min(1).refine(isValidTimeZone, { message: 'fuseau horaire IANA inconnu' }).default('Europe/Paris'),
   ignoreChannels: z.array(RegexPattern).default(() => ['^(?!.*spam).*$']),
   threadPolicy: z.enum(['self', 'parent', 'either']).default('self'),
+  /**
+   * AMENDMENTS A8.6 (src/core/channelKinds.js): ordered { pattern, kind } over channel names, first match wins; no
+   * match → `thread` for a thread, else `general`. Same mapping offline (index `channel_kind`) and live (retrieval).
+   */
+  channelKinds: z.array(z.strictObject({ pattern: RegexPattern, kind: z.enum(CHANNEL_KINDS) }))
+    .default(() => DEFAULT_CHANNEL_KINDS.map((r) => ({ ...r }))),
   paths: section({
     people: z.string().min(1).default('identity/people.json'),
     denylist: z.string().min(1).default('safety/denylist.json'),
@@ -691,6 +722,7 @@ module.exports = {
   isValidTimeZone,
   parseOrThrow,
   DEFAULT_PRICES,
+  DEFAULT_MODEL_RPS,
   ROUTE_NAMES,
   EMITTED,
   BucketSchema,

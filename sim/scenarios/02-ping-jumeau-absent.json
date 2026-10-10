@@ -1,0 +1,23 @@
+{
+  "id": "02",
+  "title": "Un ping au bot, jumeau AWAY : une réponse, latence ≥ p10 adressé",
+  "spec": "§22.1 #2, §8.4, §9.1",
+  "seed": "scn-02",
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) tu fais quoi ce soir ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "gte": 1 }
+    },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "eq": 1 },
+    { "path": "sent[0].personaId", "eq": "exemple" },
+    { "path": "sent[0].ts", "gte": { "add": ["$t.ping", "$q.exemple.addressed.p10"] } },
+    { "path": "tick.ping.cands.exemple.twin", "eq": "AWAY" },
+    { "path": "tick.ping.cands.exemple.cond", "eq": "addressed" },
+    { "path": "tick.ping.claims.length", "eq": 1 },
+    { "path": "tickClaims.ping[0].state", "eq": "sent" },
+    { "path": "tickClaims.ping[0].sentIds.length", "eq": 1 }
+  ]
+}

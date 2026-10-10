@@ -289,6 +289,76 @@ test('compose: the cue names the CURRENT anchor author after a Director re-ancho
   assert.equal(liveReason(makeClaim({ plan }), null, s.persona, s.people, NOW), 'Alex te parle');
 });
 
+test('A8.4: maxPersonaCalls bounds the persona calls (no regeneration with one left; nothing at all with none)', async () => {
+  const copy = "j ai arrêté pour ma santé mentale\nj ai arrêté pour ma santé mentale";
+  const one = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
+  const r1 = await compose(makeClaim(), composeDeps(one, { maxPersonaCalls: 1 }));
+  assert.deepEqual([r1.kind, r1.kind === 'silence' && r1.reason, r1.meta.calls], ['silence', 'no-survivor', 1]);
+  assert.equal(chats(one).length, 1);
+
+  const none = await scene();
+  const r0 = await compose(makeClaim(), composeDeps(none, { maxPersonaCalls: 0 }));
+  assert.deepEqual([r0.kind, r0.kind === 'silence' && r0.reason, r0.meta.calls], ['silence', 'appels-llm', 0]);
+  assert.equal(none.stub.calls.length, 0, 'not even the retrieval embedding');
+
+  const two = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
+  const r2 = await compose(makeClaim(), composeDeps(two, { maxPersonaCalls: 2 }));
+  assert.deepEqual([r2.kind, r2.meta.calls], ['speak', 2]);
+});
+
+test('A8.5: threshold_P comes from stats.scoreThreshold (absent: the best non-rejected candidate)', async () => {
+  const { persona } = await setup();
+  const high = /** @type {any} */ ({ ...persona, stats: { ...persona.stats, scoreThreshold: 1e9 }, styleCard: persona.styleCard });
+  Object.setPrototypeOf(high, Object.getPrototypeOf(persona));
+  const s1 = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  const r1 = await compose(makeClaim(), { ...composeDeps(s1), persona: high });
+  assert.deepEqual([r1.kind, r1.kind === 'silence' && r1.reason, r1.meta.calls], ['silence', 'no-survivor', 2], 'nobody reaches the threshold');
+
+  const low = /** @type {any} */ ({ ...high, stats: { ...persona.stats, scoreThreshold: -1e9 } });
+  Object.setPrototypeOf(low, Object.getPrototypeOf(persona));
+  const s2 = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  assert.equal((await compose(makeClaim(), { ...composeDeps(s2), persona: low })).kind, 'speak');
+  assert.equal(persona.stats.scoreThreshold, undefined);
+  const s3 = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  assert.equal((await compose(makeClaim(), composeDeps(s3))).kind, 'speak', 'no threshold in the stats');
+});
+
+test('A8.9: memory gets the window start, and an initiative claim asks for the summary whatever the window', async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  /** @type {unknown[][]} */
+  const memCalls = [];
+  const memory = { forPrompt: (/** @type {unknown[]} */ ...args) => { memCalls.push(args); return null; } };
+  await compose(makeClaim(), composeDeps(s, { memory }));
+  await compose(makeClaim({ id: 'c3', kind: 'initiative', cond: 'cold', anchorId: null, plan: makePlan({ ctxType: 'opener' }) }), composeDeps(s, { memory }));
+  const [reply, opener] = memCalls.map((a) => /** @type {Record<string, unknown>} */ (a[4]));
+  assert.equal(reply.includeSummary, undefined);
+  assert.equal(typeof reply.windowStartSeq, 'number');
+  assert.equal(opener.includeSummary, true);
+});
+
+test('memory windowStartSeq (LEFT review): a pinned anchor that starts the window counts; a pin above the window does not', async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  // the window holds the 3 newest turns (seq 3, 4, 5)
+  const config = { ...s.config, transcript: { ...s.config.transcript, promptTurns: 3 } };
+  /** @type {unknown[]} */
+  const starts = [];
+  const memory = { forPrompt: (/** @type {unknown[]} */ ...args) => { starts.push(/** @type {any} */ (args[4]).windowStartSeq); return null; } };
+  // anchor = seq 3, the oldest turn of the window: the window starts there (not at seq 4)
+  await compose(makeClaim({ anchorId: '700000000000000003' }), composeDeps(s, { memory, config }));
+  // anchor = seq 1, above the window (rendered "plus haut"): the window still starts at seq 3
+  await compose(makeClaim({ anchorId: '700000000000000001' }), composeDeps(s, { memory, config }));
+  assert.deepEqual(starts, [3, 3]);
+});
+
+test('pins: a recent turn naming the bot by one of its aliases is pinned like a mention (WP12 review)', async () => {
+  const s = await scene();
+  s.transcript.upsert(liveTurn({ id: '700000000000000010', by: 'sam', text: 'bot camille tu dors ?', at: NOW - 60_000 }, s.people));
+  const deps = { ...composeDeps(s), config: s.config, channel: { id: 'c', name: 'x', kind: null }, anchorRng: makeRng('a') };
+  const ctx = gatherContext(makeClaim(), deps, NOW);
+  assert.ok(ctx.pinIds.includes('700000000000000010'));
+  assert.ok(!ctx.pinIds.includes('700000000000000001'), 'an ordinary turn is not pinned');
+});
+
 test('compose: deterministic for the same claim and deps', async () => {
   const responder = () => ['jsp frr', 'grave\nle mode taiko est trop dur', 'ouais'];
   const a = await compose(makeClaim(), composeDeps(await scene({ responder })));

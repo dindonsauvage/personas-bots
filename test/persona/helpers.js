@@ -113,6 +113,7 @@ function globalConfig(llm = {}) {
     guildName: 'Serveur de test',
     llm: {
       rps: 1000,
+      modelRps: {},
       routes: {
         reply: route('mistral-large-2512'), cheap: route('ministral-14b-latest'), embed: route('mistral-embed'),
         moderation: route('mistral-moderation-2603'), judge: route('ministral-14b-latest'),

@@ -61,8 +61,11 @@ const { nullLogger } = require('./log');
  * @property {ReadonlySet<string>} [quietGates]  gates left out of the line (still in the trace)
  */
 
-/** Gates that hold for most personas on most ticks: listing them would drown the line. */
-const QUIET_GATES = new Set(['disabled', 'not-allowed', 'author']);
+/**
+ * Gates that hold for most personas on most ticks: listing them would drown the line. `decided`: a fresh tick of a
+ * dropped claim (§9.3 rule 2) on turns already decided, where only that persona draws again.
+ */
+const QUIET_GATES = new Set(['disabled', 'not-allowed', 'author', 'decided']);
 const SHOW_MIN_H = 0.05;
 const SHOW_MAX = 3;
 

@@ -35,6 +35,13 @@
  *   A live message that the history fetch also returned is left out of the merge: it stays live and keeps its tick.
  *   Typing events of a buffered channel are dropped (stale by then).
  *
+ * Gap fill after a new session (AMENDMENTS A8.8): a client whose session could not be resumed comes back with a new
+ * one (discord.js re-identifies and emits `shardReady` again; a resumed session replays what it missed and emits
+ * `shardResume`). Events sent while it was away are lost for it. If no other client was connected all along (a host
+ * network outage takes every client down together), every allowed channel is filled again exactly as at boot (the
+ * newest `gapFillMax` messages after `lastSeenId`, live events of the channel buffered meanwhile), one pass at a time.
+ * The guild emojis are loaded again then (and retried with a back-off) while their first load failed.
+ *
  * Transport (sender.js for the writes): sendTyping (+ startTyping / stopTyping, the transport-owned 8 s loop), send,
  * react, setStatus, fetchMessage, fetchHistory, guildEmojis; plus channelInfo for the Director. Reads (fetches) go
  * through any ready client, the next one on failure. dryRun: see sender.js. Never logs message text or tokens.
@@ -84,6 +91,9 @@ const { createAdmin } = require('./admin');
  * @property {boolean} ready
  * @property {Promise<void>} settled  resolves at the first ready, or when the login fails
  * @property {() => void} settle
+ * @property {boolean} wasReady  the first `clientReady` came (a later `shardReady` is a new session, A8.8)
+ * @property {number|null} upSince  since when it has received every event (its first ready, or its last new session)
+ * @property {number|null} downAt  when it lost the gateway (disconnect, reconnecting, invalidated); null while connected
  */
 
 /** @typedef {(ev: CoreEvent) => (void|Promise<unknown>)} EventSink */
@@ -125,6 +135,9 @@ const EV = Object.freeze({
 });
 
 const DEDUPE_MAX = 20_000;
+/** Guild emojis whose first load failed are loaded again after this, doubling up to EMOJI_RETRY_MAX_MS. */
+const EMOJI_RETRY_MIN_MS = 60_000;
+const EMOJI_RETRY_MAX_MS = 30 * 60_000;
 const ANCHOR_MEMORY = 5_000;
 const MAX_ANCHORS_PER_CHANNEL = 50;
 const PAGE = 100;
@@ -231,6 +244,23 @@ class Lanes {
     this.planned = true;
     this.waiting = new Set(channelIds);
     for (const ch of [...this.map.keys()]) if (!this.waiting.has(ch)) this.release(ch);
+  }
+
+  /**
+   * Buffers the new events of these channels again (gap fill after a new session, A8.8) until `release`. Jobs already
+   * running finish.
+   * @param {Iterable<string>} channelIds
+   */
+  hold(channelIds) {
+    for (const ch of channelIds) {
+      this.waiting.add(ch);
+      this.lane(ch).wait = true;
+    }
+  }
+
+  /** Channels whose events are buffered. @returns {string[]} */
+  held() {
+    return [...this.waiting];
   }
 
   /** @param {string} ch */
@@ -384,6 +414,7 @@ function toTarget(t) {
  *   createClient?: (personaId: PersonaId) => ClientLike,
  *   readyTimeoutMs?: number,
  *   knownModes?: readonly string[],
+ *   memory?: { forget(who: string): number }|null,
  * }} o
  *   people: the shared People (bot user ids are registered in it at ready).
  *   store: lastSeenId, channel names (without a registerChannel target), mutes and the other admin state; null
@@ -392,10 +423,11 @@ function toTarget(t) {
  *     target's own `transcripts`; none = no reply excerpts from history, no anchors.
  *   policy: default createChannelPolicy over the enabled personas.
  *   createClient: discord.js Client factory (tests pass fakes; nothing connects before start()).
+ *   memory: persona/memory.js Memory, for `pb forget` (A8.9); null: the admin deletes the store's facts only.
  */
 function createGateway({
   config, people, clock, log = nullLogger, store = null, transcripts = null, policy, llm = null,
-  createClient = defaultCreateClient, readyTimeoutMs = 30_000, knownModes,
+  createClient = defaultCreateClient, readyTimeoutMs = 30_000, knownModes, memory = null,
 }) {
   if (!people) throw new Error('createGateway : `people` (core/people.js) est requis');
   const g = config.global;
@@ -421,6 +453,17 @@ function createGateway({
   let stopped = false;
   let readyEmitted = false;
   let bootstrapped = 0;
+  /** the boot bootstrap is over: a new session from now on needs a gap fill (A8.8) */
+  let bootstrapDone = false;
+  /** a new session came during the boot bootstrap: fill once it is over */
+  let refillAfterBoot = false;
+  /** @type {Promise<void>|null} the gap fill in progress */
+  let refilling = null;
+  let refillAgain = false;
+  let refills = 0;
+  /** @type {TimerHandle|null} */
+  let emojiRetry = null;
+  let emojiRetryMs = EMOJI_RETRY_MIN_MS;
 
   const channelNames = new LiveNames((id) => findChannel(id)?.name ?? undefined);
 
@@ -749,11 +792,23 @@ function createGateway({
     on(EV.emojiCreate, (e) => isOurGuild(e?.guild?.id) && emojis.upsert(e));
     on(EV.emojiUpdate, (_old, e) => isOurGuild(e?.guild?.id) && emojis.upsert(e));
     on(EV.emojiDelete, (e) => isOurGuild(e?.guild?.id) && emojis.remove(e));
-    on(EV.shardDisconnect, () => log.warn('client Discord déconnecté', { persona: s.personaId }));
-    on(EV.shardReconnecting, () => log.info('client Discord en reconnexion', { persona: s.personaId }));
-    on(EV.shardResume, () => log.info('client Discord reconnecté', { persona: s.personaId }));
+    on(EV.shardDisconnect, () => {
+      s.downAt ??= clock.now();
+      log.warn('client Discord déconnecté', { persona: s.personaId });
+    });
+    on(EV.shardReconnecting, () => {
+      s.downAt ??= clock.now();
+      log.info('client Discord en reconnexion', { persona: s.personaId });
+    });
+    // a resumed session replays what it missed: no gap
+    on(EV.shardResume, () => {
+      s.downAt = null;
+      log.info('client Discord reconnecté', { persona: s.personaId });
+    });
+    on(EV.shardReady, () => onShardReady(s));
     on(EV.invalidated, () => {
       s.ready = false;
+      s.downAt ??= clock.now();
       log.error('session Discord invalidée', { persona: s.personaId });
     });
     on(EV.error, (e) => log.warn('erreur du client Discord', { persona: s.personaId, error: errName(e) }));
@@ -767,9 +822,37 @@ function createGateway({
     return out;
   }
 
+  /**
+   * `shardReady` after the client's first ready = a new session (the old one could not be resumed): the events of the
+   * gap are lost for this client. A gap fill runs unless another client was connected all along (A8.8).
+   * @param {ClientState} s
+   */
+  function onShardReady(s) {
+    if (!s.wasReady || stopped) return; // the first connection: clientReady follows
+    const now = clock.now();
+    const gapFrom = s.downAt ?? now;
+    s.ready = true;
+    s.downAt = null;
+    s.upSince = now;
+    const covered = [...clients.values()].some((o) => o !== s && isUp(o) && o.downAt === null && o.upSince !== null && o.upSince <= gapFrom);
+    if (covered) {
+      log.info('client Discord : nouvelle session, trou couvert par les autres clients', { persona: s.personaId });
+      return;
+    }
+    log.warn('client Discord : nouvelle session sans autre client connecté : comblement des salons', { persona: s.personaId });
+    if (!bootstrapDone) {
+      refillAfterBoot = true;
+      return;
+    }
+    void refill('nouvelle-session');
+  }
+
   /** @param {ClientState} s */
   function onClientReady(s) {
     s.ready = true;
+    s.wasReady = true;
+    s.upSince ??= clock.now();
+    s.downAt = null;
     const uid = s.client.user?.id ?? null;
     if (uid) {
       const configured = config.personas.find((p) => p.id === s.personaId)?.discord.botUserId ?? null;
@@ -785,8 +868,11 @@ function createGateway({
 
   // ───────────────────────────── bootstrap ─────────────────────────────
 
-  /** @param {any} ch a text channel or thread */
-  async function bootstrapChannel(ch) {
+  /**
+   * @param {any} ch a text channel or thread
+   * @param {{ refill?: boolean }} [o]  refill: a gap fill after a new session (A8.8), not the boot bootstrap
+   */
+  async function bootstrapChannel(ch, o = {}) {
     const channelId = String(ch.id);
     const stats = { fetched: 0, added: 0, skipped: 0, anchors: 0 };
     try {
@@ -826,23 +912,27 @@ function createGateway({
         for (const turn of turns) await emit({ type: 'message', turn, bootstrap: true });
         stats.added = turns.length;
       }
-      bootstrapped++;
-      log.info('salon amorcé', { channel: channelId, gapFill: Boolean(lastSeen), ...stats });
+      if (o.refill) {
+        log.info('salon comblé', { channel: channelId, ...stats });
+      } else {
+        bootstrapped++;
+        log.info('salon amorcé', { channel: channelId, gapFill: Boolean(lastSeen), ...stats });
+      }
     } catch (e) {
-      log.warn('amorçage du salon en échec', { channel: channelId, error: errName(e) });
+      log.warn(o.refill ? 'comblement du salon en échec' : 'amorçage du salon en échec', { channel: channelId, error: errName(e) });
     } finally {
       lanes.release(channelId);
     }
   }
 
-  async function bootstrapAll() {
+  /**
+   * The allowed text channels of the guild and its allowed active threads, or null without a guild.
+   * @returns {Promise<any[]|null>}
+   */
+  async function bootstrapTargets() {
     const reader = readers()[0];
     const guild = reader ? guildOf(reader.client) : null;
-    if (!guild) {
-      log.warn('serveur introuvable : pas d’amorçage de l’historique');
-      lanes.plan([]);
-      return;
-    }
+    if (!guild) return null;
     /** @type {any[]} */
     const targets = [];
     for (const ch of vals(guild.channels.cache)) {
@@ -862,9 +952,74 @@ function createGateway({
     } catch (e) {
       log.warn('fils actifs non récupérés', { error: errName(e) });
     }
+    return targets;
+  }
+
+  async function bootstrapAll() {
+    const targets = await bootstrapTargets();
+    if (!targets) {
+      log.warn('serveur introuvable : pas d’amorçage de l’historique');
+      lanes.plan([]);
+      return;
+    }
     lanes.plan(targets.map((c) => String(c.id)));
     for (const ch of targets) await bootstrapChannel(ch);
     log.info('amorçage terminé', { channels: targets.length, ok: bootstrapped });
+  }
+
+  /**
+   * A8.8 gap fill of every allowed channel after a new session (see the header). The new events of the known channels
+   * are buffered at once (synchronously), before any await, so that they are merged after the history they follow.
+   * One pass at a time; a request during a pass runs another one after it.
+   * @param {string} reason
+   * @returns {Promise<void>}
+   */
+  function refill(reason) {
+    lanes.hold(new Set([...lanes.map.keys(), ...(tstore?.channelIds() ?? [])]));
+    if (refilling) {
+      refillAgain = true;
+      return refilling;
+    }
+    refilling = (async () => {
+      do {
+        refillAgain = false;
+        refills++;
+        try {
+          if (!emojis.loaded) await loadEmojis();
+          const targets = await bootstrapTargets();
+          const ids = new Set((targets ?? []).map((c) => String(c.id)));
+          lanes.hold(ids);
+          for (const ch of lanes.held()) if (!ids.has(ch)) lanes.release(ch);
+          for (const ch of targets ?? []) {
+            if (stopped) break;
+            await bootstrapChannel(ch, { refill: true });
+          }
+          log.info('comblement terminé', { reason, channels: ids.size });
+        } catch (e) {
+          log.warn('comblement en échec', { reason, error: errName(e) });
+        } finally {
+          // another pass follows: what was held again for it stays held until that pass merges it
+          if (!refillAgain || stopped) for (const ch of lanes.held()) lanes.release(ch);
+        }
+      } while (refillAgain && !stopped);
+    })().finally(() => {
+      refilling = null;
+    });
+    return refilling;
+  }
+
+  /** Loads the guild emojis; while they never loaded, tries again later (back-off), until stop. */
+  async function loadEmojis() {
+    const reader = readers()[0];
+    const guild = reader ? guildOf(reader.client) : null;
+    if (guild) await emojis.load(guild);
+    if (emojis.loaded || stopped || emojiRetry) return;
+    const delay = emojiRetryMs;
+    emojiRetryMs = Math.min(EMOJI_RETRY_MAX_MS, emojiRetryMs * 2);
+    emojiRetry = clock.setTimeout(() => {
+      emojiRetry = null;
+      if (!stopped && !emojis.loaded) void loadEmojis();
+    }, delay);
   }
 
   // ───────────────────────────── writes and operator messages ─────────────────────────────
@@ -885,7 +1040,7 @@ function createGateway({
     config, store, people, clock, log, reply: adminReply, llm,
     status: () => ({ clients: clients.size, ready: readers().length }),
     channelName: (id) => findChannel(id)?.name ?? store?.channels.get(id)?.name ?? null,
-    knownModes,
+    knownModes, memory,
   });
 
   /**
@@ -991,7 +1146,8 @@ function createGateway({
         const settled = new Promise((resolve) => {
           settle = () => resolve();
         });
-        const s = { personaId: p.id, client: createClient(p.id), ready: false, settled, settle };
+        /** @type {ClientState} */
+        const s = { personaId: p.id, client: createClient(p.id), ready: false, settled, settle, wasReady: false, upSince: null, downAt: null };
         clients.set(p.id, s);
         attach(s);
       }
@@ -1017,15 +1173,23 @@ function createGateway({
       if (readers().length < clients.size) log.warn('clients Discord pas tous prêts', { ready: readers().length, clients: clients.size });
       readyEmitted = true;
       await emit({ type: 'ready', botUserIds: botUserIds() });
-      const reader = readers()[0];
-      const guild = guildOf(reader.client);
-      if (guild) await emojis.load(guild);
-      await bootstrapAll();
+      await loadEmojis();
+      try {
+        await bootstrapAll();
+      } finally {
+        bootstrapDone = true;
+      }
+      if (refillAfterBoot && !stopped) {
+        refillAfterBoot = false;
+        await refill('nouvelle-session');
+      }
     },
 
     /** Stops typing loops and disconnects every client. */
     async stop() {
       stopped = true;
+      clock.clearTimeout(emojiRetry);
+      emojiRetry = null;
       sender.stopAllTyping();
       for (const s of clients.values()) {
         s.ready = false;
@@ -1037,14 +1201,19 @@ function createGateway({
       }
     },
 
-    /** Resolves when every queued event has been handed on (tests, shutdown). */
-    idle: () => lanes.idle(),
+    /** Resolves when the gap fill in progress is over and every queued event has been handed on (tests, shutdown). */
+    async idle() {
+      while (refilling) await refilling;
+      await lanes.idle();
+    },
 
     announce,
     /** §13.2 budget ladder: pass as LlmClient `onBudgetLevel`. @param {{ level: number, prev: number, usdToday: number, dailyUsd: number }} ev */
     announceBudget: (ev) => announce(admin.budgetAnnouncement(ev)),
     botUserIds,
-    status: () => ({ clients: clients.size, ready: readers().length, dryRun: g.dryRun, bootstrapped, guild: guildId !== null }),
+    status: () => ({ clients: clients.size, ready: readers().length, dryRun: g.dryRun, bootstrapped, refills, guild: guildId !== null }),
+    /** A8.8 gap fill now (also run by itself after an uncovered new session); resolves when the pass is over. */
+    refill: () => refill('manuel'),
     admin,
   };
 }

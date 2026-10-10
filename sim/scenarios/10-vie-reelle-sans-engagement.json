@@ -1,0 +1,35 @@
+{
+  "id": "10",
+  "title": "« Camille tu viens samedi ? » jumeau AWAY : h ≤ 0,05 × base ; adressé au bot : noCommit dans le prompt",
+  "spec": "§22.1 #10, §7.2 (×0,2), §8.4 twin.realWorldAway, §13.1 noCommit",
+  "seed": "scn-10",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 30000] }, "latency.engaged": { "q": [4000, 60000] }, "latency.cold": { "q": [8000, 120000] }, "latency.late.rate": 0 } },
+    "llm": { "replies": [["jsp encore", "peut-être", "je verrai"]] }
+  },
+  "steps": [
+    { "say": "lea", "text": "camille tu viens samedi ?", "as": "name" },
+    { "advance": "1m" },
+    { "check": [
+      { "path": "tick.name.scene.rw", "eq": true },
+      { "path": "tick.name.addr.bots.exemple.why", "eq": "name" },
+      { "path": "tick.name.addr.bots.exemple.w", "lte": 0.15, "note": "0,7 × 0,2 dans une scène de vie réelle" },
+      { "path": "tick.name.cands.exemple.twin", "eq": "AWAY" },
+      { "path": "tick.name.cands.exemple.h", "lte": { "add": [{ "mul": [0.05, "$tick.name.cands.exemple.h0"] }, 0.0001] } }
+    ] },
+    { "advance": "10m" },
+    {
+      "repeat": [{ "say": "lea", "text": "@Camille (bot) tu viens samedi soir ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "composer.calls.length", "gte": 1 }
+    },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "tickClaims.ping[0].plan.noCommit", "eq": true },
+    { "path": "prompts.length", "gte": 1 },
+    { "path": "prompts[-1].last", "includes": "aucun engagement", "note": "la consigne noCommit est dans le dernier message user" },
+    { "count": { "of": "claims", "where": { "personaId": "exemple", "plan.noCommit": { "ne": true } } }, "eq": 0 }
+  ]
+}

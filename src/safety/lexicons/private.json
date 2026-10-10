@@ -42,7 +42,8 @@
       "coucher avec", "sort avec", "drague", "crush", "vierge", "puceau"
     ],
     "legal": [
-      "police", "flic", "keuf", "gendarme", "garde à vue", "gav", "arrêté", "arrêtée", "arrestation", "tribunal",
+      "police", "flic", "keuf", "gendarme", "garde à vue", "gav", "arrêté par", "arrêtée par", "arrêtés par",
+      "arrêtées par", "s'est fait arrêter", "s'est fait arrêté", "se faire arrêter", "se fait arrêter", "arrestation", "tribunal",
       "procès", "juge", "avocat", "plainte", "amende", "casier", "prison", "taule", "condamné", "condamnée",
       "perquisition", "illégal", "illégale", "convocation"
     ],

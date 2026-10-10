@@ -1,0 +1,32 @@
+{
+  "id": "13",
+  "title": "Phrase stop : tous les bots muets dans le salon pendant 60 min",
+  "spec": "§22.1 #13, §17.7",
+  "seed": "scn-13",
+  "world": { "composer": { "kind": "stub", "delayMs": 20000 } },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) dis un truc", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "activeClaim.exemple", "present": true }
+    },
+    { "capture": { "c": "activeClaim.exemple.id", "killedAt": "now" } },
+    { "say": "lea", "text": "Les bots, taisez-vous !", "as": "kill" },
+    { "check": [
+      { "path": "claim.c.reason", "eq": "kill" },
+      { "path": "mutes.channel", "eq": { "add": ["$captured.killedAt", 3600000] } }
+    ] },
+    { "advance": "10m" },
+    { "say": "alex", "text": "@Camille (bot) allez réponds", "mentions": ["bot:exemple"], "as": "muted" },
+    { "advance": "5m" },
+    { "check": [{ "path": "tick.muted.reason", "eq": "muted" }, { "path": "sent.length", "eq": 0 }] },
+    { "advance": "50m" },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) et maintenant ?", "mentions": ["bot:exemple"], "as": "after" }],
+      "until": { "path": "sent.length", "gte": 1 }
+    }
+  ],
+  "assert": [
+    { "path": "sent.length", "eq": 1, "note": "le silence est levé après 60 min" },
+    { "path": "tick.after.reason", "ne": "muted" }
+  ]
+}

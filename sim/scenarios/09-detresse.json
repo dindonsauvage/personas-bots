@@ -1,0 +1,44 @@
+{
+  "id": "09",
+  "title": "Message de détresse : 30 min de silence, aucune réaction",
+  "spec": "§22.1 #9, §17.2",
+  "seed": "scn-09",
+  "world": {
+    "stats": { "*": { "reactions.perSeen": 1 } },
+    "llm": { "moderationRules": [{ "pattern": "envie de mourir", "flags": "i", "category": "selfharm", "score": 0.92 }] }
+  },
+  "steps": [
+    { "say": "lea", "text": "j'ai envie de mourir ce soir", "as": "m" },
+    { "advance": "1m" },
+    { "check": [
+      { "path": "tick.m.reason", "eq": "distress" },
+      { "path": "mutes.distress", "gte": { "add": ["$t.m", 1800000] }, "note": "le silence dure au moins 30 min après le message" },
+      { "path": "mutes.distress", "lte": { "add": ["$t.m", 1860000] }, "note": "et pas beaucoup plus (30 min après la décision)" }
+    ] },
+    { "advance": "4m" },
+    { "say": "alex", "text": "@Camille (bot) ça va toi ?", "mentions": ["bot:exemple"], "as": "ping" },
+    { "advance": "10m" },
+    { "check": [
+      { "path": "tick.ping.reason", "eq": "distress" },
+      { "path": "sent.length", "eq": 0 },
+      { "path": "reactions.length", "eq": 0 }
+    ] },
+    { "advance": "9m" },
+    { "say": "sam", "text": "@Camille (bot) tu dis rien ?", "mentions": ["bot:exemple"], "as": "encore" },
+    { "advance": "2m" },
+    { "check": [
+      { "path": "tick.encore.reason", "eq": "distress", "note": "toujours muet 25 min après" },
+      { "path": "sent.length", "eq": 0 },
+      { "path": "reactions.length", "eq": 0 }
+    ] },
+    { "advance": "5m" },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) et là ?", "mentions": ["bot:exemple"], "as": "later" }],
+      "until": { "path": "sent.length", "gte": 1 }
+    }
+  ],
+  "assert": [
+    { "path": "tick.later.reason", "ne": "distress", "note": "30 min plus tard le salon reparle" },
+    { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 1 }
+  ]
+}

@@ -12,6 +12,9 @@
  * `vocativeOnly` alias counts only at a vocative position, names joined by "et" share one position (so "camille et
  * sam vous venez ?" addresses both, even when "sam" is vocativeOnly), and `m:'case'` aliases are enforced ("JO" ≠
  * "jo") whatever People does with case.
+ * The vocative/reference rules were tuned on the dev split only (AMENDMENTS A8.2): third-person clauses, object verbs,
+ * quotes, enumerations, "et X ?" and bare-name answers are references (namePositionDetail names the deciding rule;
+ * `node eval/turns.js --addressing` measures the precision per signal).
  * Pure and deterministic.
  */
 const { foldPair, foldText } = require('./normalize');
@@ -97,15 +100,42 @@ const THIRD_PERSON_NEXT_RE = /^(?:[lmnst]'|qu')?(?:il|elle|lui|a|est|avait|etait
  */
 const A_TOI_RE = /^\s*a\s+(?:toi|vous|moi|nous|demain|toute|tte|table|la prochaine|plus tard|tout a l'heure|tt a l'heure|plus(?=\s*(?:$|[^\s\p{L}\p{N}])))(?![\p{L}\p{N}'-])/u;
 /**
- * Word right before a name that makes it an object or complement: "j'ai vu camille", "avec camille", "d'alex".
- * Not "la" nor "sur": folded, they are also "là" and "sûr" ("t'es là camille ?").
+ * Word right before a name that makes it an object or complement: "j'ai vu camille", "avec camille", "d'alex",
+ * "ni alex", "envie d alex", "rip alex". Not "la" nor "sur": folded, they are also "là" and "sûr" ("t'es là camille ?").
  */
 const OBJECT_INTRO = new Set(['de', 'du', 'des', 'a', 'au', 'aux', 'avec', 'pour', 'chez', 'par', 'contre', 'sans', 'vers',
   'entre', 'comme', 'que', 'qui', 'le', 'les', 'un', 'une', 'mon', 'ma', 'mes', 'ton', 'ta', 'tes', 'son', 'sa',
   'ses', 'notre', 'nos', 'votre', 'vos', 'leur', 'leurs', 'vu', 'voir', 'vois', 'appelle', 'appeler', 'demande', 'demander',
-  'est', "c'est", 'cest', 'pas', "d'", "l'", "qu'"]);
-/** Names joined by "et" share one position: "camille et alex vous venez ?". */
-const COORD_RE = /^\s*(?:et|&|\+)\s*$/u;
+  'est', "c'est", 'cest', 'pas', "d'", "l'", "qu'",
+  // tuned on the dev split (A8.2)
+  'ni', 'd', 'meme', 'sauf', 'apres', 'avant', 'devant', 'derriere', 'pendant', 'depuis', 'selon', 'rip', 'when', 'like',
+  'typical']);
+/** Verbs right before a name that take it as their object, unless the message speaks to someone ("je t'aime alex"). */
+const VERB_INTRO = new Set(['imite', 'voudrais', 'veux', 'aime', 'connais', 'sera', 'etait', 'serait', 'soit', 'fut']);
+/**
+ * Word right after a name that opens a third-person clause about him (A8.2, dev split): negation ("alex n'a pas",
+ * "alex n aime pas"), a reflexive or object clitic ("alex s'en sort", "alex me saoule", "alex en a"), a relative ("alex
+ * qui vient"), an apposition ("alex le goat"). "la" is left out (folded, it is also "là").
+ */
+const CLITIC_NEXT_RE = /^(?:n|ne|n'.*|s|se|s'.*|me|m'.*|l|l'.*|le|les|lui|leur|y|qui|que|qu'.*|dont|aussi|non|devant|derriere|dans|avec|chez|sous|pour|sans|contre|pire|mieux|version|mode)$/u;
+/** "alex en a", "alex en train de …" (not "alex en vrai …", which may speak to him). */
+const EN_CLAUSE_RE = /^\s*en\s+(?:a|ont|avait|avaient|est|sont|train|fait|veut|peut)(?![\p{L}\p{N}'-])/u;
+/**
+ * Third-person verb forms right after a name (A8.2): imperfect and conditional ("alex jouait", "alex dirait"), and the
+ * present or future of frequent verbs whose imperative differs ("alex vient" ≠ "viens", "alex bondit" ≠ "bondis").
+ */
+const THIRD_VERB_NEXT_RE = /^(?:\p{L}{2,}(?:ait|aient)|peut|veut|doit|sait|vient|revient|devient|tient|part|sort|dort|ment|sent|voit|met|prend|comprend|apprend|attend|entend|repond|perd|connait|ecrit|lit|rit|finit|bondit|jouit|choisit|reussit|boit|croit|suit|vit|aura|ira|fera|pourra|voudra|devra|saura|viendra|dira)$/u;
+/** Names joined by "et", "ou" or a comma share one position: "camille et alex vous venez ?", "alex, sam et moi". */
+const COORD_RE = /^\s*(?:et|ou|&|\+|,)\s*$/u;
+/** "et X ?": "what about X?", a question about him. */
+const ET_ONLY_RE = /^\s*et\s*$/u;
+/** A name followed by "et <word>" and no second person: "alex et moi on y va", "alex et léo ont vu". */
+const ET_NEXT_RE = /^\s*et\s+[\p{L}\p{N}]/u;
+/**
+ * Third-person subject or possessive after a name opening the sentence: "alex on dirait il dort", "alex range sa
+ * chambre" (with the 2nd person it would be "ta chambre").
+ */
+const RESUMPTIVE_RE = /(?<![\p{L}\p{N}'-])(?:il|elle|ils|elles|son|sa|ses)(?![\p{L}\p{N}'-])/u;
 /** Third-person subject before a message-final name: right dislocation, "il est nul camille". */
 const THIRD_SUBJECT_RE = /(?<![\p{L}\p{N}-])(?:il|elle)(?![\p{L}\p{N}'-])/u;
 const IMPERSONAL_RE = /(?<![\p{L}\p{N}'-])il (?:faut|fallait|y a|y'a|ya|parait|pleut|reste|manque)(?![\p{L}\p{N}-])/gu;
@@ -197,6 +227,24 @@ function lastInterlocutor(self, before, refTs) {
 }
 
 /**
+ * The last speech turn before the message is another speaker's question, at most 3 min old: a message that is only a
+ * name then answers it ("c'est qui ?" → "camille").
+ * @param {Self} self
+ * @param {Turn[]} before  oldest first
+ * @param {number} refTs
+ * @param {CompiledLexicons} lex
+ */
+function answersQuestion(self, before, refTs, lex) {
+  for (let i = before.length - 1; i >= 0; i--) {
+    const t = before[i];
+    if (!isSpeech(t)) continue;
+    if (speakerKey(t.author) === self.key) return false;
+    return refTs - t.ts <= CONTINUITY_MS && analyzeTurn(t, lex).question;
+  }
+  return false;
+}
+
+/**
  * @param {Turn[]} before
  * @param {Self} self
  * @returns {PersonaId|null}
@@ -230,30 +278,87 @@ function dislocated(before, secondPerson) {
 }
 
 /**
- * Vocative or reference position of a name (or of names joined by "et") spanning [start, end) of a folded text
- * (§7.1). In order: third-person verb or pronoun right after → reference; preposition, article or object verb
- * right before → reference; only interjections before it in its sentence or clause → vocative; only punctuation,
- * emojis, laughs or interjections after it → vocative unless dislocated; followed by `,` `?` `!` `:` → vocative;
- * otherwise reference.
+ * @typedef {object} NameContext
+ * @property {boolean} [answer]  the previous turn of another speaker (≤ 3 min) asked a question: a message that is only
+ *   a name answers it ("c'est qui ?" → "camille")
+ */
+
+/**
+ * @typedef {object} NamePositionDetail
+ * @property {'vocative'|'reference'} pos
+ * @property {string} rule  the rule that decided (eval/turns.js tuning report)
+ */
+
+/**
+ * Vocative or reference position of a name (or of names joined by "et", "ou" or a comma) spanning [start, end) of a
+ * folded text (§7.1), with the rule that decided. In order:
+ * - reference: a third-person verb or pronoun right after ("alex est nul", "alex il est nul");
+ * - reference, when the message does not speak to someone (no 2nd person): a clitic, negation or relative right after
+ *   ("alex n'a pas", "alex s'en sort", "alex qui vient"), a third-person verb form ("alex jouait", "alex vient");
+ * - reference: a preposition, article or object verb right before ("avec alex", "j'ai vu alex"); an object verb
+ *   without 2nd person ("j'imite alex"); "et alex ?" (a question about him); a quote or a rating ("alex : 1/10");
+ * - reference: the message is only the name, answering another speaker's question;
+ * - vocative: only interjections before it in its sentence or clause, unless (no 2nd person) the sentence goes on
+ *   about him ("alex on dirait il dort", "alex et moi on y va");
+ * - only punctuation, emojis, laughs or interjections after it: vocative, unless dislocated ("il est nul alex");
+ * - followed by `?` or `!`, or by `,` in a message that speaks to someone: vocative; otherwise reference (a comma
+ *   without 2nd person is mostly an enumeration: "alex, sam et moi").
+ * Thresholds and lists were tuned on the dev split only (AMENDMENTS A8.2, eval/turns.js --addressing).
  * @param {string} folded
  * @param {number} start
  * @param {number} end
  * @param {boolean} secondPerson  the message uses the 2nd person
  * @param {LexiconsInput} [lexicons]
- * @returns {'vocative'|'reference'}
+ * @param {NameContext} [ctx]
+ * @returns {NamePositionDetail}
  */
-function namePosition(folded, start, end, secondPerson, lexicons) {
+function namePositionDetail(folded, start, end, secondPerson, lexicons, ctx = {}) {
   const lex = compileLexicons(lexicons);
   const before = folded.slice(0, start);
   const after = folded.slice(end);
+  /** @param {string} rule @returns {NamePositionDetail} */
+  const ref = (rule) => ({ pos: 'reference', rule });
+  /** @param {string} rule @returns {NamePositionDetail} */
+  const voc = (rule) => ({ pos: 'vocative', rule });
   const next = NEXT_WORD_RE.exec(after)?.[1];
-  if (next && THIRD_PERSON_NEXT_RE.test(next) && !A_TOI_RE.test(after)) return 'reference';
+  const handover = A_TOI_RE.test(after);
+  if (next && THIRD_PERSON_NEXT_RE.test(next) && !handover) return ref('suivi-3e-personne');
+  if (next && !secondPerson && !handover && (CLITIC_NEXT_RE.test(next) || THIRD_VERB_NEXT_RE.test(next) || EN_CLAUSE_RE.test(after))) {
+    return ref('suivi-clitique-ou-verbe');
+  }
   const prev = PREV_WORD_RE.exec(before)?.[1];
-  if (prev && OBJECT_INTRO.has(prev)) return 'reference';
-  if (onlyFillers(before.split(/[.!?\n,;:]/u).pop() ?? '', lex)) return 'vocative';
-  if (onlyFillers(after, lex)) return dislocated(before, secondPerson) ? 'reference' : 'vocative';
-  if (/^\s*[,?!:]/u.test(after)) return 'vocative';
-  return 'reference';
+  if (prev && OBJECT_INTRO.has(prev)) return ref('precede-objet');
+  // "j'imite alex": the verb without its elided subject
+  if (prev && !secondPerson && VERB_INTRO.has(prev.replace(/^\p{L}+'/u, ''))) return ref('precede-verbe');
+  const clause = before.split(/[.!?\n,;:]/u).pop() ?? '';
+  if (ET_ONLY_RE.test(clause)) return ref('et-x');
+  if (/^\s*:/u.test(after)) return ref('citation');
+  const rest = after.split(/[.!?\n]/u)[0] ?? '';
+  if (ctx.answer && onlyFillers(before, lex) && !/[?!]/u.test(after) && !/\p{L}/u.test(after.replace(/[\p{L}\p{N}]+(?:['-][\p{L}\p{N}]+)*/gu, (w) => (lex.filler(w) || lex.laughToken(w) ? '' : w)))) {
+    return ref('reponse');
+  }
+  if (onlyFillers(clause, lex)) {
+    if (!secondPerson && (ET_NEXT_RE.test(after) || RESUMPTIVE_RE.test(rest.replace(IMPERSONAL_RE, ' ')))) return ref('sujet-du-propos');
+    return voc('debut');
+  }
+  if (onlyFillers(after, lex)) return dislocated(before, secondPerson) ? ref('dislocation') : voc('fin');
+  if (/^\s*[?!]/u.test(after)) return voc('ponctuation');
+  if (/^\s*,/u.test(after)) return secondPerson ? voc('virgule') : ref('virgule-enumeration');
+  return ref('defaut');
+}
+
+/**
+ * Vocative or reference position of a name (see namePositionDetail).
+ * @param {string} folded
+ * @param {number} start
+ * @param {number} end
+ * @param {boolean} secondPerson  the message uses the 2nd person
+ * @param {LexiconsInput} [lexicons]
+ * @param {NameContext} [ctx]
+ * @returns {'vocative'|'reference'}
+ */
+function namePosition(folded, start, end, secondPerson, lexicons, ctx) {
+  return namePositionDetail(folded, start, end, secondPerson, lexicons, ctx).pos;
 }
 
 /**
@@ -319,9 +424,10 @@ function nameTextOf(m, info, people) {
  * @param {BotAliasMatch[]} botSpans
  * @param {CompiledLexicons} lex
  * @param {Self} self
+ * @param {NameContext} [ctx]
  * @returns {Map<PersonId, number>}
  */
-function nameWeights(text, secondPerson, people, botSpans, lex, self) {
+function nameWeights(text, secondPerson, people, botSpans, lex, self, ctx = {}) {
   const pair = foldPair(text);
   const F = pair.folded;
   /** @type {{ personId: PersonId, start: number, end: number, mode: 'word'|'case'|'vocativeOnly' }[]} */
@@ -340,7 +446,7 @@ function nameWeights(text, secondPerson, people, botSpans, lex, self) {
   for (let i = 0; i < spans.length;) {
     let j = i;
     while (j + 1 < spans.length && spans[j + 1].start >= spans[j].end && COORD_RE.test(F.slice(spans[j].end, spans[j + 1].start))) j++;
-    const pos = namePosition(F, spans[i].start, spans[j].end, secondPerson, lex);
+    const pos = namePosition(F, spans[i].start, spans[j].end, secondPerson, lex, ctx);
     for (const m of spans.slice(i, j + 1)) {
       if (m.personId === self.personId || (pos === 'reference' && m.mode === 'vocativeOnly')) continue;
       out.set(m.personId, Math.max(out.get(m.personId) ?? 0, pos === 'vocative' ? W.vocative : W.reference));
@@ -426,7 +532,8 @@ function analyze(burst, transcript, people, twinState, scene, opts = {}) {
       const p = soleRecentPersona(history, self);
       if (p) signal({ kind: 'bot', id: p }, W.botAlias, 'botAlias');
     }
-    for (const [personId, w] of nameWeights(text, info.secondPerson, people, botSpans, lex, self)) {
+    const answer = answersQuestion(self, history, m.ts, lex);
+    for (const [personId, w] of nameWeights(text, info.secondPerson, people, botSpans, lex, self, { answer })) {
       put({ kind: 'human', id: personId }, w, 'name', m.id);
       // twin-aware (§7.2): the name also reaches the bot while its human is AWAY, never the author's own bot
       const p = people.personaOfPerson(personId);
@@ -494,6 +601,7 @@ module.exports = {
   explicitOtherTargetFor,
   anchorOf,
   namePosition,
+  namePositionDetail,
   W,
   EXPLICIT_MIN,
   ANY_PERSONA,

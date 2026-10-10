@@ -27,13 +27,14 @@ const TEST_ROUTES = Object.freeze({
 });
 
 /**
- * A validated `global.llm` (A1 prices, TEST_ROUTES), overridden by `llm` (`llm.routes` merged route by route).
+ * A validated `global.llm` (A1 prices, TEST_ROUTES), overridden by `llm` (`llm.routes` merged route by route). No
+ * per-model rps (A8.3) unless `llm.modelRps` is given: the timings follow the global rps only.
  * @param {Record<string, unknown>} [llm]
  * @returns {LlmConfig}
  */
 function makeCfg(llm = {}) {
   const routes = { ...TEST_ROUTES, .../** @type {object} */ (llm.routes ?? {}) };
-  return GlobalConfigSchema.parse({ version: 2, llm: { rps: 1000, ...llm, routes } }).llm;
+  return GlobalConfigSchema.parse({ version: 2, llm: { rps: 1000, modelRps: {}, ...llm, routes } }).llm;
 }
 
 /** Logger that keeps every line. */

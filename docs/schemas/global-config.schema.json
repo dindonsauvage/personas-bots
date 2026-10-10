@@ -64,6 +64,56 @@
             "either"
           ]
         },
+        "channelKinds": {
+          "default": [
+            {
+              "pattern": "spam",
+              "kind": "spam"
+            },
+            {
+              "pattern": "vocal|voice|micro",
+              "kind": "voice"
+            },
+            {
+              "pattern": "\\bjeux?\\b|game|gaming|league|ranked",
+              "kind": "gaming"
+            },
+            {
+              "pattern": "cours|[ée]tude|study|r[ée]vision|devoir|exam|stage|tipe|pr[ée]pa|projet",
+              "kind": "study"
+            },
+            {
+              "pattern": "image|photo|vid[ée]o|gif|meme|musique|music|playlist|clip|film|s[ée]rie|anime",
+              "kind": "media"
+            }
+          ],
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pattern": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "spam",
+                  "gaming",
+                  "media",
+                  "study",
+                  "general",
+                  "voice",
+                  "thread"
+                ]
+              }
+            },
+            "required": [
+              "pattern",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
         "paths": {
           "default": {},
           "type": "object",
@@ -591,6 +641,24 @@
                   "type": "number",
                   "minimum": 0
                 }
+              }
+            },
+            "modelRps": {
+              "default": {
+                "ministral-14b-latest": 0.45,
+                "ministral-8b-latest": 2.5,
+                "ministral-3b-latest": 10,
+                "mistral-embed": 0.9,
+                "mistral-moderation-2603": 1.5
+              },
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
               }
             },
             "fallbackRetryMs": {

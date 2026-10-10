@@ -3,9 +3,11 @@
  * Priority limiter (SPEC §13.2): P0 first, FIFO within a priority; at most `concurrency` calls in flight and
  * starts spaced by 1000/rps ms (no burst: the workspace limit is per second). Timers go through the clock.
  *
- * Lanes (AMENDMENTS A1-bis, per-route `rps`): a call may name a lane with its own spacing. A start then needs both
- * the global spacing and its lane's, so a lane runs at min(lane rps, global rps) while the global rps still caps
- * every lane together. A waiter held back by its lane does not block the waiters of other lanes.
+ * Lanes: a call may name one or more lanes, each with its own spacing: its route (AMENDMENTS A1-bis, per-route
+ * `rps`) and its model (A8.3, per-model `llm.modelRps`: Mistral's quotas are per model, and several routes share
+ * one, e.g. the reply fallback, the cheap route and the judge fallback all call ministral-14b). A start needs the
+ * global spacing and the spacing of every lane it names, so a call runs at the minimum of those rates while the
+ * global rps still caps every lane together. A waiter held back by a lane does not block the waiters of other lanes.
  */
 const { LlmError } = require('./errors');
 
@@ -16,7 +18,7 @@ const { LlmError } = require('./errors');
  * @typedef {object} Waiter
  * @property {number} priority
  * @property {number} seq
- * @property {Lane|null} lane
+ * @property {Lane[]} lanes
  * @property {(release: () => void) => void} resolve
  * @property {(e: Error) => void} reject
  * @property {() => void} detach  removes the abort listener
@@ -44,10 +46,7 @@ class PriorityLimiter {
     this._nextStartAt = -Infinity;
     /** @type {Map<string, Lane>} */
     this._lanes = new Map();
-    for (const [name, r] of Object.entries(lanes)) {
-      const intervalMs = intervalOf(r);
-      if (intervalMs > 0) this._lanes.set(name, { intervalMs, nextStartAt: -Infinity });
-    }
+    for (const [name, r] of Object.entries(lanes)) this.defineLane(name, r);
     /** @type {Waiter[]} */
     this._waiting = [];
     /** @type {TimerHandle|null} */
@@ -56,17 +55,44 @@ class PriorityLimiter {
   }
 
   /**
+   * Declares a lane once (later calls with the same name keep the first spacing). A lane without a positive rps is
+   * not created: naming it later only follows the global spacing.
+   * @param {string} name @param {number|null|undefined} rps
+   * @returns {boolean} the lane exists (now or before)
+   */
+  defineLane(name, rps) {
+    if (this._lanes.has(name)) return true;
+    const intervalMs = intervalOf(rps);
+    if (intervalMs <= 0) return false;
+    this._lanes.set(name, { intervalMs, nextStartAt: -Infinity });
+    return true;
+  }
+
+  /** @param {string} name */
+  hasLane(name) {
+    return this._lanes.has(name);
+  }
+
+  /**
    * Resolves with a release function once the call may start. Call release exactly once (extra calls are ignored).
    * @param {number} priority 0 (first) … 4
    * @param {AbortSignal} [signal] rejects with LlmError "aborted" while still waiting
-   * @param {string|null} [lane] lane name (unknown or unspaced lanes only follow the global spacing)
+   * @param {string|readonly (string|null|undefined)[]|null} [lane] lane name(s) (unknown or unspaced lanes only follow
+   *   the global spacing)
    * @returns {Promise<() => void>}
    */
   acquire(priority, signal, lane = null) {
     if (signal?.aborted) return Promise.reject(new LlmError('aborted', 'appel annulé'));
+    const names = lane === null || lane === undefined ? [] : typeof lane === 'string' ? [lane] : lane;
+    /** @type {Lane[]} */
+    const lanes = [];
+    for (const n of names) {
+      const l = typeof n === 'string' ? this._lanes.get(n) : undefined;
+      if (l && !lanes.includes(l)) lanes.push(l);
+    }
     return new Promise((resolve, reject) => {
       /** @type {Waiter} */
-      const w = { priority, seq: ++this._seq, lane: (lane !== null && this._lanes.get(lane)) || null, resolve, reject, detach: () => {} };
+      const w = { priority, seq: ++this._seq, lanes, resolve, reject, detach: () => {} };
       if (signal) {
         const onAbort = () => {
           const i = this._waiting.indexOf(w);
@@ -101,8 +127,10 @@ class PriorityLimiter {
       let laneReadyAt = Infinity;
       for (let i = 0; i < this._waiting.length; i++) {
         const w = this._waiting[i];
-        if (w.lane && now < w.lane.nextStartAt) {
-          laneReadyAt = Math.min(laneReadyAt, w.lane.nextStartAt);
+        let readyAt = -Infinity;
+        for (const l of w.lanes) readyAt = Math.max(readyAt, l.nextStartAt);
+        if (now < readyAt) {
+          laneReadyAt = Math.min(laneReadyAt, readyAt);
           continue;
         }
         const b = best >= 0 ? this._waiting[best] : null;
@@ -116,7 +144,7 @@ class PriorityLimiter {
       w.detach();
       this._active++;
       this._nextStartAt = now + this._intervalMs;
-      if (w.lane) w.lane.nextStartAt = now + w.lane.intervalMs;
+      for (const l of w.lanes) l.nextStartAt = now + l.intervalMs;
       let released = false;
       w.resolve(() => {
         if (released) return;

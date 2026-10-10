@@ -1,0 +1,32 @@
+{
+  "id": "04",
+  "title": "Bot↔bot : chaîne ≤ maxChain ; 10⁴ ticks aléatoires sans chaîne > maxChain",
+  "spec": "§22.1 #4, §8.4 C6",
+  "seed": "scn-04",
+  "world": {
+    "config": { "turnTaking": { "botChain": { "rho": 1, "gamma": 1, "pingPongFactor": 1 } } },
+    "composer": { "kind": "stub", "mention": "next" }
+  },
+  "steps": [
+    { "say": "lea", "text": "@Camille (bot) lance le débat", "mentions": ["bot:exemple"], "as": "start" },
+    { "advance": "30m" },
+    { "property": "chainBound", "ticks": 10000, "rho": 1, "gamma": 1, "as": "eager" },
+    { "property": "chainBound", "ticks": 10000, "as": "defaults" }
+  ],
+  "assert": [
+    { "path": "sent.length", "lte": "$cfg.turnTaking.botChain.maxChain" },
+    {
+      "if": { "path": "sent.length", "eq": "$cfg.turnTaking.botChain.maxChain" },
+      "then": [
+        { "path": "ticks[-1].reason", "eq": "chain-cap" },
+        { "path": "ticks[-1].k", "eq": "$cfg.turnTaking.botChain.maxChain" }
+      ]
+    },
+    { "path": "property.eager.ticks", "eq": 10000 },
+    { "path": "property.eager.longestChain", "lte": "$cfg.turnTaking.botChain.maxChain" },
+    { "path": "property.eager.capHits", "gt": 0, "note": "sans borne probabiliste, seul le plafond dur arrête les chaînes" },
+    { "path": "property.eager.plannedAtMaxBotMsgs", "eq": 0 },
+    { "path": "property.defaults.longestChain", "lte": "$cfg.turnTaking.botChain.maxChain" },
+    { "path": "property.defaults.plannedAtMaxBotMsgs", "eq": 0 }
+  ]
+}

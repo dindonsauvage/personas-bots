@@ -1,0 +1,24 @@
+{
+  "id": "16",
+  "title": "Le stub renvoie « Camille : ouais » : le préfixe est retiré",
+  "spec": "§22.1 #16, §14 clean",
+  "seed": "scn-16",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 30000] }, "latency.late.rate": 0 } },
+    "llm": { "replies": [["Camille : ouais", "Camille (toi) : ouais", "[21:40] Camille : ouais"]] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) tu joues ce soir ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "gte": 1 }
+    },
+    { "advance": "2m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "gte": 1 },
+    { "count": { "of": "sent", "where": { "content": { "match": "camille|\\(toi\\)|\\[\\d\\d:\\d\\d\\]|^\\s*:" } } }, "eq": 0 },
+    { "path": "sent[0].content", "match": "^ou", "note": "« ouais », éventuellement réécrit par l'idiolecte (« oui »)" }
+  ]
+}

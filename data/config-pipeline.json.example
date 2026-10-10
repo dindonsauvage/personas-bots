@@ -4,6 +4,9 @@
   "dryRun": true,
   "guildId": "<GUILD_ID>",
   "timeZone": "Europe/Paris",
+  "paths": {
+    "state": "state/pipeline.sqlite"
+  },
   "llm": {
     "budget": {
       "dailyUsd": 10

@@ -12,7 +12,11 @@
  *   → claims (caps reserved) → late answers (§8.5, in memory) → reactions (§15).
  * - Claim pipeline (§5.5, §9): wait for genStartAt → one claim composing per channel (except a crossed message) → S0 →
  *   compose (late binding, at most one regeneration) → S1 → typing loop → S2 before each part → send with
- *   nonce `<claimId>.<partIdx>`. Failure always means silence: nothing is ever sent as a fallback.
+ *   nonce `<claimId>.<partIdx>`. Failure always means silence: nothing is ever sent as a fallback. A claim makes at
+ *   most MAX_PERSONA_CALLS persona LLM calls in total (A8.4): the composer's own regeneration and an S1 regeneration
+ *   share that budget (compose gets what is left; S1 regenerates only while something is left).
+ * - Modes (A8.1): a `pb mode` override > `modes.byChannel` > the persona's `mode` > `modes.default` (resolveModeA8).
+ * - Retrieval gets the kind of the claim's channel (A8.6, core/channelKinds.js, config `channelKinds`).
  * - Boot (C16): every claim that was not sent is cancelled (store.cancelUnsentClaims) and its unused caps released.
  * - Activity in channels the engine does not process (`onActivity`, ids and time only): presence, nothing else
  *   (the twin's ELSEWHERE and "a human posted on the server" are guild-wide).
@@ -32,7 +36,8 @@ const { analyze } = require('./addressing');
 const { createChannelPolicy } = require('./channelPolicy');
 const { foldText } = require('./normalize');
 const { frDuration } = require('./render');
-const { resolveMode, assertModeConfig, DEFAULT_REGISTRY, timingMult } = require('../modes');
+const { resolveMode, resolveModeId, assertModeConfig, DEFAULT_REGISTRY, timingMult } = require('../modes');
+const { channelKindOf, compileChannelKinds, DEFAULT_CHANNEL_KINDS } = require('./channelKinds');
 const { createTracer } = require('../obs/trace');
 const { nullLogger } = require('../obs/log');
 const { isDistress, confirmDistress } = require('../safety/safety');
@@ -109,6 +114,10 @@ const STOP_EMOJIS = new Set(['🛑', '❌']);
 const LOOP_MS = 60_000;
 /** Bounded maps of our own message ids / nonces. */
 const MAX_OWN_IDS = 2000;
+/** A8.4: persona LLM calls per claim, all compositions and regenerations included. */
+const MAX_PERSONA_CALLS = 2;
+/** resolveModeA8: the default given to modes/index.js resolveModeId to learn whether an admin override applies. */
+const NO_OVERRIDE = '\u0000aucun';
 
 /**
  * What the Director reads from a PersonaRuntime (persona/persona.js, WP12). The whole object is handed to compose.
@@ -131,7 +140,8 @@ const MAX_OWN_IDS = 2000;
  * @property {PersonaRuntimeLike} persona
  * @property {PersonaConfig} personaCfg
  * @property {ChannelTranscript} transcript
- * @property {{ id: string, name: string|null, parentName: string|null, isThread: boolean }} channel
+ * @property {{ id: string, name: string|null, parentName: string|null, isThread: boolean,
+ *   kind: import('./channelKinds').ChannelKind }} channel  kind: retrieval's live channel kind (A8.6)
  * @property {People} people
  * @property {Mode} mode
  * @property {TwinState} twinState
@@ -141,6 +151,7 @@ const MAX_OWN_IDS = 2000;
  * @property {number} now
  * @property {Rng} rng  rng.fork('compose', claim.id, claim.regen)
  * @property {Rng} rootRng  the Director's root rng (draws that must stay stable within a conversation, §11.3 anchors)
+ * @property {number} maxPersonaCalls  persona LLM calls this composition may still make (A8.4: 2 per claim in total)
  * @property {any} memory  persona/memory.js Memory (WP14) when injected, else null
  * @property {AbortSignal} signal  aborted when the claim is cancelled
  * @property {GlobalConfig} cfg
@@ -208,6 +219,7 @@ const MAX_OWN_IDS = 2000;
  * @property {number} candidateScore
  * @property {import('../types').ReactClass|undefined} reactClass  of the burst that planned it
  * @property {string|null} stopReason  a stop requested while a part was being posted: applied once the send returns
+ * @property {number} llmCalls  persona LLM calls made so far by its compositions (A8.4)
  */
 
 /**
@@ -257,6 +269,30 @@ function boundedSet(map, key, value, max) {
   if (map.size > max) map.delete(/** @type {K} */ (map.keys().next().value));
 }
 
+/**
+ * The mode of a persona in a channel with the A8.1 precedence: a live `pb mode` admin override (the most specific
+ * one, modes/index.js) > `modes.byChannel` > the persona's `mode` > `modes.default`. (modes/index.js resolveMode
+ * still ranks the override after byChannel and the persona's mode, as §18 was first written.) An override naming a
+ * mode that is not registered is ignored.
+ * @param {string|null} channelName
+ * @param {PersonaId} personaId
+ * @param {import('../modes').ModeConfig} cfg
+ * @param {readonly ModeOverride[]} [overrides]
+ * @param {{ now?: number, channelId?: string|null, registry?: ModeRegistry, log?: Logger }} [o]
+ * @returns {Mode}
+ */
+function resolveModeA8(channelName, personaId, cfg, overrides = [], o = {}) {
+  const registry = o.registry ?? DEFAULT_REGISTRY;
+  if (overrides.length) {
+    const forced = resolveModeId(channelName, personaId, { modes: { default: NO_OVERRIDE, byChannel: {} }, personas: [] }, overrides, {
+      now: o.now, channelId: o.channelId ?? null,
+    });
+    const mode = forced !== NO_OVERRIDE ? registry.get(forced) : null;
+    if (mode) return mode;
+  }
+  return resolveMode(channelName, personaId, cfg, [], o);
+}
+
 class Director {
   /** @param {DirectorDeps} deps */
   constructor(deps) {
@@ -277,6 +313,10 @@ class Director {
     this.modeOverrides = deps.modeOverrides ?? (() => []);
     this.memory = deps.memory ?? null;
     this.dryRun = this.cfg.dryRun === true;
+    /** A8.6: config `channelKinds`, compiled once */
+    this.channelKinds = compileChannelKinds(this.cfg.channelKinds ?? DEFAULT_CHANNEL_KINDS);
+    /** @type {Promise<void>|null} the memory summary pass of the 60 s loop in flight (one at a time) */
+    this.summarizing = null;
 
     /** @type {Map<PersonaId, PersonaInfo>} */
     this.personas = new Map();
@@ -340,8 +380,6 @@ class Director {
     this.addrCache = new WeakMap();
     /** @type {Map<PersonaId, PresenceStatus>} */
     this.lastStatus = new Map();
-    /** @type {Set<string>} channels with new turns since the last loop (memory summaries) */
-    this.activeChannels = new Set();
     /** @type {TimerHandle|null} */
     this.interval = null;
     this.started = false;
@@ -405,17 +443,12 @@ class Director {
     this.transcripts.flush();
   }
 
-  /** §5.6 background loop: memory summarization queue (channels with new turns), Discord status mirroring. */
+  /**
+   * §5.6 background loop: the memory summary pass (also in dryRun), then Discord status mirroring.
+   */
   loop() {
     if (this.stopped) return;
-    const summarize = this.memory && typeof this.memory.maybeSummarize === 'function' ? this.memory : null;
-    for (const chId of this.activeChannels) {
-      this.activeChannels.delete(chId);
-      if (!summarize) continue;
-      Promise.resolve()
-        .then(() => summarize.maybeSummarize(chId))
-        .catch((/** @type {unknown} */ e) => this.log.warn('résumé non fait', { channel: chId, error: e instanceof Error ? e.name : 'erreur' }));
-    }
+    this.summarizeChannels();
     if (this.dryRun || !this.cfg.presence.mirrorStatus) return;
     const now = this.clock.now();
     for (const p of this.personas.keys()) {
@@ -426,6 +459,41 @@ class Director {
         .then(() => this.transport.setStatus(p, s))
         .catch((e) => this.log.debug('statut non mis à jour', { persona: p, error: e instanceof Error ? e.name : 'erreur' }));
     }
+  }
+
+  /**
+   * A8.9 memory queue: `memory.summarizeDue(every known channel)` (persona/memory.js decides what is due: a window
+   * overflow, a conversation that closed, a summary gone stale after a delete; a quiet channel matters too, since
+   * "closed" means no new turn). One pass at a time; it never throws. A memory with only `maybeSummarize` gets the
+   * channels one by one. The channels are handed over lazily: once the Director is stopped, the pass in flight takes
+   * no further channel (no summary call, no write to a store being closed).
+   */
+  summarizeChannels() {
+    const m = this.memory;
+    if (!m || this.summarizing || this.stopped) return;
+    const ids = this.transcripts.channelIds();
+    if (!ids.length) return;
+    /** @param {unknown} e */
+    const fail = (e) => this.log.warn('résumés non faits', { channels: ids.length, error: e instanceof Error ? e.name : 'erreur' });
+    const self = this;
+    /** @returns {Generator<string>} */
+    function* untilStopped() {
+      for (const ch of ids) {
+        if (self.stopped) return;
+        yield ch;
+      }
+    }
+    /** @type {() => Promise<unknown>} */
+    let run;
+    if (typeof m.summarizeDue === 'function') run = () => m.summarizeDue(untilStopped());
+    else if (typeof m.maybeSummarize === 'function') run = async () => { for (const ch of untilStopped()) await m.maybeSummarize(ch); };
+    else return;
+    this.summarizing = Promise.resolve()
+      .then(run)
+      .then(() => undefined, fail)
+      .finally(() => {
+        this.summarizing = null;
+      });
   }
 
   // ───────────────────────────── channels ─────────────────────────────
@@ -495,7 +563,6 @@ class Director {
     const { turn: t, change } = tr.upsert(turn);
     if (change !== 'new') return;
     this.presence.onTurn(t);
-    this.activeChannels.add(t.channelId);
     const ch = this.ch(t.channelId);
     const now = this.clock.now();
     if (bootstrap) {
@@ -541,10 +608,11 @@ class Director {
         this.reactionTimers.delete(key);
       }
     }
-    // the facts derived through the summaries that may quote it go too, now (A7.9), not at the channel's next summary
+    // the facts derived through the summaries that may quote it go too, now (A7.9), not at the channel's next summary;
+    // markDeleted already ran Store.purgeMessage (the TranscriptStore is given the whole store): not twice
     if (this.memory && typeof this.memory.onDelete === 'function') {
       try {
-        this.memory.onDelete(id, channelId);
+        this.memory.onDelete(id, channelId, { purged: typeof this.store.purgeMessage === 'function' });
       } catch (e) {
         this.log.warn('purge mémoire après suppression échouée', { channel: channelId, error: e instanceof Error ? e.name : 'erreur' });
       }
@@ -899,7 +967,7 @@ class Director {
 
   /** @param {PersonaId} p @param {string} channelId @param {number} now @returns {Mode} */
   modeFor(p, channelId, now) {
-    return resolveMode(this.channelInfo(channelId)?.name ?? null, p, this.modeCfg, this.modeOverrides(), {
+    return resolveModeA8(this.channelInfo(channelId)?.name ?? null, p, this.modeCfg, this.modeOverrides(), {
       now, channelId, registry: this.modeRegistry, log: this.log,
     });
   }
@@ -964,7 +1032,7 @@ class Director {
     /** @type {ClaimRuntime} */
     const rt = {
       claim, ended: false, wake: null, abort: new AbortController(), anchorText: anchor?.text ?? '', addrW: meta.addrW,
-      crossed: meta.crossed, candidateScore: 0, reactClass: meta.reactClass, stopReason: null,
+      crossed: meta.crossed, candidateScore: 0, reactClass: meta.reactClass, stopReason: null, llmCalls: 0,
     };
     this.runtimes.set(claim.id, rt);
     this.runClaim(rt).catch((e) => {
@@ -1021,7 +1089,8 @@ class Director {
   }
 
   /**
-   * Compose (late binding) then S1, with at most one regeneration (§9.3). Null when the claim ended meanwhile.
+   * Compose (late binding) then S1, with at most one regeneration (§9.3) and at most MAX_PERSONA_CALLS persona LLM
+   * calls in total (A8.4). Null when the claim ended meanwhile.
    * @param {ClaimRuntime} rt
    * @returns {Promise<ComposeResult|null>}
    */
@@ -1032,6 +1101,10 @@ class Director {
         this.endClaim(rt, 'failed', 'llm');
         return null;
       }
+      if (rt.llmCalls >= MAX_PERSONA_CALLS) {
+        this.endClaim(rt, 'cancelled', 'appels-llm');
+        return null;
+      }
       this.claims.transition(c.id, 'composing');
       c.composeSeq = this.transcripts.get(c.channelId).version;
       const t0 = this.clock.now();
@@ -1040,9 +1113,13 @@ class Director {
       try {
         result = await this.composeClaim(rt);
       } catch (e) {
+        rt.llmCalls += 1;
         this.endClaim(rt, 'failed', e instanceof Error && e.name === 'LlmError' ? 'llm' : 'compose');
         return null;
       }
+      // the composer reports its persona calls (meta.calls, 0–2); a composer without meta counts as one
+      const calls = Number(/** @type {{ meta?: { calls?: unknown } }} */ (result).meta?.calls);
+      rt.llmCalls += Number.isFinite(calls) && calls >= 0 ? calls : 1;
       this.genLead.record(this.clock.now() - t0);
       if (rt.ended) return null;
       if (result.kind !== 'speak') return result;
@@ -1082,7 +1159,10 @@ class Director {
       persona: info.runtime,
       personaCfg: info.cfg,
       transcript: this.transcripts.get(c.channelId),
-      channel: { id: c.channelId, name: chInfo?.name ?? null, parentName: chInfo?.parentName ?? null, isThread: chInfo?.isThread ?? false },
+      channel: {
+        id: c.channelId, name: chInfo?.name ?? null, parentName: chInfo?.parentName ?? null, isThread: chInfo?.isThread ?? false,
+        kind: channelKindOf(chInfo, this.channelKinds),
+      },
       people: this.people,
       mode: this.modeFor(c.personaId, c.channelId, now),
       twinState,
@@ -1092,6 +1172,7 @@ class Director {
       now,
       rng: this.rng.fork('compose', c.id, c.regen),
       rootRng: this.rng,
+      maxPersonaCalls: Math.max(0, MAX_PERSONA_CALLS - rt.llmCalls),
       memory: this.memory,
       signal: rt.abort.signal,
       cfg: this.cfg,
@@ -1386,7 +1467,9 @@ class Director {
     const anchor = c.anchorId ? tr.get(c.anchorId) ?? null : null;
     /** @param {string} reason @returns {StaleVerdict} */
     const cancel = (reason) => ({ action: 'cancel', reason });
-    const canRegen = c.regen < Math.min(1, this.cfg.timing.maxRegen) && now - c.createdAt <= this.cfg.timing.regenMaxAgeMs;
+    // A8.4: a regeneration also needs a persona call left in the claim's budget
+    const canRegen = c.regen < Math.min(1, this.cfg.timing.maxRegen) && now - c.createdAt <= this.cfg.timing.regenMaxAgeMs
+      && rt.llmCalls < MAX_PERSONA_CALLS;
 
     // 0. a mute or a distress silence set since planning (owner `pb mute`, the admin's kill phrase: written to the store
     //    by other modules, which cannot reach the live claims) wins over everything
@@ -1671,4 +1754,4 @@ class Director {
   }
 }
 
-module.exports = { Director, jaccard3, distressScope, STOP_EMOJIS };
+module.exports = { Director, jaccard3, distressScope, resolveModeA8, STOP_EMOJIS, MAX_PERSONA_CALLS };

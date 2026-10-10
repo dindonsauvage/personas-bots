@@ -55,7 +55,8 @@ function makeMemory(o = {}) {
   const people = makePeople();
   const cfg = GlobalConfigSchema.parse({
     version: 2,
-    llm: { rps: 1000, routes: { cheap: { provider: 'mistral', model: 'ministral-14b-latest', fallbackModel: 'ministral-8b-latest', rps: null } } },
+    // no route nor model rps (A8.3): the virtual clock never has to move for the LLM
+    llm: { rps: 1000, modelRps: {}, routes: { cheap: { provider: 'mistral', model: 'ministral-14b-latest', fallbackModel: 'ministral-8b-latest', rps: null } } },
     ...o.cfg,
   });
   /** @type {{ line: string, level: string }[]} */

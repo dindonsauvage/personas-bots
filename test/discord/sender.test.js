@@ -47,7 +47,7 @@ function setup({ dryRun = false, typingMaxLoopMs = 60_000, ready = true } = {}) 
   const nonces = new NonceRegistry();
   const sender = createSender({
     clientOf: (p) => (ready && p === 'exemple' ? client : null), clock, log, dryRun, typingRefreshMs: 8000, typingMaxLoopMs,
-    emojis: () => new Map([['walter', { id: '7', animated: false }], ['danse', { id: '8', animated: true }]]),
+    emojis: () => new Map([['zebre', { id: '7', animated: false }], ['danse', { id: '8', animated: true }]]),
     nonces, guildId: () => GUILD,
   });
   return { clock, calls, sender, lines, nonces };
@@ -141,9 +141,9 @@ test('send: returns the Discord id and time, logs no text; refuses DMs, other gu
 test('react: unicode as is, a guild emoji as <:name:id> / <a:name:id>, an unknown one is refused', async () => {
   const { sender, calls } = setup();
   await sender.react('exemple', 'c1', 'm1', '😂');
-  await sender.react('exemple', 'c1', 'm1', ':walter:');
+  await sender.react('exemple', 'c1', 'm1', ':zebre:');
   await sender.react('exemple', 'c1', 'm1', ':danse:');
-  assert.deepEqual(calls.reacts, [['c1', 'm1', '😂'], ['c1', 'm1', '<:walter:7>'], ['c1', 'm1', '<a:danse:8>']]);
+  assert.deepEqual(calls.reacts, [['c1', 'm1', '😂'], ['c1', 'm1', '<:zebre:7>'], ['c1', 'm1', '<a:danse:8>']]);
   await assert.rejects(sender.react('exemple', 'c1', 'm1', ':inconnu:'), /émoji de réaction introuvable/);
 });
 

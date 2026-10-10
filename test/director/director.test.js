@@ -323,19 +323,48 @@ test('an injected planner (persona/planner.js samplePlan) gets the anchor label,
   assert.equal(claim.plan.twin, 'AWAY', 'the director keeps the real twin state');
 });
 
-test('the 60 s loop hands channels with new turns to the memory summarizer (once per loop)', async () => {
+test('A8.9: every 60 s loop runs memory.summarizeDue on every known channel (quiet ones too: "closed"), also in dryRun', async () => {
+  for (const dryRun of [false, true]) {
+    const w = makeWorld({ config: { dryRun } });
+    /** @type {string[][]} */
+    const passes = [];
+    /** @type {any} */ (w.director).memory = { summarizeDue: async (/** @type {string[]} */ ids) => { passes.push([...ids].sort()); } };
+    await w.director.start();
+    await w.say('lea', 'bon on parle de quoi');
+    await w.say('alex', 'de rien du tout', { channelId: CH2 });
+    await w.advance(61 * S);
+    assert.deepEqual(passes.at(-1), [CH, CH2].sort());
+    const before = passes.length;
+    await w.advance(2 * MIN);
+    assert.equal(passes.length, before + 2, 'nothing new: the channels are still checked (a conversation closes without a turn)');
+    await w.director.stop();
+  }
+});
+
+test('A8.9: one summary pass at a time; a memory with only maybeSummarize gets the channels one by one', async () => {
   const w = makeWorld();
+  /** @type {(() => void)[]} */
+  const pending = [];
+  let started = 0;
+  /** @type {any} */ (w.director).memory = { summarizeDue: () => new Promise((r) => { started++; pending.push(() => r(undefined)); }) };
+  await w.director.start();
+  await w.say('lea', 'salut');
+  await w.advance(3 * MIN);
+  assert.equal(started, 1, 'a slow pass is not stacked up');
+  for (const f of pending) f();
+  await w.advance(MIN);
+  assert.equal(started, 2);
+
+  const old = makeWorld();
   /** @type {string[]} */
   const calls = [];
-  /** @type {any} */ (w.director).memory = { maybeSummarize: async (/** @type {string} */ ch) => { calls.push(ch); } };
-  await w.director.start();
-  await w.say('lea', 'bon on parle de quoi');
-  await w.say('alex', 'de rien du tout', { channelId: CH2 });
-  await w.advance(61 * S);
-  assert.deepEqual(calls.sort(), [CH, CH2].sort());
-  await w.advance(2 * MIN);
-  assert.equal(calls.length, 2, 'nothing new: no call');
+  /** @type {any} */ (old.director).memory = { maybeSummarize: async (/** @type {string} */ ch) => { calls.push(ch); } };
+  await old.director.start();
+  await old.say('lea', 'salut');
+  await old.advance(61 * S);
+  assert.deepEqual(calls, [CH]);
   await w.director.stop();
+  await old.director.stop();
 });
 
 test('distress: a human burst is moderated even when a bot message lands before its settle (§17.2)', async () => {

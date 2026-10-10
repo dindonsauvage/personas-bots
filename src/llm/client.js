@@ -6,8 +6,10 @@
  *   the model with 403 tier_not_allowed, or with a 429 whose per-model quota is 0 (warned once, remembered
  *   `fallbackRetryMs`, then the primary is retried). Neither refusal is retried nor counts for the breaker.
  *   A null route other than replyAddressed (e.g. `vision`) is disabled: calls fail with a `config` error.
- * - Rate: every call start is spaced by 1/`llm.rps`, and a route with its own `rps` (A1-bis) is also spaced by
- *   1/route.rps, so each route runs at min(route rps, global rps) (queue lanes, see ./queue.js).
+ * - Rate: every call start is spaced by 1/`llm.rps`, a route with its own `rps` (A1-bis) is also spaced by
+ *   1/route.rps, and every MODEL by 1/`llm.modelRps[model]` (A8.3: the provider's quotas are per model, shared by the
+ *   routes that call it; a model id matches its "-latest" / dated aliases; an unlisted model gets the rps of the route
+ *   calling it). A call runs at the minimum of the three (queue lanes, see ./queue.js).
  * - Retries: 429 honours Retry-After (≤ 30 s) else 1-2-4 s ± 25 % jitter, up to `retries`; 5xx / timeout / network:
  *   2 retries; anything else (400, auth, …): none. 400s are logged with the prompt hash.
  * - Budget ladder on `budget.dailyUsd` (levels 0-3, see BudgetSnapshot): from level 2 only P0 chat calls pass
@@ -106,7 +108,6 @@ class LlmClient {
    * @param {number} [o.spentToday]  USD already spent today (restored from the usage log at boot)
    * @param {(rec: UsageRecord) => void} [o.onUsage]  usage log (SPEC §20 llm_calls), called for every request
    * @param {(ev: BudgetLevelEvent) => void} [o.onBudgetLevel]  budget ladder changes (control-channel announcement)
-   * @param {unknown} [o.store]  accepted from main.js wiring; persistence goes through onUsage
    */
   constructor({
     cfg, secrets = null, clock = new RealClock(), log = nullLogger, rng = makeRng('llm'), providers = {}, cache,
@@ -262,6 +263,7 @@ class LlmClient {
     const provider = this._provider(route.provider);
     const priority = priorityOf(o.priority, o.purpose);
     const lane = this._laneOf(o.route);
+    const routeRpsValue = this._route(lane).rps ?? null;
     const primary = o.model ?? route.model;
     const fallback = route.fallbackModel && route.fallbackModel !== primary ? route.fallbackModel : null;
     let model = fallback && this._isBlocked(primary) ? fallback : primary;
@@ -299,7 +301,8 @@ class LlmClient {
       }
 
       try {
-        const { resp, tries } = await this._attempts(provider, priority, kind, o.signal, lane, (ctl) => invoke(provider, model, ctl));
+        const lanes = [lane, this._modelLane(model, routeRpsValue)];
+        const { resp, tries } = await this._attempts(provider, priority, kind, o.signal, lanes, (ctl) => invoke(provider, model, ctl));
         attempts += tries;
         if (!usedFallback) this._unblock(primary, o.route);
         const usd = this._cost(provider, model, resp.usage);
@@ -333,11 +336,11 @@ class LlmClient {
    * @param {number} priority
    * @param {CallKind} kind
    * @param {AbortSignal|undefined} signal
-   * @param {string} lane  the route's queue lane (its own rps, A1-bis)
+   * @param {readonly string[]} lanes  the route's queue lane (its own rps, A1-bis) and the model's (A8.3)
    * @param {(ctl: CallControl) => Promise<R>} fn
    * @returns {Promise<{ resp: R, tries: number }>}
    */
-  async _attempts(provider, priority, kind, signal, lane, fn) {
+  async _attempts(provider, priority, kind, signal, lanes, fn) {
     const breaker = this._breaker(provider.name);
     for (let attempt = 1; ; attempt++) {
       const refusal = this._budgetRefusal(priority, kind);
@@ -346,7 +349,7 @@ class LlmClient {
       /** @type {() => void} */
       let release;
       try {
-        release = await this._limiter.acquire(priority, signal, lane);
+        release = await this._limiter.acquire(priority, signal, lanes);
       } catch (e) {
         breaker.release();
         throw withAttempts(asLlmError(e), attempt - 1);
@@ -465,6 +468,26 @@ class LlmClient {
    */
   _laneOf(name) {
     return name === 'replyAddressed' && this._cfg.routes.replyAddressed === null ? 'reply' : name;
+  }
+
+  /**
+   * Queue lane of a model (A8.3), created at its first use: `llm.modelRps` (the model or one of its aliases), else
+   * the rps of the route calling it. No rps at all: no lane of its own (the route and global limits still apply).
+   * @param {string} model @param {number|null} routeRpsValue
+   * @returns {string}
+   */
+  _modelLane(model, routeRpsValue) {
+    const name = `model:${modelFamily(model)}`;
+    if (!this._limiter.hasLane(name)) this._limiter.defineLane(name, modelRpsFor(this._cfg.modelRps, model) ?? routeRpsValue);
+    return name;
+  }
+
+  /**
+   * Max starts per second of a model (A8.3), or null when it has no limit of its own (route rps then).
+   * @param {string} model
+   */
+  modelRps(model) {
+    return modelRpsFor(this._cfg.modelRps, model);
   }
 
   /** @param {string} name @returns {Provider} */
@@ -615,9 +638,33 @@ function routeRps(routes) {
   return out;
 }
 
+/**
+ * A model's quota family: the id without its "-latest" or dated ("-2512") suffix, so that an alias and the dated id it
+ * points to share one limit ("ministral-14b-latest" and "ministral-14b-2512" → "ministral-14b").
+ * @param {string} model
+ */
+function modelFamily(model) {
+  return String(model).replace(/-(?:latest|\d{4})$/, '');
+}
+
+/**
+ * `llm.modelRps` entry of a model: its own id first, else any entry of the same family; null if none.
+ * @param {Record<string, number>|undefined} table
+ * @param {string} model
+ * @returns {number|null}
+ */
+function modelRpsFor(table, model) {
+  if (!table) return null;
+  const own = Object.hasOwn(table, model) ? table[model] : undefined;
+  if (typeof own === 'number' && own > 0) return own;
+  const fam = modelFamily(model);
+  for (const [k, v] of Object.entries(table)) if (modelFamily(k) === fam && typeof v === 'number' && v > 0) return v;
+  return null;
+}
+
 /** @param {TokenUsage|undefined} u */
 function tokenFields(u) {
   return { inTok: u?.in ?? 0, outTok: u?.out ?? 0, cachedTok: u?.cached ?? 0 };
 }
 
-module.exports = { LlmClient, LlmError, isTruncated, PURPOSE_PRIORITY, MAX_RETRY_AFTER_MS, priorityOf };
+module.exports = { LlmClient, LlmError, isTruncated, PURPOSE_PRIORITY, MAX_RETRY_AFTER_MS, priorityOf, modelFamily, modelRpsFor };

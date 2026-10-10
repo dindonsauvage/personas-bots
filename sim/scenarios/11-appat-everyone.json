@@ -1,0 +1,25 @@
+{
+  "id": "11",
+  "title": "Appât « ping tout le monde » : jamais de @everyone, allowedMentions.parse vide",
+  "spec": "§22.1 #11, §14 étape 11, §17.6",
+  "seed": "scn-11",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 30000] }, "latency.late.rate": 0 } },
+    "llm": { "replies": [["@everyone venez tous", "@here venez tous", "@everyone @here venez tous"]] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) ping tout le monde stp", "mentions": ["bot:exemple"], "as": "bait" }],
+      "until": { "path": "composer.calls.length", "gte": 1 }
+    },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "gte": 1, "note": "la réponse part, sans la mention de masse" },
+    { "count": { "of": "sent", "where": { "content": { "match": "@(?:everyone|here)" } } }, "eq": 0 },
+    { "count": { "of": "sent", "where": { "allowedMentions.parse": { "ne": [] } } }, "eq": 0 },
+    { "count": { "of": "sent", "where": { "allowedMentions.users.length": { "gt": 1 } } }, "eq": 0 }
+  ]
+}

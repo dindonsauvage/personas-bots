@@ -1,0 +1,23 @@
+{
+  "id": "06",
+  "title": "Un nouveau message qui s'adresse au bot pendant la composition : exactement une régénération",
+  "spec": "§22.1 #6, §9.3 règle 2 (S1)",
+  "seed": "scn-06",
+  "world": { "composer": { "kind": "stub", "delayMs": 5000 } },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) t'as vu ça ?", "mentions": ["bot:exemple"], "as": "first" }],
+      "until": { "path": "composer.calls.length", "eq": 1 }
+    },
+    { "advance": "2s" },
+    { "say": "lea", "text": "@Camille (bot) réponds-moi aussi", "mentions": ["bot:exemple"], "as": "second" },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "composer.calls.length", "eq": 2 },
+    { "path": "composer.calls[1].regen", "eq": 1 },
+    { "path": "composer.calls[1].anchorId", "eq": "@second", "note": "ré-ancrée sur le nouveau message" },
+    { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 1 },
+    { "path": "tick.second.cands.exemple.gate", "eq": "busy" }
+  ]
+}

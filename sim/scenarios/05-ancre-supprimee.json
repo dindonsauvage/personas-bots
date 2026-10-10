@@ -1,0 +1,27 @@
+{
+  "id": "05",
+  "title": "Ancre supprimée pendant la frappe : annulation, la frappe s'arrête",
+  "spec": "§22.1 #5, §9.3 règle 1",
+  "seed": "scn-05",
+  "world": {
+    "composer": { "kind": "stub", "parts": ["une réponse vraiment longue à taper, histoire que le bot reste en train d'écrire pendant une bonne vingtaine de secondes"] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) raconte un truc", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "typing.length", "gte": 1 }
+    },
+    { "capture": { "c": "activeClaim.exemple.id", "typed": "typing.length" } },
+    { "check": [{ "path": "claim.c.state", "eq": "typing" }] },
+    { "delete": "ping" },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "typing.length", "eq": "$captured.typed", "note": "plus aucun indicateur de frappe après l'annulation" },
+    { "path": "sent.length", "eq": 0 },
+    { "path": "claim.c.state", "eq": "cancelled" },
+    { "path": "claim.c.reason", "eq": "anchor-deleted" },
+    { "path": "counters.persona:exemple", "eq": 0, "note": "plafonds rendus" },
+    { "path": "mutes.persona.exemple", "absent": true, "note": "un message humain supprimé ne rend personne muet" }
+  ]
+}

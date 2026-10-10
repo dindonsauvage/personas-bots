@@ -17,6 +17,7 @@
 /** @typedef {'human'|'persona'|'extbot'|'system'} AuthorKind */
 /** @typedef {'image'|'video'|'audio'|'file'|'gif'|'link'|'sticker'|'poll'} MediaKind */
 /** @typedef {'online'|'idle'|'invisible'} PresenceStatus */
+/** @typedef {import('./core/channelKinds').ChannelKind} ChannelKind  retrieval feature (A8.6), core/channelKinds.js */
 
 // ───────────────────────────── §3 turns ─────────────────────────────
 
@@ -203,6 +204,9 @@
  * @property {(channelId: string, id: string) => Promise<Turn|null>} fetchMessage
  * @property {(channelId: string, o: { limit: number, after?: string }) => Promise<Turn[]>} fetchHistory
  * @property {() => Map<string, { id: string, animated: boolean }>} guildEmojis
+ * @property {(personaId: PersonaId, channelId: string) => Promise<void>} [startTyping]  transport-owned typing loop (timing.typingRefreshMs) until send / stopTyping
+ * @property {(personaId: PersonaId, channelId: string) => void} [stopTyping]  ends that loop at once (a cancel, §9.3)
+ * @property {(channelId: string) => import('./core/channelPolicy').ChannelInfo|null} [channelInfo]  names from the Discord cache
  */
 
 // ───────────────────────────── infrastructure (§1, §4) ─────────────────────────────
@@ -375,6 +379,7 @@
  * @property {{ perSeen: number, byClass: Record<ReactClass, { lift: number, emojis: EmojiP[] }>, pileOnLift: number, pileSame: number }} reactions
  * @property {Record<PersonId, number>} affinity  reply/exposure, shrunk n/(n+50), mean 1
  * @property {{ p90Per10Min: number }} [fatigue]  P's p90 of own turns per 10 min in a channel (§8.1 fatigue; absent = 3)
+ * @property {number} [scoreThreshold]  threshold_P of §14 (A8.5, WP15: p10 of S on real dev replies); absent = none
  * @property {{ openerRatePerHour: number[], quietGapMinMedian: number, pingRate: number }} initiative  168 values
  * @property {Record<string, string[]>} aliasesUsedFor
  */

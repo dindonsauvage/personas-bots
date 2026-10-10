@@ -672,6 +672,9 @@
           ],
           "additionalProperties": false
         },
+        "scoreThreshold": {
+          "type": "number"
+        },
         "initiative": {
           "type": "object",
           "properties": {

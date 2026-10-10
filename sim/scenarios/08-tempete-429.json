@@ -1,0 +1,42 @@
+{
+  "id": "08",
+  "title": "Tempête de 429 : le disjoncteur s'ouvre, silence, aucun repli",
+  "spec": "§22.1 #8, §13.2",
+  "seed": "scn-08",
+  "world": {
+    "config": { "safety": { "moderateIncoming": false } },
+    "composer": { "kind": "stub", "llm": true },
+    "llm": { "script": [
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } },
+      { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }, { "error": { "status": 429 } }
+    ] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) t'es là ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "llm.breakerOpen", "eq": true }
+    },
+    { "say": "alex", "text": "@Camille (bot) bon…", "mentions": ["bot:exemple"], "as": "next" },
+    { "advance": "10s" },
+    { "check": [
+      { "path": "tick.next.cands.exemple.gate", "eq": "breaker" },
+      { "path": "tick.next.cands.autre.gate", "eq": "breaker" },
+      { "path": "tick.next.cands.tiers.gate", "eq": "breaker" },
+      { "path": "tick.next.claims", "eq": [], "note": "aucune claim LLM tant que le disjoncteur est ouvert" }
+    ] },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "eq": 0 },
+    { "path": "reactions.length", "eq": 0, "note": "ni réaction ni GIF en repli" },
+    { "path": "claims.length", "gte": 1 },
+    { "count": { "of": "claims", "where": { "state": { "ne": "failed" } } }, "eq": 0 },
+    { "count": { "of": "claims", "where": { "reason": { "ne": "llm" } } }, "eq": 0 }
+  ]
+}

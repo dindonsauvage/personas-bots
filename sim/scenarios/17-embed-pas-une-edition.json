@@ -1,0 +1,34 @@
+{
+  "id": "17",
+  "title": "Une mise à jour d'embed seule n'est pas une édition (une vraie édition, si)",
+  "spec": "§22.1 #17, §5.2 embedOnly, §9.3 règle 1",
+  "seed": "scn-17",
+  "knownIssue": "director.js : la règle 1 de péremption (§9.3) compare le texte affiché de l'ancre, qu'une mise à jour d'embed réécrit en silence ; la claim est annulée « anchor-edited ». Correctif demandé à WP10 (rapport WP11) ; retirer ce champ une fois appliqué.",
+  "world": { "composer": { "kind": "stub", "delayMs": 20000 } },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) regarde https://exemple.test/video", "mentions": ["bot:exemple"], "as": "link" }],
+      "until": { "path": "activeClaim.exemple", "present": true }
+    },
+    { "capture": { "c": "activeClaim.exemple.id" } },
+    { "embedUpdate": "link", "text": "@Camille (bot) regarde [lien exemple.test : « Une vidéo de chat »]", "media": [{ "kind": "link", "label": "[lien exemple.test : « Une vidéo de chat »]" }] },
+    { "advance": "5m" },
+    { "check": [
+      { "path": "claim.c.state", "eq": "sent", "note": "l'embed arrivé après coup ne touche pas la claim" },
+      { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 1 }
+    ] },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) tu viens jouer ce soir avec nous ?", "mentions": ["bot:exemple"], "as": "edited" }],
+      "until": { "path": "activeClaim.exemple", "present": true }
+    },
+    { "capture": { "d": "activeClaim.exemple.id" } },
+    { "edit": "edited", "text": "laisse tomber, rien à voir, oublie" },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "claim.c.state", "eq": "sent" },
+    { "path": "claim.d.state", "eq": "cancelled" },
+    { "path": "claim.d.reason", "eq": "anchor-edited" },
+    { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 1 }
+  ]
+}

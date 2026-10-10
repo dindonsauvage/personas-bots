@@ -12,11 +12,11 @@ function guildWith(list) {
 }
 
 const LIST = [
-  { id: '1', name: 'walter', animated: false, available: true },
+  { id: '1', name: 'zebre', animated: false, available: true },
   { id: '2', name: 'parti', animated: false, available: false },
   { id: '3', name: 'danse', animated: true },
   { id: '4', name: null },
-  { id: '5', name: 'walter', animated: false, available: true },
+  { id: '5', name: 'zebre', animated: false, available: true },
 ];
 
 test('load keeps available named emojis (first of a duplicated name), as name → { id, animated }', async () => {
@@ -24,7 +24,7 @@ test('load keeps available named emojis (first of a duplicated name), as name �
   assert.equal(cache.loaded, false);
   assert.equal(await cache.load(guildWith(LIST)), 2);
   assert.equal(cache.loaded, true);
-  assert.deepEqual([...cache.map()], [['walter', { id: '1', animated: false }], ['danse', { id: '3', animated: true }]]);
+  assert.deepEqual([...cache.map()], [['zebre', { id: '1', animated: false }], ['danse', { id: '3', animated: true }]]);
 });
 
 test('a failed fetch keeps the current cache and only logs', async () => {
@@ -40,23 +40,23 @@ test('create / update (rename, unavailable) / delete events keep the Map in plac
   const cache = createEmojiCache();
   await cache.load(guildWith(LIST));
   const ref = cache.map();
-  cache.upsert({ id: '1', name: 'walter2', animated: false });
+  cache.upsert({ id: '1', name: 'zebre2', animated: false });
   cache.upsert({ id: '9', name: 'nouveau', animated: true });
   cache.upsert({ id: '3', name: 'danse', available: false });
-  assert.deepEqual([...ref.keys()].sort(), ['nouveau', 'walter2']);
+  assert.deepEqual([...ref.keys()].sort(), ['nouveau', 'zebre2']);
   cache.remove({ id: '9' });
-  assert.deepEqual([...cache.map().keys()], ['walter2']);
+  assert.deepEqual([...cache.map().keys()], ['zebre2']);
   assert.equal(cache.map(), ref);
 });
 
 test('reactionKey follows core/normalize: custom → ":name:", unicode as is', () => {
-  assert.equal(reactionKey({ id: '1', name: 'walter' }), ':walter:');
+  assert.equal(reactionKey({ id: '1', name: 'zebre' }), ':zebre:');
   assert.equal(reactionKey({ id: null, name: '😂' }), '😂');
 });
 
 test('the cache feeds post/emojis.js: repertoire emojis become <:name:id>, reactions resolve', async () => {
   const cache = createEmojiCache();
   await cache.load(guildWith(LIST));
-  assert.deepEqual(resolveEmojis([':walter: mdr :danse:'], cache.map(), [{ key: ':walter:', p: 0.2 }]), ['<:walter:1> mdr']);
+  assert.deepEqual(resolveEmojis([':zebre: mdr :danse:'], cache.map(), [{ key: ':zebre:', p: 0.2 }]), ['<:zebre:1> mdr']);
   assert.equal(resolveReactionEmoji(':danse:', cache.map()), '<a:danse:3>');
 });

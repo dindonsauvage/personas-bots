@@ -11,21 +11,25 @@
  *   Director has started (unsent claims dropped first, C16). Transport `sim`: `sim/transport.js` (WP11) when it exists,
  *   else a placeholder that records sends and does nothing else.
  * - A persona whose files cannot be loaded is logged and left out; the engine stops only if none loads.
+ * - `pb forget` (admin, through the gateway) goes through Memory.forget (A8.9).
  * - `--dry-boot`: the whole graph on test/fixtures/data with the sim transport, the stub LLM, an in-memory store and a
  *   virtual clock; one synthetic message, one tick, the claims run to their end, then everything stops (exit 0). No
- *   Discord, no network, no file written, no environment variable read.
+ *   Discord, no network, no file written, no secret read. With `PB_DATA_DIR` (A8.11) it runs on that data dir instead
+ *   (a smoke test of the real data): every persona whose identity is confirmed is loaded for the run (none is enabled
+ *   before consent), a missing bible is replaced in memory by a minimal one (logged), and the rest is unchanged (stub
+ *   LLM, in-memory store, recording transport, no token or key read from the environment).
  * Logs carry ids, counts and reasons only, never message text or secrets.
  */
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
-const { loadConfig, readJson } = require('./config/load');
+const { loadConfig, readJson, identityProblem } = require('./config/load');
 const { createLogger } = require('./obs/log');
 const { startHealth } = require('./obs/health');
 const { startRetention } = require('./store/retention');
 const { RealClock, VirtualClock } = require('./core/clock');
 const { makeRng } = require('./core/rng');
-const { GlobalStatsSchema, DenylistSchema, parseOrThrow } = require('./data/schemas');
+const { GlobalStatsSchema, DenylistSchema, PeopleFileSchema, parseOrThrow } = require('./data/schemas');
 const { openDb, openMemoryStore, openDatabase } = require('./store/db');
 const { People } = require('./core/people');
 const { LlmClient } = require('./llm/client');
@@ -299,6 +303,7 @@ function createRecordingTransport({ clock, log }) {
  * @property {null} [llmCache]  null: no record/replay cache (instead of `paths.llmCache`)
  * @property {Transport} [transport]  instead of the gateway / sim transport
  * @property {(personaId: string) => ClientLike} [createClient]  discord.js Client factory handed to the gateway
+ * @property {DataLoader} [loader]  instead of createDataLoader(dataDir) (dry-boot on a real data dir)
  */
 
 /**
@@ -392,7 +397,7 @@ function createApp({ config, dataDir, log, clock, rng, transport, inject = {} })
         }
       },
     })),
-    loader: lazy('loader', () => createDataLoader(dataDir)),
+    loader: lazy('loader', () => inject.loader ?? createDataLoader(dataDir)),
     /** The enabled personas that loaded; one that fails is logged and left out (failure means silence). */
     personaRuntimes: lazy('personaRuntimes', async () => {
       const enabled = config.personas.filter((p) => p.enabled);
@@ -422,6 +427,7 @@ function createApp({ config, dataDir, log, clock, rng, transport, inject = {} })
       if (transport === 'sim') return createSimTransport({ clock, log: log.child({ scope: 'sim' }) });
       return /** @type {AnyTransport} */ (createGateway({
         config, people: app.people(), clock, log: log.child({ scope: 'discord' }), store: app.store(), llm: app.llm(),
+        memory: app.memory(),
         ...(inject.createClient ? { createClient: inject.createClient } : {}),
       }));
     }),
@@ -542,6 +548,7 @@ async function drive(clock, p, maxMs, what) {
 /**
  * @typedef {object} DryBootSummary  ids and counts only
  * @property {string[]} personas  loaded
+ * @property {number} notLoaded  enabled personas that failed to load (logged; only on a real data dir)
  * @property {{ reason: string|null, claims: number }} tick
  * @property {{ id: string, persona: string, state: string, reason: string|null }[]} claims  after the drain
  * @property {number} sent  messages recorded by the sim transport
@@ -549,9 +556,58 @@ async function drive(clock, p, maxMs, what) {
  */
 
 /**
+ * A bible good enough to load a persona in a dry-boot on real data while WP16 has not written the real one: front
+ * matter from the config and people.json, one neutral line. In memory only, never written.
+ * @param {import('./types').PersonaConfig} p
+ * @param {import('./types').PeopleFile|null} peopleFile
+ */
+function placeholderBible(p, peopleFile) {
+  const person = peopleFile?.persons.find((x) => x.personId === p.personId);
+  return [
+    '---',
+    `personaId: ${p.id}`,
+    `personId: ${p.personId}`,
+    `firstName: "${(person?.firstName ?? p.id).replace(/"/g, '')}"`,
+    `pronoun: ${person?.pronoun ?? 'il'}`,
+    'writtenFrom: "dry-boot"',
+    '---',
+    '## Noyau',
+    'Bible provisoire de l’essai à blanc (aucun trait de personnalité).',
+    '',
+  ].join('\n');
+}
+
+/**
+ * The data loader of a dry-boot on real data: a persona's missing bible becomes placeholderBible (logged once each).
+ * @param {DataLoader} loader @param {import('./types').PersonaConfig[]} personas
+ * @param {import('./types').PeopleFile|null} peopleFile @param {Logger} log
+ * @returns {DataLoader}
+ */
+function withPlaceholderBibles(loader, personas, peopleFile, log) {
+  const byBible = new Map(personas.filter((p) => p.files.bible).map((p) => [/** @type {string} */ (p.files.bible), p]));
+  return {
+    ...loader,
+    readText: (rel) => {
+      try {
+        return loader.readText(rel);
+      } catch (e) {
+        const p = byBible.get(rel);
+        if (!p || /** @type {NodeJS.ErrnoException} */ (e).code !== 'ENOENT') throw e;
+        log.warn('bible absente : bible minimale le temps du dry-boot (à écrire, WP16)', { persona: p.id, file: rel });
+        return placeholderBible(p, peopleFile);
+      }
+    },
+  };
+}
+
+/**
  * `node . --dry-boot`: builds the full graph on the fixture data dir (sim transport, stub LLM, in-memory store,
  * virtual clock), posts one synthetic message addressed to the first persona, ticks once, lets the claims finish,
  * stops everything. Throws on any wiring error.
+ * With another data dir (`PB_DATA_DIR`, A8.11: a smoke test of the real data), every persona whose identity is
+ * confirmed (people.json) is loaded for the run, and a missing bible is replaced by placeholderBible; the LLM is still
+ * the stub, the store in memory, the transport the recording one: nothing is sent, nothing reaches the network,
+ * nothing is written, and no token or key is read from the environment.
  * @param {{ logSink?: (line: string, level: LogLevel) => void, dataDir?: string, level?: LogLevel, dryRun?: boolean }} [o]
  *   dryRun (`--dry-run`): the claims compose but send nothing, not even to the sim transport
  * @returns {Promise<DryBootSummary>}
@@ -559,22 +615,39 @@ async function drive(clock, p, maxMs, what) {
 async function dryBoot({ logSink, dataDir = DRY_BOOT_DIR, level = 'info', dryRun = false } = {}) {
   const clock = new VirtualClock(DRY_BOOT_START);
   const log = createLogger({ level, sink: logSink, now: () => clock.now() });
-  if (!fs.existsSync(path.join(dataDir, 'config.json'))) throw new Error(`--dry-boot : données de test introuvables (${dataDir})`);
+  const real = path.resolve(dataDir) !== path.resolve(DRY_BOOT_DIR);
+  if (!fs.existsSync(path.join(dataDir, 'config.json'))) {
+    throw new Error(`--dry-boot : ${real ? 'config.json introuvable dans PB_DATA_DIR' : 'données de test introuvables'} (${dataDir})`);
+  }
   // env {}: no secret, no PB_DRY_RUN; nothing of the machine leaks in
   const config = loadConfig(null, dataDir, { env: {}, log: log.child({ scope: 'config' }) });
   if (dryRun) config.global.dryRun = true;
+  /** @type {DataLoader|undefined} */
+  let loader;
+  if (real) {
+    const rel = config.global.paths.people;
+    const peopleFile = fs.existsSync(path.join(dataDir, rel)) ? parseOrThrow(PeopleFileSchema, readJson(path.join(dataDir, rel), rel), rel) : null;
+    // no persona is enabled before consent (H3): the smoke test loads every one whose identity is confirmed
+    const trial = config.personas.filter((p) => !p.enabled && identityProblem(p, peopleFile) === null).map((p) => p.id);
+    config.personas = config.personas.map((p) => (trial.includes(p.id) ? { ...p, enabled: true } : p));
+    log.warn('dry-boot sur des données réelles : personas chargées pour l’essai, rien n’est envoyé', {
+      personas: config.personas.filter((p) => p.enabled).length, forTrial: trial.length,
+    });
+    loader = withPlaceholderBibles(createDataLoader(dataDir), config.personas, peopleFile, log.child({ scope: 'dry-boot' }));
+  }
   /** @type {Record<string, ReturnType<typeof createStubProvider>>} */
   const stubs = Object.fromEntries(Object.keys(config.global.llm.providers).map((name) => [name, createStubProvider({ name, clock })]));
   const sim = createRecordingTransport({ clock, log: log.child({ scope: 'sim' }) });
   const app = createApp({
     config, dataDir, log, clock, rng: makeRng('dry-boot'), transport: 'sim',
-    inject: { store: openMemoryStore(), llmProviders: stubs, llmCache: null, transport: sim },
+    inject: { store: openMemoryStore(), llmProviders: stubs, llmCache: null, transport: sim, ...(loader ? { loader } : {}) },
   });
   try {
     const director = await app.director();
     const personas = await app.personaRuntimes();
     const enabled = config.personas.filter((p) => p.enabled).length;
-    if (!personas.length || personas.length < enabled) throw new Error(`--dry-boot : ${personas.length}/${enabled} persona(s) chargée(s)`);
+    // fixtures: every persona must load; real data: at least one (the others are logged with their reason)
+    if (!personas.length || (!real && personas.length < enabled)) throw new Error(`--dry-boot : ${personas.length}/${enabled} persona(s) chargée(s)`);
     await director.start();
 
     const persona = personas[0];
@@ -610,6 +683,7 @@ async function dryBoot({ logSink, dataDir = DRY_BOOT_DIR, level = 'info', dryRun
     /** @type {DryBootSummary} */
     const summary = {
       personas: personas.map((p) => p.id),
+      notLoaded: enabled - personas.length,
       tick: { reason: res.trace.reason ?? null, claims: res.claims.length },
       claims,
       sent: sim.sent.length,
@@ -618,6 +692,7 @@ async function dryBoot({ logSink, dataDir = DRY_BOOT_DIR, level = 'info', dryRun
     log.info('dry-boot terminé', {
       personas: summary.personas.length, claims: claims.length, states: claims.map((c) => c.state).join(',') || '-',
       sent: summary.sent, llm: Object.entries(llmCalls).map(([k, n]) => `${k}:${n}`).join(',') || '-',
+      ...(real ? { notLoaded: summary.notLoaded } : {}),
     });
     return summary;
   } finally {
@@ -653,7 +728,8 @@ function installProcessHandlers(app, log) {
 async function main(argv, { env = process.env, logSink } = {}) {
   const args = parseArgs(argv);
   if (args.dryBoot) {
-    await dryBoot({ logSink, dryRun: args.dryRun });
+    // A8.11: PB_DATA_DIR (only that variable) points the dry-boot at a real data dir
+    await dryBoot({ logSink, dryRun: args.dryRun, ...(env.PB_DATA_DIR ? { dataDir: path.resolve(env.PB_DATA_DIR) } : {}) });
     return;
   }
   const dataDir = path.resolve(env.PB_DATA_DIR || 'data');
@@ -678,5 +754,5 @@ async function main(argv, { env = process.env, logSink } = {}) {
 
 module.exports = {
   main, createApp, parseArgs, summarize, requireLater, requireOptional, healthChecks, startOfLocalDay, createDataLoader, LATER,
-  createRecordingTransport, createSimTransport, dryBoot, snowflakeAt, DRY_BOOT_DIR,
+  createRecordingTransport, createSimTransport, dryBoot, snowflakeAt, DRY_BOOT_DIR, placeholderBible, withPlaceholderBibles,
 };

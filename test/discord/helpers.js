@@ -99,7 +99,7 @@ class FakeWorld {
     /** @type {Map<string, MsgData>} */
     this.messages = new Map();
     /** @type {{ id: string, name: string, animated: boolean, available: boolean }[]} */
-    this.emojis = [{ id: '700000000000000001', name: 'walter', animated: false, available: true }];
+    this.emojis = [{ id: '700000000000000001', name: 'zebre', animated: false, available: true }];
     /** @type {Map<string, FakeClient>} */
     this.clients = new Map();
     /** @type {{ personaId: string, channelId: string, payload: any, id: string }[]} */

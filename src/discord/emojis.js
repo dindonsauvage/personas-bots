@@ -9,7 +9,7 @@
 const { nullLogger } = require('../obs/log');
 
 /** @typedef {import('../types').Logger} Logger */
-/** @typedef {Map<string, { id: string, animated: boolean }>} GuildEmojis  keyed by the bare name ("walter") */
+/** @typedef {Map<string, { id: string, animated: boolean }>} GuildEmojis  keyed by the bare name ("zebre") */
 
 /**
  * @typedef {object} EmojiLike  a discord.js GuildEmoji / ReactionEmoji (duck-typed)

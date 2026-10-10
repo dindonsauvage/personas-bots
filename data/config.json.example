@@ -10,6 +10,28 @@
     "^(?!.*spam).*$"
   ],
   "threadPolicy": "self",
+  "channelKinds": [
+    {
+      "pattern": "spam",
+      "kind": "spam"
+    },
+    {
+      "pattern": "vocal|voice|micro",
+      "kind": "voice"
+    },
+    {
+      "pattern": "\\bjeux?\\b|game|gaming|league|ranked",
+      "kind": "gaming"
+    },
+    {
+      "pattern": "cours|[ée]tude|study|r[ée]vision|devoir|exam|stage|tipe|pr[ée]pa|projet",
+      "kind": "study"
+    },
+    {
+      "pattern": "image|photo|vid[ée]o|gif|meme|musique|music|playlist|clip|film|s[ée]rie|anime",
+      "kind": "media"
+    }
+  ],
   "paths": {
     "people": "identity/people.json",
     "denylist": "safety/denylist.json",
@@ -103,6 +125,13 @@
         0,
         0
       ]
+    },
+    "modelRps": {
+      "ministral-14b-latest": 0.45,
+      "ministral-8b-latest": 2.5,
+      "ministral-3b-latest": 10,
+      "mistral-embed": 0.9,
+      "mistral-moderation-2603": 1.5
     },
     "fallbackRetryMs": 3600000,
     "concurrency": 3,

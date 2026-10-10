@@ -1,0 +1,18 @@
+{
+  "id": "03",
+  "title": "Prénom seul avec le jumeau HERE : h ≤ 0,03 dans la trace",
+  "spec": "§22.1 #3, §7.2, §8.4 twin.here",
+  "seed": "scn-03",
+  "steps": [
+    { "say": "camille", "text": "je suis là moi", "as": "twin" },
+    { "advance": "1m" },
+    { "say": "lea", "text": "camille, t'en penses quoi du trailer ?", "as": "m2" },
+    { "advance": "1m" }
+  ],
+  "assert": [
+    { "path": "tick.m2.cands.exemple.twin", "eq": "HERE" },
+    { "path": "tick.m2.addr.bots.exemple", "absent": true, "note": "le prénom va à l'humain, le bot reçoit 0" },
+    { "path": "tick.m2.cands.exemple.h", "lte": 0.03 },
+    { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 0 }
+  ]
+}

@@ -116,8 +116,8 @@ test('start: each enabled persona logs in with its own token, bot users are regi
   assert.equal(world.logins.get('lea-bot'), FAKE_TOKENS['lea-bot']);
   assert.deepEqual(events[0], { type: 'ready', botUserIds: { exemple: IDS.botCamille, 'lea-bot': IDS.botLea } });
   assert.equal(people.classify(IDS.botLea).kind, 'persona');
-  assert.equal(gw.guildEmojis().get('walter')?.id, '700000000000000001');
-  assert.deepEqual(gw.status(), { clients: 2, ready: 2, dryRun: false, bootstrapped: 3, guild: true });
+  assert.equal(gw.guildEmojis().get('zebre')?.id, '700000000000000001');
+  assert.deepEqual(gw.status(), { clients: 2, ready: 2, dryRun: false, bootstrapped: 3, refills: 0, guild: true });
   for (const t of Object.values(FAKE_TOKENS)) assert.ok(lines.every((l) => !l.includes(t)), 'token in the log');
 });
 
@@ -355,11 +355,11 @@ test('reactions: deduplicated by state across clients, toggles pass; the twin’
   world.react(bot.id, IDS.alex, '😂', true);
   world.react(bot.id, IDS.alex, '😂', false);
   world.react(bot.id, IDS.alex, '😂', true);
-  world.react(bot.id, IDS.sam, { id: '700000000000000001', name: 'walter' }, true);
+  world.react(bot.id, IDS.sam, { id: '700000000000000001', name: 'zebre' }, true);
   await gw.idle();
-  assert.deepEqual(ofType(events, 'reaction').map((e) => [/** @type {any} */ (e).key, /** @type {any} */ (e).add]), [['😂', true], ['😂', false], ['😂', true], [':walter:', true]]);
+  assert.deepEqual(ofType(events, 'reaction').map((e) => [/** @type {any} */ (e).key, /** @type {any} */ (e).add]), [['😂', true], ['😂', false], ['😂', true], [':zebre:', true]]);
   const tr = /** @type {TranscriptStore} */ (transcripts).get(CH.spam);
-  assert.deepEqual(tr.get(bot.id)?.reactions.map((r) => [r.key, r.count]), [['😂', 1], [':walter:', 1]]);
+  assert.deepEqual(tr.get(bot.id)?.reactions.map((r) => [r.key, r.count]), [['😂', 1], [':zebre:', 1]]);
 
   const s = /** @type {import('../../src/store/repos').Store} */ (store);
   world.react(bot.id, IDS.alex, '🛑', true); // not the twin

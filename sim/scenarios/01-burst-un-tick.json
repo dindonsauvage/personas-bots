@@ -1,0 +1,21 @@
+{
+  "id": "01",
+  "title": "Une rafale de 4 messages en 12 s donne exactement un tick",
+  "spec": "§22.1 #1, §8.2",
+  "seed": "scn-01",
+  "steps": [
+    { "say": "alex", "text": "bon", "as": "m1" },
+    { "advance": "4s" },
+    { "say": "alex", "text": "vous avez vu", "as": "m2" },
+    { "advance": "4s" },
+    { "say": "alex", "text": "le nouveau trailer", "as": "m3" },
+    { "advance": "4s" },
+    { "say": "alex", "text": "il est dingue", "as": "m4" },
+    { "advance": "2m" }
+  ],
+  "assert": [
+    { "count": { "of": "ticks", "where": { "burst": { "anyOf": ["@m1", "@m2", "@m3", "@m4"] } } }, "eq": 1 },
+    { "path": "tick.m4.burst", "eq": ["@m1", "@m2", "@m3", "@m4"] },
+    { "path": "tick.m4.ts", "eq": { "add": ["$t.m4", "$cfg.turnTaking.settle.defaultMs"] }, "note": "un délai de settle (auteur inconnu : defaultMs) après le dernier message" }
+  ]
+}

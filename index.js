@@ -1,5 +1,6 @@
 'use strict';
-// Entry point: `node . [profile] [--check-config]` (profile → data/config-<profile>.json).
+// Entry point: `node . [profile] [--check-config] [--dry-run] [--sim]` or `node . --dry-boot [--dry-run]`
+// (profile → data/config-<profile>.json; --dry-boot runs on test/fixtures/data, or on PB_DATA_DIR when it is set).
 require('./src/main')
   .main(process.argv.slice(2))
   .catch((/** @type {unknown} */ err) => {

@@ -1,0 +1,33 @@
+{
+  "id": "15",
+  "title": "Budget à 100 % : seules les adresses explicites passent",
+  "spec": "§22.1 #15, §13.2 (niveau 2)",
+  "seed": "scn-15",
+  "world": {
+    "composer": { "kind": "stub", "llm": true },
+    "llm": { "spentToday": 1.5 }
+  },
+  "steps": [
+    { "check": [{ "path": "llm.budgetLevel", "eq": 2 }] },
+    { "say": "lea", "text": "qqn chaud pour une game ?", "as": "open" },
+    { "advance": "2m" },
+    { "check": [
+      { "path": "tick.open.cands.exemple.gate", "eq": "budget" },
+      { "path": "tick.open.cands.autre.gate", "eq": "budget" },
+      { "path": "tick.open.cands.tiers.gate", "eq": "budget" }
+    ] },
+    {
+      "repeat": [{ "say": "lea", "text": "@Camille (bot) toi t'es chaud ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "gte": 1 }
+    },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "tick.ping.cands.exemple.gate", "absent": true },
+    { "path": "tick.ping.cands.autre.gate", "eq": "budget" },
+    { "path": "tick.ping.cands.tiers.gate", "eq": "budget" },
+    { "path": "sent[0].personaId", "eq": "exemple" },
+    { "count": { "of": "sent", "where": { "personaId": { "ne": "exemple" } } }, "eq": 0 },
+    { "path": "llm.calls.chat", "gte": 1, "note": "la réponse adressée est passée par la passerelle en priorité 0" }
+  ]
+}

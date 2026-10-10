@@ -15,6 +15,13 @@
  *
  * Failure always means silence: an LLM error (budget, breaker, 429…), a moderation outage, an unexpected error.
  * Nothing here logs or returns text in `meta`: ids, reasons and numbers only.
+ *
+ * AMENDMENTS A8:
+ * - A8.4: at most `deps.maxPersonaCalls` persona calls (default 2; the Director gives what is left of the claim's
+ *   budget of 2): with only one left, no survivor means silence instead of a regeneration.
+ * - A8.5: threshold_P is `stats.scoreThreshold` when the pipeline wrote it, else none (the best non-rejected candidate).
+ * - A8.6: retrieval gets the live channel kind (`deps.channel.kind`, core/channelKinds.js).
+ * - A8.9: an initiative claim asks memory for the channel's summary whatever the window (`includeSummary`).
  */
 const { LlmError } = require('../llm/errors');
 const { isTruncated } = require('../llm/providers/common');
@@ -55,6 +62,8 @@ const { keyText } = require('./retrieval');
 
 /** §13.2 stop sequences. */
 const STOP = Object.freeze(['\n\n', '\n—', '\n#']);
+/** A8.4: persona calls per claim (the Director passes what is left). */
+const DEFAULT_MAX_CALLS = 2;
 const PIN_ADDRESSING_MAX_AGE_MS = 2 * 3_600_000;
 const PIN_ADDRESSING_MAX = 3;
 const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 20 });
@@ -78,9 +87,9 @@ const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 2
  */
 
 /**
- * Memory (WP14, §4 Memory.forPrompt).
- * @typedef {{ forPrompt: (personaId: string, channelId: string, peopleInWindow: PersonId[], windowFolded: string)
- *   => MemoryBlock|null|Promise<MemoryBlock|null> }} MemoryPort
+ * Memory (WP14, §4 Memory.forPrompt; persona/memory.js ForPromptOptions as the 5th argument).
+ * @typedef {{ forPrompt: (personaId: string, channelId: string, peopleInWindow: PersonId[], windowFolded: string,
+ *   o?: { windowStartSeq?: number, includeSummary?: boolean }) => MemoryBlock|null|Promise<MemoryBlock|null> }} MemoryPort
  */
 
 /**
@@ -94,8 +103,10 @@ const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 2
  * @property {GlobalConfig} [cfg]  alias of config
  * @property {TranscriptView} transcript  the claim's channel
  * @property {{ id: string, name?: string|null, kind?: string|null }} channel  kind: live channel kind for retrieval
+ *   (A8.6, core/channelKinds.js; the index's `channel_kind` vocabulary)
  * @property {Rng} rng  candidate draws fork it by claim; also the anchor draw when rootRng is absent
  * @property {Rng} [rootRng]  the engine's root rng: anchors stay the same during a conversation (§11.3)
+ * @property {number} [maxPersonaCalls]  persona calls this composition may make (A8.4; default 2, ≥ 1 to call at all)
  * @property {{ now: () => number }} clock
  * @property {Mode|null} [mode]  resolved by the director (§18)
  * @property {ModeContext} [modeCtx]
@@ -254,17 +265,17 @@ function gatherContext(claim, deps, now) {
   // pins: the anchor, and the latest turns that explicitly address the persona (§6.3)
   /** @type {string[]} */
   const pinIds = anchor ? [anchor.id] : [];
-  if (botUserId) {
-    const addressing = ring.filter((t) => !t.deleted && now - t.ts <= PIN_ADDRESSING_MAX_AGE_MS
-      && (t.mentions.userIds.includes(botUserId) || t.replyTo?.authorId === botUserId));
-    for (const t of addressing.slice(-PIN_ADDRESSING_MAX)) if (!pinIds.includes(t.id)) pinIds.push(t.id);
-  }
+  // a mention of the bot, a reply to it, or one of its bot aliases ("bot camille", persona botAliases)
+  const addressesBot = (/** @type {Turn} */ t) => (botUserId !== null && (t.mentions.userIds.includes(botUserId) || t.replyTo?.authorId === botUserId))
+    || (t.author.kind !== 'persona' && people.matchBotAliases(t.text).some((m) => m.personaId === persona.id));
+  const addressing = ring.filter((t) => !t.deleted && now - t.ts <= PIN_ADDRESSING_MAX_AGE_MS && addressesBot(t));
+  for (const t of addressing.slice(-PIN_ADDRESSING_MAX)) if (!pinIds.includes(t.id)) pinIds.push(t.id);
   const opener = claim.kind === 'initiative';
-  const windowTurns = transcript.window({
-    maxTurns: opener ? 10 : config.transcript.promptTurns,
-    maxTokens: config.transcript.promptTokens,
-    pinIds,
-  });
+  const windowOpts = { maxTurns: opener ? 10 : config.transcript.promptTurns, maxTokens: config.transcript.promptTokens };
+  const windowTurns = transcript.window({ ...windowOpts, pinIds });
+  // where the window really starts (memory, §12): the oldest turn of the newest contiguous block, a pinned turn
+  // inside that block included (only the pins outside it, rendered "(plus haut)", are left out)
+  const windowStartSeq = transcript.window({ ...windowOpts, pinIds: [] }).find((t) => t.seq > 0)?.seq ?? null;
 
   const visible = ring.filter(isRenderable);
   const isOwn = (/** @type {Turn} */ t) => t.author.kind === 'persona' && t.author.personaId === persona.id;
@@ -288,6 +299,7 @@ function gatherContext(claim, deps, now) {
     anchor,
     pinIds,
     windowTurns,
+    windowStartSeq,
     present,
     windowFolded: windowFoldedOf(windowTurns),
     ownOutputs,
@@ -344,16 +356,23 @@ async function composeInner(claim, deps, meta) {
   const modeCtx = deps.modeCtx ?? {};
   const now = deps.clock.now();
   const tz = config.timeZone;
+  // A8.4: no persona call left in the claim's budget → nothing to do (not even the retrieval embedding)
+  const maxCalls = Number.isFinite(deps.maxPersonaCalls) ? Math.floor(/** @type {number} */ (deps.maxPersonaCalls)) : DEFAULT_MAX_CALLS;
+  if (maxCalls < 1) return { kind: 'silence', reason: 'appels-llm' };
   const ctx = gatherContext(claim, deps, now);
   const params = callParams(claim, persona, config, llm, mode);
   meta.params = { route: params.route, priority: params.priority, n: params.n, maxTokens: params.maxTokens, temperature: params.temperature };
 
-  // memory (WP14); a failure only removes the section
+  // memory (WP14); a failure only removes the section. The window starts at ctx.windowStartSeq (the pins outside it
+  // left out); an opener always gets the channel's summary (A8.9: a quiet channel means the conversation is closed)
   /** @type {MemoryBlock|null} */
   let memory = null;
   if (deps.memory) {
     try {
-      memory = (await deps.memory.forPrompt(persona.id, deps.channel.id, ctx.present, ctx.windowFolded)) ?? null;
+      memory = (await deps.memory.forPrompt(persona.id, deps.channel.id, ctx.present, ctx.windowFolded, {
+        ...(ctx.windowStartSeq !== null ? { windowStartSeq: ctx.windowStartSeq } : {}),
+        ...(claim.kind === 'initiative' ? { includeSummary: true } : {}),
+      })) ?? null;
     } catch {
       memory = null;
     }
@@ -452,6 +471,8 @@ async function composeInner(claim, deps, meta) {
   meta.prompt = first.meta;
   let result = await postProcess(await call(first.messages, params.temperature), post);
   meta.post.push(result.meta);
+  // A8.4: the claim's budget of persona calls may leave no room for this regeneration
+  if (result.kind === 'regenerate' && meta.calls >= maxCalls) return { kind: 'silence', reason: 'no-survivor' };
   if (result.kind === 'regenerate') {
     // §14 selection: no survivor → one regeneration, warmer, with the reject reasons as a cue; then silence
     meta.regenerated = true;
@@ -499,7 +520,9 @@ function postContext(claim, deps, ctx, shots) {
     copyset: persona.retriever?.copyset ?? null,
     shots: shots.map((s) => ({ target: s.target })),
     assistantese: LEXICONS.assistantese.terms,
-    threshold: persona.threshold ?? undefined,
+    // A8.5: threshold_P lives in the stats (WP15); absent → the best non-rejected candidate
+    threshold: typeof persona.stats.scoreThreshold === 'number' && Number.isFinite(persona.stats.scoreThreshold)
+      ? persona.stats.scoreThreshold : undefined,
     isRegen: false,
     regenTempBump: config.generation.regenTempBump,
     mode: deps.mode ?? null,

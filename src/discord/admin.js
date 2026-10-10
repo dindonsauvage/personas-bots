@@ -12,14 +12,18 @@
  *   persona's message deleted (only humans delete them: the bots never do), or the twin reacting 🛑/❌ to it, mutes
  *   that persona in that channel for the same time.
  * State lives in the store: `mutes` (scopes of store/repos.js muteScope; the Director's gate reads them), the mode
- * overrides (kv `admin.modeOverrides`, modes/index.js ModeOverride[]: see readModeOverrides), facts. Replies go
- * through the injected `reply` (operator messages: no ping, never ingested back; dryRun handling is the gateway's).
+ * overrides (kv `admin.modeOverrides`, modes/index.js ModeOverride[]: see readModeOverrides; they win over every other
+ * mode source, A8.1), facts. `pb forget` goes through persona/memory.js Memory.forget when it is given (A8.9: facts
+ * naming the person, his bot's self-claims, and the time of the forget, so that a later summary cannot bring them
+ * back). Replies go through the injected `reply` (operator messages: no ping, never ingested back; dryRun handling is
+ * the gateway's).
  */
 const { foldText } = require('../core/normalize');
 const { muteScope } = require('../store/repos');
 const { explain, formatExplain } = require('../obs/trace');
 const { nullLogger } = require('../obs/log');
-const { resolveMode, DEFAULT_REGISTRY } = require('../modes');
+const { DEFAULT_REGISTRY } = require('../modes');
+const { resolveModeA8 } = require('../core/director');
 
 /** @typedef {import('../types').Logger} Logger */
 /** @typedef {import('../types').Clock} Clock */
@@ -188,11 +192,13 @@ function isStopKey(emojiKey) {
  *   status?: () => Record<string, unknown>,
  *   channelName?: (id: string) => string|null,
  *   knownModes?: readonly string[],
+ *   memory?: { forget(who: string): number }|null,
  * }} o
  *   status: connection summary for `pb statut` (the gateway's).
  *   knownModes: accepted `pb mode` ids; default: the modes registered in modes/index.js.
+ *   memory: persona/memory.js Memory (`pb forget`); without it, only the store's facts of the subject are deleted.
  */
-function createAdmin({ config, store, people, clock, log = nullLogger, reply, llm = null, status, channelName = () => null, knownModes }) {
+function createAdmin({ config, store, people, clock, log = nullLogger, reply, llm = null, status, channelName = () => null, knownModes, memory = null }) {
   const g = config.global;
   const owners = new Set(g.admin.ownerIds);
   const killMs = g.safety.killMuteMin * MIN_MS;
@@ -313,8 +319,8 @@ function createAdmin({ config, store, people, clock, log = nullLogger, reply, ll
       subject = pids.length === 1 ? pids[0] : null;
     }
     if (!subject) return `personne inconnue : ${arg}`;
-    const n = /** @type {Store} */ (store).facts.forget(subject);
-    log.info('faits oubliés (admin)', { subject, count: n, by: m.authorId });
+    const n = memory ? memory.forget(subject) : /** @type {Store} */ (store).facts.forget(subject);
+    log.info('faits oubliés (admin)', { subject, count: n, by: m.authorId, viaMemory: memory !== null });
     return subject === 'all'
       ? `mémoire effacée : ${n} fait(s) et engagements des bots oubliés`
       : `${n} fait(s) oublié(s) sur ${people.displayName(subject)}`;
@@ -360,12 +366,14 @@ function createAdmin({ config, store, people, clock, log = nullLogger, reply, ll
       log.info('mode forcé retiré (admin)', { removed: live.length - kept.length, by: m.authorId });
       return live.length > kept.length ? 'mode forcé retiré' : 'aucun mode forcé à retirer';
     }
-    if (!modes.has(id)) return `mode inconnu : ${id} (connus : ${[...modes].join(', ')})`;
+    // mode ids are lower case (modes/index.js MODE_ID_RE): "pb mode Bagarre" is "bagarre"
+    const modeId = [...modes].find((x) => foldText(x) === foldText(id)) ?? null;
+    if (!modeId) return `mode inconnu : ${id} (connus : ${[...modes].join(', ')})`;
     const until = ms === null ? null : now + Math.min(ms, MAX_MUTE_MS);
     /** @type {ModeOverride} */
-    const o = { mode: id, personaId, channel, until };
+    const o = { mode: modeId, personaId, channel, until };
     s.kv.set(MODE_OVERRIDE_KEY, [...live.filter((x) => !sameScope(x)), { ...o, by: m.authorId, at: now }]);
-    log.info('mode forcé (admin)', { mode: id, persona: personaId, channel, until, by: m.authorId });
+    log.info('mode forcé (admin)', { mode: modeId, persona: personaId, channel, until, by: m.authorId });
     return `mode forcé : ${overrideLabel(o)}`;
   }
 
@@ -422,7 +430,7 @@ function createAdmin({ config, store, people, clock, log = nullLogger, reply, ll
     const twin = people.twinOf(personaId);
     const parts = [twin ? `${personaId} (bot de ${people.displayName(twin.personId)})` : personaId];
     parts.push(p.enabled ? 'activé' : 'désactivé');
-    parts.push(`mode ${resolveMode(name, personaId, modeCfg, readModeOverrides(store, now), { now, channelId }).id}`);
+    parts.push(`mode ${resolveModeA8(name, personaId, modeCfg, readModeOverrides(store, now), { now, channelId }).id}`);
     const muted = store?.mutes.isMuted({ personaId, channelId }, clock.now()) ?? null;
     if (muted) parts.push(`muet ici jusqu'à ${when(muted.until)}`);
     if (g.dryRun) parts.push('dryRun');

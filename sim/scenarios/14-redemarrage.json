@@ -1,0 +1,29 @@
+{
+  "id": "14",
+  "title": "Redémarrage en pleine claim : la claim est abandonnée (une partie envoyée garde son unité)",
+  "spec": "§22.1 #14, C16, §8.6",
+  "seed": "scn-14",
+  "world": { "composer": { "kind": "stub", "parts": ["première partie", "et la deuxième partie un peu plus longue"] } },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) raconte", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "eq": 1 }
+    },
+    { "capture": { "c": "activeClaim.exemple.id" } },
+    { "check": [
+      { "path": "activeClaim.exemple.parts.length", "eq": 2 },
+      { "path": "counters.persona:exemple", "eq": 2, "note": "deux parties réservées" }
+    ] },
+    { "restart": { "afterMs": "30s" } },
+    { "check": [
+      { "path": "claim.c.state", "eq": "cancelled" },
+      { "path": "claim.c.reason", "eq": "restart" },
+      { "path": "counters.persona:exemple", "eq": 1, "note": "la partie envoyée garde son unité" }
+    ] },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "eq": 0, "note": "le nouveau processus n'envoie rien de l'ancienne claim" },
+    { "path": "activeClaim.exemple", "absent": true }
+  ]
+}

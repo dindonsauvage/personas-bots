@@ -124,12 +124,32 @@ function keyText(turns, labelOf) {
 }
 
 /**
- * FTS5 query of a text: its distinct folded words (≥ 2 chars), quoted, OR-ed; '' when there is none.
+ * Folded words too common in the chat to say anything about a context (function words, pronouns, auxiliaries, laughs,
+ * fillers). In an OR query they match nearly every unit, which made the BM25 pass score the whole index on every
+ * search; their BM25 weight (idf) is near zero anyway.
+ * @type {ReadonlySet<string>}
+ */
+const FTS_STOPWORDS = new Set((
+  'de la le les un une des du et en au aux ce ca ces cet cette se sa son ses ma mon mes ta ton tes nos vos leur leurs '
+  + 'je tu il elle on nous vous ils elles me te moi toi lui eux qu que qui quoi quand comme mais ou donc car si ni ne '
+  + 'pas plus sur sous dans par pour avec sans chez vers est es suis sont ete etait etre ai as avait avoir ont eu fait '
+  + 'faire va vas vais faut peut veut tout tous toute toutes rien meme deja encore aussi alors tres trop bien bon ben '
+  + 'bah ah oh eh hein euh ya cest jsuis chui oui ouais non nan mdr mdrr ptdr ptdrr lol xd jsp jpp genre truc '
+  + 'the is it to of and you in that this'
+).split(' '));
+
+/**
+ * FTS5 query of a text: its distinct folded words (≥ 2 chars) that are not FTS_STOPWORDS, quoted, OR-ed. A text made
+ * only of such words ("mdr ouais", "t'es où", about 5 % of real contexts) keeps them all: otherwise BM25 gives no
+ * candidate and, without vectors (index not embedded yet, embed call failed or over quota), the shots would only be
+ * the most recent units. That query costs what every query did before the filter (real 20k index: p50 ≈ 3 ms).
+ * '' when the text has no word at all.
  * @param {string} text
  */
 function ftsQuery(text) {
-  const words = foldText(text).match(/[\p{L}\p{N}]{2,}/gu) ?? [];
-  return [...new Set(words)].slice(0, 16).map((w) => `"${w}"`).join(' OR ');
+  const all = foldText(text).match(/[\p{L}\p{N}]{2,}/gu) ?? [];
+  const kept = all.filter((w) => !FTS_STOPWORDS.has(w));
+  return [...new Set(kept.length ? kept : all)].slice(0, 16).map((w) => `"${w}"`).join(' OR ');
 }
 
 /**
@@ -570,4 +590,4 @@ function safeFilter(f, u) {
   }
 }
 
-module.exports = { Retriever, keyText, ftsQuery, quantize, DEFAULT_CFG, W, SHINGLE_CACHE_MAX };
+module.exports = { Retriever, keyText, ftsQuery, quantize, DEFAULT_CFG, W, SHINGLE_CACHE_MAX, FTS_STOPWORDS };

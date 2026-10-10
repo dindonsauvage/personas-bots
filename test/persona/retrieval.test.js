@@ -120,6 +120,22 @@ test('search: embedding failure or absence → BM25 only, still shots', async (t
   assert.deepEqual(short.map((s) => s.unitId), none.map((s) => s.unitId));
 });
 
+test('search without vectors: a live turn made only of very common words still gets its BM25 matches (LEFT review)', async (t) => {
+  const db = /** @type {import('../../src/store/db').Db} */ (buildIndex(':memory:'));
+  db.exec('DELETE FROM vecs');
+  const target = UNITS.find((u) => u.kind === 'reply' && !u.anchor);
+  assert.ok(target);
+  db.run("UPDATE units SET ctx_last = 'ptdr ouais' WHERE id = ?", target.id);
+  db.exec("INSERT INTO units_fts(units_fts) VALUES ('rebuild')");
+  const r = Retriever.open(db, { cfg: { lowDataUnits: 10 } });
+  t.after(() => r.close());
+  const bm = r._bm25('PTDR ouais', 'reply');
+  assert.ok(bm.has(target.id), 'the unit whose context is "ptdr ouais" is a BM25 candidate');
+  assert.equal(Math.max(...bm.values()), bm.get(target.id), 'and the best one');
+  const shots = await r.search(query({ keyText: 'Alex : ptdr ouais', ctxLast: 'ptdr ouais', now: Date.parse('2030-01-01') }), null);
+  assert.ok(shots.some((s) => s.unitId === target.id && !s.isAnchor), 'it reaches the shots');
+});
+
 test('search: no shared word and no vector → most recent units of the same context type', async (t) => {
   const r = open();
   t.after(() => r.close());
@@ -204,8 +220,11 @@ test('keyText: last 3 rendered turns, the last one again; ftsQuery; quantize', (
     "Alex : camille t'en penses quoi du nouveau osu ?",
     "Alex : camille t'en penses quoi du nouveau osu ?",
   ].join('\n'));
-  assert.equal(ftsQuery("Ça t'a plu ? « OSU » osu"), '"ca" OR "plu" OR "osu"');
+  assert.equal(ftsQuery("Ça t'a plu ? « OSU » osu"), '"plu" OR "osu"', 'very common words are left out');
   assert.equal(ftsQuery('? !'), '');
+  assert.equal(ftsQuery('mdr ouais de ouf'), '"ouf"');
+  assert.equal(ftsQuery("c'est pas faux mdr"), '"faux"');
+  assert.equal(ftsQuery('ptdr oui'), '"ptdr" OR "oui"', 'only common words: they are all kept (LEFT review)');
   const { scale, v } = quantize([0.5, -1, 0.25]);
   assert.equal(v[1], -127);
   assert.ok(Math.abs(v[0] * scale - 0.5) < 0.01);
