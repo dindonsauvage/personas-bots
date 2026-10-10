@@ -112,3 +112,12 @@ test('the "À éviter" terms are never part of the selection', () => {
   const sel = selectBible(b, { peopleInWindow: ['alex', 'sam', 'lea'], windowFolded: 'terme-prive-test sujet privé osu quiz raid' });
   assert.doesNotMatch(JSON.stringify(sel), /terme-prive-test|sujet privé/);
 });
+
+test('front matter `tics` (REPORT2 P1 item 7): formula groups ";" with spellings "|", never part of the injected text', () => {
+  const md = '---\npersonaId: x\npersonId: camille\nfirstName: Camille\npronoun: elle\nwrittenFrom: 2020\n'
+    + 'tics: "ah ouais | ah ouai ; genre ;; t\'inquiète|  tkt  "\n---\n## Noyau\nTexte.\n';
+  const b = /** @type {any} */ (parseBible(md));
+  assert.deepEqual(b.tics, [{ id: 'ah ouais', forms: ['ah ouais', 'ah ouai'] }, { id: 'genre', forms: ['genre'] }, { id: "t'inquiète", forms: ["t'inquiète", 'tkt'] }]);
+  assert.equal(b.front.tics, undefined, 'the schema-validated front matter is unchanged');
+  assert.deepEqual(/** @type {any} */ (parseBible(BIBLE)).tics, [], 'optional');
+});

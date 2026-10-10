@@ -87,7 +87,8 @@ function readRun(dir) {
  * @property {string|null} cond
  * @property {string[]} real  the real reply's lines
  * @property {{ kind: 'speak'|'react'|'silence'|'error'|'skip', lines?: string[], emoji?: string, reason?: string }} generated
- * @property {Record<string, unknown>|null} plan
+ * @property {Record<string, unknown>|null} plan  the sampled plan: ctxType, bucket, parts, laugh, gifOk, noCommit,
+ *   emoteOnly (the A11.1 draw, null when the persona has no index), oracle
  * @property {Record<string, unknown>|null} scores
  * @property {{ usd: number, calls: number, model: string|null, fallback: boolean, cacheHit: boolean, ms: number }|null} cost
  */

@@ -488,6 +488,19 @@ const GlobalConfigSchema = z.strictObject({
     maxTokensMin: PosInt.default(40),
     maxTokensMax: PosInt.default(220),
     regenTempBump: NonNeg.default(0.1),
+    /**
+     * Weights of the §14 candidate score S (src/post/score.js; its WEIGHTS hold the same defaults). AMENDMENTS A11.5:
+     * the char-LM weight (`lmZ`) and the echo penalty (`echo`) are set by the DEV ablation; 0 turns a term off.
+     */
+    scoreWeights: section({
+      lmZ: NonNeg.max(10).default(1.0),
+      featLL: NonNeg.max(10).default(0.8),
+      planFit: NonNeg.max(10).default(0.6),
+      ticOver: NonNeg.max(10).default(1.0),
+      rep: NonNeg.max(10).default(1.0),
+      assistantese: NonNeg.max(10).default(0.8),
+      echo: NonNeg.max(10).default(2.0),
+    }),
   }),
   transcript: section({
     bootstrapFetch: NonNegInt.default(100),

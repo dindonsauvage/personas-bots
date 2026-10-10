@@ -54,6 +54,16 @@ test('routes: an explicit route has no rps unless set (global only); rps must be
   assert.equal(S.GlobalConfigSchema.parse({ version: 2, vision: { enabled: true }, llm: { routes: { vision } } }).llm.routes.vision?.model, 'ministral-14b-latest');
 });
 
+test('A11.5: generation.scoreWeights — defaults, a partial set keeps the others, non-negative and known keys only', () => {
+  const d = S.GlobalConfigSchema.parse({ version: 2 }).generation.scoreWeights;
+  assert.deepEqual(d, { lmZ: 1, featLL: 0.8, planFit: 0.6, ticOver: 1, rep: 1, assistantese: 0.8, echo: 2 });
+  const g = S.GlobalConfigSchema.parse({ version: 2, generation: { n: 1, scoreWeights: { lmZ: 0.5, echo: 0 } } });
+  assert.deepEqual(g.generation.scoreWeights, { ...d, lmZ: 0.5, echo: 0 });
+  assert.equal(g.generation.temperature, 0.8, 'the other generation keys keep their defaults');
+  assert.throws(() => S.parseOrThrow(S.GlobalConfigSchema, { version: 2, generation: { scoreWeights: { lmZ: -1 } } }, 'c'), /scoreWeights/);
+  assert.throws(() => S.parseOrThrow(S.GlobalConfigSchema, { version: 2, generation: { scoreWeights: { lmz: 1 } } }, 'c'), /scoreWeights/);
+});
+
 test('PersonStats: the optional fatigue denominator (§8.1) is kept when present and must be positive', () => {
   const stats = F.makePersonStats();
   assert.equal(S.PersonStatsSchema.parse(stats).fatigue, undefined);

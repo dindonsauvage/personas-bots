@@ -5,9 +5,12 @@
  *   bucket  ~ stats.length.byCtx[ctxType], shifted by scales.length (probs × length^(idx−2), renormalized)
  *   parts   ~ stats.partsByBucket[bucket]
  *   laugh   ~ Bernoulli(laughs.rate × (banter ? 2 : 1))     informational (idiolect maps laughs)
- *   gifOk   ~ Bernoulli(rates.gif × (media ? 2 : 1))
- *   emoteOnly ~ Bernoulli(rates.emoteOnly)  A11.1, only when the rate is known (PersonaRuntime measures it on the
- *           person's real replies); false → the post pipeline rejects an emote alone
+ *   gifOk   ~ Bernoulli(replyForms.byCtx[ctxType].gif)   the person's rate of replies with a GIF in this ctxType
+ *           (PersonaRuntime, the index units); without it rates.gif × (media ? 2 : 1). true → the cue asks for a GIF
+ *           and the selection prefers one; false → a GIF is dropped
+ *   emoteOnly ~ Bernoulli(replyForms.byCtx[ctxType].emoteOnly, else rates.emoteOnly)  A11.1, only when the rate is
+ *           known, never with gifOk; true → the cue asks for an emote alone and the selection prefers one; false →
+ *           the post pipeline rejects an emote alone
  *   noCommit = scene.realWorld && twin ≠ HERE
  *   then mode.plannerAdjust(plan, ctx)
  * Every draw comes from its own fork of the given rng, so adding a draw never shifts the others.
@@ -25,6 +28,11 @@ const { reasonText } = require('./promptBuilder');
 /** @typedef {import('../types').ModeContext} ModeContext */
 /** @typedef {import('../types').Rng} Rng */
 /** The plan with the A11.1 `emoteOnly` draw (to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
+/**
+ * `stats.replyForms` (PersonaRuntime, to move into src/types.js PersonStats): the person's real rates of an emote
+ * alone and of a reply with a GIF, overall and per ctxType.
+ * @typedef {{ emoteOnly: number, gif: number, byCtx?: Record<string, { n?: number, emoteOnly: number, gif: number }> }} ReplyForms
+ */
 
 /** @type {readonly Bucket[]} */
 const BUCKETS = Object.freeze(['XS', 'S', 'M', 'L', 'XL']);
@@ -107,7 +115,8 @@ function samplePlan(stats, o, rng) {
   const partsProbs = Array.isArray(partsRow) && partsRow.some((p) => p > 0) ? partsRow : FALLBACK_PARTS_PROBS;
   const parts = /** @type {1|2|3|4} */ ((drawIndex(partsProbs, rng.fork('parts').u()) ?? 0) + 1);
   const laughRate = Math.min(1, (stats?.laughs?.rate ?? 0) * (ctxType === 'banter' ? 2 : 1));
-  const gifRate = Math.min(1, (stats?.rates?.gif ?? 0) * (ctxType === 'media' ? 2 : 1));
+  const forms = replyFormRates(stats, ctxType);
+  const gifRate = forms.gif ?? Math.min(1, (stats?.rates?.gif ?? 0) * (ctxType === 'media' ? 2 : 1));
   const twin = o.twin ?? 'AWAY';
   const durationMs = o.durationMs ?? (ctxType === 'late' ? o.lateMs ?? null : null);
 
@@ -126,9 +135,17 @@ function samplePlan(stats, o, rng) {
     estChars: stats?.length?.medianCharsByBucket?.[bucket] ?? DEFAULT_EST_CHARS[bucket],
   };
   if (o.lateMs !== undefined) plan.lateMs = o.lateMs;
-  // A11.1: an emote alone at the person's real rate (own fork: the other draws do not move)
-  const emoteRate = emoteOnlyRate(stats);
-  if (emoteRate !== null) /** @type {PlanA11} */ (plan).emoteOnly = rng.fork('emoteOnly').u() < emoteRate;
+  // A11.1: an emote alone at the person's real rate (own fork: the other draws do not move). Never with a GIF: the
+  // draw runs on the replies that are not a GIF, at rate / (1 − gifRate), so its overall rate stays the real one
+  const emoteRate = forms.emoteOnly ?? emoteOnlyRate(stats);
+  if (emoteRate !== null) {
+    const u = rng.fork('emoteOnly').u();
+    /** @type {PlanA11} */ (plan).emoteOnly = !plan.gifOk && u < emoteRate / Math.max(1e-9, 1 - Math.min(gifRate, 0.99));
+    // an emote alone is one very short message (typing time, reserved parts)
+    if (/** @type {PlanA11} */ (plan).emoteOnly) {
+      plan = { ...plan, bucket: 'XS', parts: 1, estChars: stats?.length?.medianCharsByBucket?.XS ?? DEFAULT_EST_CHARS.XS };
+    }
+  }
   if (o.mode?.plannerAdjust) plan = normalizePlan(o.mode.plannerAdjust({ ...plan }, o.modeCtx ?? {}), plan, stats);
   return plan;
 }
@@ -141,6 +158,23 @@ function samplePlan(stats, o, rng) {
 function emoteOnlyRate(stats) {
   const r = /** @type {{ emoteOnly?: unknown }|undefined} */ (stats?.rates)?.emoteOnly;
   return typeof r === 'number' && Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : null;
+}
+
+/**
+ * The person's real rates of the two non-text reply forms for this ctxType (`stats.replyForms`, PersonaRuntime: the
+ * index units — an emote alone, a reply with a GIF; per ctxType, shrunk toward the overall rate): null each when
+ * unknown (no index), then the planner falls back to `rates.emoteOnly` and to the message GIF rate (× 2 in media).
+ * @param {PersonStats|null} stats
+ * @param {CtxType} ctxType
+ * @returns {{ emoteOnly: number|null, gif: number|null }}
+ */
+function replyFormRates(stats, ctxType) {
+  const f = /** @type {{ replyForms?: ReplyForms }|null} */ (stats)?.replyForms;
+  if (!f) return { emoteOnly: null, gif: null };
+  const cell = f.byCtx?.[ctxType];
+  /** @param {unknown} x */
+  const ok = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : null);
+  return { emoteOnly: ok(cell?.emoteOnly) ?? ok(f.emoteOnly), gif: ok(cell?.gif) ?? ok(f.gif) };
 }
 
 /**
@@ -161,4 +195,4 @@ function normalizePlan(adjusted, original, stats) {
   return { ...adjusted, bucket, parts, estChars, twin: original.twin, noCommit: original.noCommit || adjusted.noCommit === true };
 }
 
-module.exports = { samplePlan, shiftBuckets, drawIndex, emoteOnlyRate, BUCKETS };
+module.exports = { samplePlan, shiftBuckets, drawIndex, emoteOnlyRate, replyFormRates, BUCKETS };

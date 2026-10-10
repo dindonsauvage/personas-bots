@@ -135,11 +135,40 @@ test('A11.1: emoteOnly is drawn at the real rate when known (own fork: the other
     const q = /** @type {any} */ (samplePlan(stats, { ctxType: 'statement' }, makeRng(i)));
     assert.equal(typeof p.emoteOnly, 'boolean');
     assert.equal('emoteOnly' in q, false, 'unknown rate (no index): no draw');
-    assert.deepEqual({ ...p, emoteOnly: undefined }, { ...q, emoteOnly: undefined }, 'bucket, parts, laugh, gifOk unchanged');
-    if (p.emoteOnly) hits++;
+    if (p.emoteOnly) {
+      // an emote alone is one very short message, never with a GIF
+      hits++;
+      assert.deepEqual([p.bucket, p.parts, p.gifOk], ['XS', 1, false]);
+      assert.deepEqual({ ...p, emoteOnly: undefined, bucket: q.bucket, parts: q.parts, estChars: q.estChars }, { ...q, emoteOnly: undefined });
+    } else {
+      assert.deepEqual({ ...p, emoteOnly: undefined }, { ...q, emoteOnly: undefined }, 'bucket, parts, laugh, gifOk unchanged');
+    }
   }
   assert.ok(Math.abs(hits / 3000 - 0.2) < 0.03, String(hits));
   const zero = /** @type {any} */ ({ ...stats, rates: { ...stats.rates, emoteOnly: 0 } });
   const never = /** @type {any} */ (samplePlan(zero, { ctxType: 'media' }, makeRng(1)));
   assert.equal(never.emoteOnly, false);
+});
+
+test('reply forms: gifOk and emoteOnly are drawn at the per-ctxType rates of stats.replyForms, never both', () => {
+  const forms = { emoteOnly: 0.05, gif: 0.04, byCtx: { media: { n: 400, emoteOnly: 0.02, gif: 0.3 }, statement: { n: 900, emoteOnly: 0.1, gif: 0.02 } } };
+  const s = /** @type {any} */ ({ ...stats, rates: { ...stats.rates, gif: 0.5, emoteOnly: 0.5 }, replyForms: forms });
+  const N = 4000;
+  /** @type {Record<string, { gif: number, emote: number }>} */
+  const seen = { media: { gif: 0, emote: 0 }, statement: { gif: 0, emote: 0 }, banter: { gif: 0, emote: 0 } };
+  for (let i = 0; i < N; i++) {
+    for (const ctxType of /** @type {const} */ (['media', 'statement', 'banter'])) {
+      const p = /** @type {any} */ (samplePlan(s, { ctxType }, makeRng(`f${i}`)));
+      assert.ok(!(p.gifOk && p.emoteOnly), 'one form at most');
+      if (p.gifOk) seen[ctxType].gif++;
+      if (p.emoteOnly) seen[ctxType].emote++;
+    }
+  }
+  const near = (/** @type {number} */ x, /** @type {number} */ y, /** @type {string} */ m) => assert.ok(Math.abs(x / N - y) < 0.02, `${m}: ${x / N} vs ${y}`);
+  near(seen.media.gif, 0.3, 'GIF in media (rates.gif × 2 no longer used)');
+  near(seen.media.emote, 0.02, 'emote alone in media');
+  near(seen.statement.gif, 0.02, 'GIF in a statement');
+  near(seen.statement.emote, 0.1, 'emote alone in a statement (overall rate kept despite the GIF exclusion)');
+  near(seen.banter.gif, 0.04, 'unknown ctxType: the overall rate');
+  near(seen.banter.emote, 0.05, 'unknown ctxType: the overall rate');
 });

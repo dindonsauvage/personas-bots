@@ -8,6 +8,7 @@ const { generate, parseArgs, evalConfig } = require('../../eval/generate');
 const { replyLine, readRun } = require('../../eval/common');
 const { People } = require('../../src/core/people');
 const { hash32 } = require('../../src/core/rng');
+const { isEmoteOnly } = require('../../src/post/text');
 const { buildEvalData, readCases, MARKS } = require('./wp15-helpers');
 
 /** @typedef {import('../../eval/common').Triple} Triple */
@@ -67,6 +68,8 @@ test('generate: one triple per case, from the real prefix, the persona\'s human 
     assert.deepEqual(t.contextIds, c.contextMsgIds);
     assert.ok(['speak', 'silence', 'react'].includes(t.generated.kind), t.generated.kind);
     assert.ok(t.plan && typeof t.plan.bucket === 'string');
+    // the A11.1 draw is recorded (REPORT2 §4e): a boolean with the fixture index, never missing
+    assert.equal(typeof t.plan.emoteOnly, 'boolean');
     assert.ok(t.cost && t.cost.calls >= 1 && t.cost.usd >= 0);
     assert.ok(t.scores && Array.isArray(t.scores.post));
   }
@@ -117,6 +120,9 @@ test('generate: resumable (done cases are kept), --fresh starts over, --oracle-p
     assert.equal(t.plan?.oracle, true);
     assert.equal(t.plan?.bucket, t.bucket);
     assert.equal(t.plan?.parts, Math.min(4, t.real.length));
+    // and the real reply's form
+    assert.equal(t.plan?.gifOk, t.real.some((l) => /^\[gif: /.test(l)));
+    assert.equal(t.plan?.emoteOnly, isEmoteOnly(t.real));
   }
   assert.ok(!fs.existsSync(path.join(r.dir, 'triples.partial.jsonl')));
 });

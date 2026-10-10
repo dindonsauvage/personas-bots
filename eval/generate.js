@@ -20,7 +20,7 @@
  * the Director (and, live, moderates every human burst of it), while a case needs only its prefix. The composition is
  * the SAME as shadow's teacher step and as live: Director-equivalent compose deps, real composer (persona/composer.js:
  * retrieval → prompt → persona call → post pipeline → safety), sampled plan (persona/planner.js; `--oracle-plan`: the
- * real reply's bucket and part count), twin AWAY. Only the composing persona's human is replayed as the persona
+ * real reply's bucket, part count and form — an emote alone, a GIF, text), twin AWAY. Only the composing persona's human is replayed as the persona
  * ("Prénom (toi)", teacher-forced); everyone else stays the human they were — shadow relabels every persona human
  * as a bot, which would tell the model it is talking to bots.
  *
@@ -52,7 +52,7 @@ const { PersonaRuntime } = require('../src/persona/persona');
 const { compose } = require('../src/persona/composer');
 const { samplePlan } = require('../src/persona/planner');
 const { createLogger } = require('../src/obs/log');
-const { countWords, bucketOf } = require('../src/post/text');
+const { countWords, bucketOf, formOfLines } = require('../src/post/text');
 const { rowToTurn, TURN_COLUMNS } = require('../scripts/pipeline/lib/corpus');
 const { readJsonl, readJsonIfExists } = require('../scripts/pipeline/lib/common');
 const { channelKindSource, assertNetworkAllowed } = require('../scripts/pipeline/persona/shared');
@@ -364,8 +364,13 @@ async function composeCase(kase, world, env, ownOutputs = []) {
     }, rng.fork('plan', kase.caseId));
     plan = { ...plan, twin: 'AWAY' };
     if (env.oraclePlan) {
+      // the real reply's length, parts and form (an emote alone, a GIF, text)
       const words = kase.realReply.reduce((s, l) => s + countWords(l), 0);
-      plan = { ...plan, bucket: bucketOf(words), parts: /** @type {1|2|3|4} */ (Math.min(4, Math.max(1, kase.realReply.length))) };
+      const form = formOfLines(kase.realReply);
+      plan = {
+        ...plan, bucket: bucketOf(words), parts: /** @type {1|2|3|4} */ (Math.min(4, Math.max(1, kase.realReply.length))), gifOk: form === 'gif',
+        ...('emoteOnly' in plan ? { emoteOnly: form === 'emote' } : {}),
+      };
     }
 
     /** @type {Claim} */
@@ -401,6 +406,8 @@ async function composeCase(kase, world, env, ownOutputs = []) {
       generated,
       plan: {
         ctxType: plan.ctxType, bucket: plan.bucket, parts: plan.parts, laugh: plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
+        // the A11.1 draw (REPORT2 §4e): null when the persona has no index (no measured rate, no draw)
+        emoteOnly: /** @type {{ emoteOnly?: boolean }} */ (plan).emoteOnly ?? null,
         oracle: env.oraclePlan,
       },
       scores: {

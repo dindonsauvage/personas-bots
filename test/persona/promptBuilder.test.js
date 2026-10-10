@@ -278,3 +278,42 @@ test('A9.6 budgets: system 2100, shots 960, live 1500, total 4400 (measured on t
   assert.deepEqual({ ...DEFAULT_BUDGETS }, { system: 2100, shots: 960, live: 1500, total: 4400 });
   assert.equal(LIMITS.relationTokens, 90);
 });
+
+test('reply forms: a drawn emote alone or GIF replaces the length hint, in the live cue and in the shots\' cues', async () => {
+  const { people } = await setup();
+  const { FORM_TEXT } = require('../../src/persona/promptBuilder');
+  const cueOf = async (/** @type {Record<string, unknown>} */ o) => {
+    const { input } = await sceneInput({ plan: /** @type {any} */ ({ ...makePlan({ bucket: 'M', parts: 2 }), ...o }) });
+    return buildMessages(input).messages.at(-1)?.content.split('\n').at(-1) ?? '';
+  };
+  // an emote cue lists the person's own emotes (idiolect drops any other), most used first
+  const { emoteFavourites } = require('../../src/persona/promptBuilder');
+  const { persona: p0 } = await setup();
+  const emotes = emoteFavourites(p0.stats);
+  assert.ok(emotes.length > 0 && emotes.length <= 6);
+  assert.deepEqual(emotes, [...p0.stats.emoji.repertoire].filter((e) => e.p >= 0.01).sort((a, b) => b.p - a.p).slice(0, 6).map((e) => e.key));
+  assert.equal(await cueOf({ emoteOnly: true }), `— à toi (Camille). Alex te pose une question. ${FORM_TEXT.emote} Tes emotes habituels : ${emotes.join(' · ')}.`);
+  assert.deepEqual(emoteFavourites(null), []);
+  // a GIF cue lists the person's most used GIFs, each described so that the bank resolves it
+  const gifCue = await cueOf({ gifOk: true, emoteOnly: false });
+  const { gifFavourites } = require('../../src/persona/promptBuilder');
+  const { pickGif } = require('../../src/post/gifs');
+  const { persona } = await setup();
+  const favs = gifFavourites(persona.gifs);
+  assert.ok(favs.length > 0 && favs.length <= 6);
+  assert.equal(gifCue, `— à toi (Camille). Alex te pose une question. ${FORM_TEXT.gif} Tes GIF habituels : ${favs.map((d) => `[gif: ${d}]`).join(' · ')}.`);
+  for (const d of favs) assert.ok(pickGif(d, persona.gifs?.gifs ?? []), d);
+  const uses = (/** @type {string} */ d) => Math.max(...(persona.gifs?.gifs ?? []).filter((g) => g.tokens.slice(0, 4).join(' ') === d).map((g) => g.uses));
+  assert.ok(favs.every((d, i) => i === 0 || uses(favs[i - 1]) >= uses(d)), 'most used first');
+  assert.deepEqual(gifFavourites(null), []);
+  assert.equal(await cueOf({ gifOk: false, emoteOnly: false }), '— à toi (Camille). Alex te pose une question. Longueur : moyen (9–20 mots), 2 message(s).');
+  // the shots teach the same mapping, from their real reply
+  const shot = (/** @type {string[]} */ target) => shotMessages({
+    unitId: 901, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
+    ctxRender: '[20:00] Alex : regarde', target, bucket: /** @type {const} */ ('XS'), parts: 1, ctxType: /** @type {const} */ ('media'), score: 0.5,
+  }, { firstName: 'Camille', people, tz: 'Europe/Paris' })[0].content;
+  assert.ok(shot([':pepe_triste:']).endsWith(FORM_TEXT.emote));
+  assert.ok(shot(['[gif: chat qui danse]']).endsWith(FORM_TEXT.gif));
+  assert.ok(shot(['mdr', '[gif: chat qui danse]']).endsWith(FORM_TEXT.gif));
+  assert.match(shot(['mdr trop bien']), /Longueur : très court \(1–3 mots\), 1 message\(s\)\.$/);
+});

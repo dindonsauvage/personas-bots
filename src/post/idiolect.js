@@ -333,4 +333,5 @@ module.exports = {
   LAUGH_SRC,
   laughRe,
   laughReFor,
+  EMOJI_MIN_P,
 };

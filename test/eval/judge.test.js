@@ -43,6 +43,19 @@ test('pairsOf: both orders, real and generated swapped, distinct pair ids', () =
   assert.deepEqual(J.pairsOf(t, 'Camille', 'ctx', '42'), { pairs, keys }, 'deterministic');
 });
 
+test('pairsOf / referencesText: GIF lines in the transcript form the context shows ("[gif : mots]"), on both sides (REPORT2 §4d)', () => {
+  const t = /** @type {any} */ ({
+    caseId: 'exemple.test.2', personaId: 'exemple', real: ['[gif: chat qui danse]'], generated: { kind: 'speak', lines: ['ah ouais', '[gif: chien content]'] },
+  });
+  const { pairs, keys } = J.pairsOf(t, 'Camille', 'ctx', '42');
+  const p = pairs[0];
+  assert.equal(p[keys[0].realIs], '[gif : chat qui danse]');
+  assert.equal(p[keys[0].realIs === 'A' ? 'B' : 'A'], 'ah ouais\n[gif : chien content]');
+  assert.equal(J.asTranscript(['texte [gif: pas une ligne gif]']), 'texte [gif: pas une ligne gif]', 'only whole GIF lines');
+  const refs = J.referencesText('Camille', [['salut', '[gif: chat]']]);
+  assert.match(refs, /1\. salut\n {3}\[gif : chat\]/);
+});
+
 test('normalizeVerdicts: per-reply and scalar formats, rejects unknown ids, bad choices and duplicates', () => {
   const k = new Map([['p-c1-1', key('A')], ['p-c1-2', key('B', 2)]]);
   const { ok, rejected } = J.normalizeVerdicts([

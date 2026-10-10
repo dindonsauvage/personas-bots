@@ -134,3 +134,27 @@ test('S = 1.0·lmZ + 0.8·featLL + 0.6·planFit − ticOver − rep − 0.8·ass
   // precomputed assistantese hits (counted before idiolect) are kept when higher
   assert.equal(Sc.scoreBreakdown({ lines: ['ok'], assistantese: 2 }, ctx).assistantese, 2);
 });
+
+test('A11.5: configurable weights — the config defaults are WEIGHTS, a partial set falls back to them, 0 turns a term off', () => {
+  const { GlobalConfigSchema } = require('../../src/data/schemas');
+  assert.deepEqual(GlobalConfigSchema.parse({ version: 2 }).generation.scoreWeights, { ...Sc.WEIGHTS }, 'schema defaults = score.js WEIGHTS');
+  const f = fixtures();
+  const ctx = { stats: f.stats, plan: makePlan(), charLm: f.personLm, serverLm: f.serverLm };
+  const cand = { lines: ['jsp ce que tu racontes'], ticOver: 1, rep: 0.3, echo: 0.4 };
+  const b = Sc.scoreBreakdown(cand, ctx);
+  assert.ok(Math.abs(b.lmZ) > 0 && b.echo === 0.4, 'the fixture candidate has a char-LM term and an echo term');
+  // no weights / null / the defaults: the same S
+  assert.equal(Sc.scoreBreakdown(cand, { ...ctx, weights: null }).S, b.S);
+  assert.equal(Sc.scoreBreakdown(cand, { ...ctx, weights: { ...Sc.WEIGHTS } }).S, b.S);
+  // the char-LM term off, then weighed 1.5; the echo penalty off
+  const noLm = Sc.scoreBreakdown(cand, { ...ctx, weights: { lmZ: 0 } });
+  assert.ok(Math.abs(noLm.S - (b.S - b.lmZ)) < 1e-12);
+  assert.equal(noLm.lmZ, b.lmZ, 'the breakdown keeps the raw term');
+  assert.ok(Math.abs(Sc.scoreBreakdown(cand, { ...ctx, weights: { lmZ: 1.5 } }).S - (b.S + 0.5 * b.lmZ)) < 1e-12);
+  assert.ok(Math.abs(Sc.scoreBreakdown(cand, { ...ctx, weights: { echo: 0 } }).S - (b.S + Sc.WEIGHTS.echo * 0.4)) < 1e-12);
+  // totalOf rescores a breakdown without the char LMs; non-finite or unknown keys are ignored
+  const { S: _S, ...parts } = b;
+  assert.ok(Math.abs(Sc.totalOf(parts, { lmZ: 0.5, echo: 0 }) - (b.S - 0.5 * b.lmZ + Sc.WEIGHTS.echo * 0.4)) < 1e-12);
+  assert.deepEqual(Sc.weightsOf(/** @type {any} */ ({ lmZ: Number.NaN, bogus: 3, featLL: 0.4 })), { ...Sc.WEIGHTS, featLL: 0.4 });
+  assert.equal(Sc.weightsOf(undefined), Sc.WEIGHTS);
+});

@@ -119,6 +119,33 @@ function isEmoteOnly(text) {
   return countWords(s.replace(emojiTokenRe(), ' ')) === 0;
 }
 
+// ───────────────────────────── reply forms ─────────────────────────────
+
+/**
+ * The form of a reply: an emote alone, a GIF (alone or with text), or text. The planner draws one of them at the
+ * person's real rates (`plan.emoteOnly`, `plan.gifOk`), the cue asks for it and the selection prefers it.
+ * @typedef {'emote'|'gif'|'text'} ReplyForm
+ */
+
+/**
+ * @param {readonly string[]} lines  a reply's lines (§6.2 text form, GIF slots as `[gif: …]`)
+ * @returns {ReplyForm}
+ */
+function formOfLines(lines) {
+  if (lines.some(isGifSlot)) return 'gif';
+  return isEmoteOnly(lines) ? 'emote' : 'text';
+}
+
+/**
+ * The form a plan asks for: `emoteOnly` (A11.1) wins over `gifOk` (the planner never draws both).
+ * @param {{ gifOk?: boolean, emoteOnly?: boolean }} plan
+ * @returns {ReplyForm}
+ */
+function formOfPlan(plan) {
+  if (plan.emoteOnly === true) return 'emote';
+  return plan.gifOk ? 'gif' : 'text';
+}
+
 // ───────────────────────────── similarity ─────────────────────────────
 
 /**
@@ -192,6 +219,8 @@ module.exports = {
   emojiKey,
   emojiTokens,
   isEmoteOnly,
+  formOfLines,
+  formOfPlan,
   charShingles,
   jaccard,
   drawWeighted,

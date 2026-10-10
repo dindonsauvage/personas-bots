@@ -330,6 +330,19 @@ test('A8.5: threshold_P comes from stats.scoreThreshold (absent: the best non-re
   assert.equal((await compose(makeClaim(), composeDeps(s3))).kind, 'speak', 'no threshold in the stats');
 });
 
+test('A11.5: the config\'s generation.scoreWeights weigh the candidates\' score', async () => {
+  const s1 = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  const zero = { lmZ: 0, featLL: 0, planFit: 0, ticOver: 0, rep: 0, assistantese: 0, echo: 0 };
+  const config = { ...s1.config, generation: { ...s1.config.generation, scoreWeights: zero } };
+  const r1 = await compose(makeClaim(), { ...composeDeps(s1), config });
+  const scored = r1.meta.post[0].candidates.filter((c) => c.S !== null);
+  assert.ok(scored.length > 0);
+  assert.ok(scored.every((c) => c.S === 0), 'every term weighed 0');
+  const s2 = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  const r2 = await compose(makeClaim(), composeDeps(s2));
+  assert.ok(r2.meta.post[0].candidates.some((c) => c.S !== null && c.S !== 0), 'the default weights');
+});
+
 test('A8.9: memory gets the window start, and an initiative claim asks for the summary whatever the window', async () => {
   const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
   /** @type {unknown[][]} */
@@ -424,4 +437,49 @@ test('compose with the LLM cache: recorded in rw, replayed in ro with no provide
   const r = await compose(makeClaim({ plan: makePlan({ bucket: 'M' }) }), composeDeps(miss));
   assert.deepEqual([r.kind, r.kind === 'silence' && r.reason], ['silence', 'llm:cache_miss']);
   void NOW;
+});
+
+test('compose: the post pipeline gets every author\'s recent turns (line-level anti-echo) and the message answered (echo score)', async () => {
+  const s = await scene();
+  const deps = { ...composeDeps(s), config: s.config, channel: { id: 'c', name: 'x', kind: null } };
+  const claim = makeClaim();
+  const ctx = gatherContext(claim, deps, NOW);
+  const visible = s.transcript.turns().filter((t) => !t.deleted);
+  assert.ok(ctx.recentTexts.length >= ctx.channelTexts.length, 'own turns included');
+  assert.deepEqual(ctx.recentTexts, ctx.recentTexts.slice(-15));
+  const anchor = claim.anchorId ? s.transcript.get(claim.anchorId) : null;
+  assert.equal(ctx.lastText, anchor ? anchor.text : visible.at(-1)?.text);
+  // an opener answers nobody
+  assert.equal(gatherContext(makeClaim({ kind: 'initiative', anchorId: null }), deps, NOW).lastText, null);
+});
+
+test('compose: a drawn GIF the bank cannot send is not asked again — the regeneration answers in words', async () => {
+  const s = await scene({ script: [['[gif: licorne volante]', '[gif: licorne volante]', '[gif: licorne volante]'], ['bah non', 'bah non', 'bah non']] });
+  const res = await compose(makeClaim({ plan: makePlan({ gifOk: true }) }), composeDeps(s));
+  const [first, second] = chats(s);
+  const cueOf = (/** @type {ChatReq} */ r) => String(r.messages.at(-1)?.content ?? '').split('\n').at(-1) ?? '';
+  assert.match(cueOf(first), /Réponds par un GIF/);
+  assert.doesNotMatch(cueOf(second), /GIF/, 'the regeneration asks for words');
+  assert.match(cueOf(second), /Longueur : /);
+  assert.deepEqual([res.kind, res.kind === 'speak' && res.parts.map((p) => p.text)], ['speak', ['bah non']]);
+  assert.deepEqual(res.meta.post[0].blocked, ['empty', 'empty', 'empty']);
+});
+
+test('compose: a drawn emote alone that idiolect empties (not one of the person\'s emotes) is not asked again', async () => {
+  const s = await scene({ script: [[':zorglub_inconnu:'], ['bah non']] });
+  const res = await compose(makeClaim({ plan: /** @type {any} */ ({ ...makePlan(), emoteOnly: true }) }), composeDeps(s));
+  const [first, second] = chats(s);
+  const cueOf = (/** @type {ChatReq} */ r) => String(r.messages.at(-1)?.content ?? '').split('\n').at(-1) ?? '';
+  assert.match(cueOf(first), /Réponds juste par un emote, sans texte\. Tes emotes habituels : /);
+  assert.doesNotMatch(cueOf(second), /emote/);
+  assert.deepEqual([res.kind, res.kind === 'speak' && res.parts.map((p) => p.text)], ['speak', ['bah non']]);
+});
+
+test('compose: a drawn emote alone the A11.1 cap would reject is asked as words from the start', async () => {
+  const s = await scene({ script: [['bah non']] });
+  const deps = { ...composeDeps(s), ownOutputs: [':pepe_triste:'] };
+  const res = await compose(makeClaim({ plan: /** @type {any} */ ({ ...makePlan(), emoteOnly: true }) }), deps);
+  const [first] = chats(s);
+  assert.doesNotMatch(String(first.messages.at(-1)?.content ?? '').split('\n').at(-1) ?? '', /emote/);
+  assert.equal(res.kind, 'speak');
 });

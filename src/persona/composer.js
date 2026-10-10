@@ -36,6 +36,16 @@ const { isRenderable } = require('../core/render');
 const { nullLogger } = require('../obs/log');
 const { buildMessages, peopleInWindow, windowFoldedOf, reasonText } = require('./promptBuilder');
 const { keyText } = require('./retrieval');
+const { formOfPlan } = require('../post/text');
+const { emoteCapReached } = require('../post/repetition');
+
+/** A plan with the planner's A11.1 `emoteOnly` draw (planner.js PlanA11). @typedef {import('../types').Plan & { emoteOnly?: boolean }} PlanForm */
+
+/**
+ * The plan asking for words: no GIF, and no emote alone when one was drawn.
+ * @template {PlanForm} P @param {P} p @returns {P}
+ */
+const asText = (p) => ({ ...p, gifOk: false, ...(p.emoteOnly ? { emoteOnly: false } : {}) });
 
 /** @typedef {import('../types').Claim} Claim */
 /** @typedef {import('../types').ComposeResult} ComposeResult */
@@ -310,6 +320,12 @@ function gatherContext(claim, deps, now) {
     windowFolded: windowFoldedOf(windowTurns),
     ownOutputs,
     channelTexts: visible.filter((t) => !isOwn(t)).slice(-HISTORY.channel).map((t) => t.text),
+    // every author, own turns included (REPORT2 §4b line-level anti-echo)
+    recentTexts: visible.slice(-HISTORY.channel).map((t) => t.text),
+    // the message the reply answers (the score's echo term): the anchor, else the last turn of someone else; an
+    // opener answers nobody
+    lastText: claim.kind === 'initiative' ? null
+      : anchor && !anchor.deleted ? anchor.text : visible.filter((t) => !isOwn(t)).at(-1)?.text ?? null,
     twinTexts: twinTurns.slice(-HISTORY.twin).map((t) => t.text),
     twinLastTs: deps.twin?.lastPostTs ?? twinTurns.at(-1)?.ts ?? null,
     labels: [...labels],
@@ -417,13 +433,16 @@ async function composeInner(claim, deps, meta) {
     });
   }
 
-  const plan = { ...claim.plan, reasonText: liveReason(claim, ctx.anchor, persona, people, now) };
+  // A11.1: a drawn emote alone the cap would reject (the persona's quota of emotes alone is used up) is asked as words
+  const basePlan = /** @type {PlanForm} */ (claim.plan).emoteOnly && emoteCapReached(ctx.ownOutputs, persona.realRates ?? null)
+    ? asText(claim.plan) : claim.plan;
+  const plan = { ...basePlan, reasonText: liveReason(claim, ctx.anchor, persona, people, now) };
   // §16: the opener's hint (memory hook or seed) and its allowed ping come first, a regeneration cue after them
   const openerCue = claim.kind === 'initiative' ? deps.initiative?.cue ?? '' : '';
-  /** @param {string} extraCue */
-  const prompt = (extraCue) => buildMessages({
+  /** @param {string} extraCue @param {typeof plan} [p] */
+  const prompt = (extraCue, p = plan) => buildMessages({
     persona,
-    plan,
+    plan: p,
     liveTurns: ctx.windowTurns,
     shots,
     memory,
@@ -477,7 +496,7 @@ async function composeInner(claim, deps, meta) {
     });
   };
 
-  const post = postContext(claim, deps, ctx, shots);
+  const post = { ...postContext(claim, deps, ctx, shots), plan: basePlan };
   const first = prompt('');
   meta.prompt = first.meta;
   let result = await postProcess(await call(first.messages, params.temperature), post);
@@ -485,11 +504,16 @@ async function composeInner(claim, deps, meta) {
   // A8.4: the claim's budget of persona calls may leave no room for this regeneration
   if (result.kind === 'regenerate' && meta.calls >= maxCalls) return { kind: 'silence', reason: 'no-survivor' };
   if (result.kind === 'regenerate') {
-    // §14 selection: no survivor → one regeneration, warmer, with the reject reasons as a cue; then silence
+    // §14 selection: no survivor → one regeneration, warmer, with the reject reasons as a cue; then silence. A drawn
+    // GIF / emote alone that could not be sent (no GIF of the bank matches, an emote the person never uses, the cap)
+    // is not asked again: the regeneration answers in words
     meta.regenerated = true;
-    const second = prompt(result.cueSuffix);
+    const formFailed = formOfPlan(basePlan) !== 'text';
+    const second = prompt(result.cueSuffix, formFailed ? asText(plan) : plan);
     const temperature = Math.min(2, params.temperature + result.temperatureBump);
-    result = await postProcess(await call(second.messages, temperature), { ...post, isRegen: true });
+    result = await postProcess(await call(second.messages, temperature), {
+      ...post, isRegen: true, ...(formFailed ? { plan: asText(post.plan) } : {}),
+    });
     meta.post.push(result.meta);
     if (result.kind === 'regenerate') return { kind: 'silence', reason: 'no-survivor' };
   }
@@ -526,18 +550,23 @@ function postContext(claim, deps, ctx, shots) {
     moderate: config.safety.moderation
       ? (text) => checkModeration(text, moderation, config.safety.thresholds, { namesPerson: people.matchNames(text).length > 0 || /@\p{L}/u.test(text) })
       : null,
-    lexicon: persona.lexicon,
+    // the tic quota: the mined tics and the bible's formulas (REPORT2 P1 item 7)
+    lexicon: persona.quotaLexicon ?? persona.lexicon,
     charLm: persona.charLm,
     serverLm: persona.serverLm,
     labels: ctx.labels,
     reactClass: deps.reactClass ?? 'other',
     ownOutputs: ctx.ownOutputs,
     channelTexts: ctx.channelTexts,
+    recentTexts: ctx.recentTexts,
     twinTexts: ctx.twinTexts,
+    lastText: ctx.lastText,
     realRates: persona.realRates ?? null,
     copyset: persona.retriever?.copyset ?? null,
     shots: shots.map((s) => ({ target: s.target })),
     assistantese: LEXICONS.assistantese.terms,
+    // A11.5: the score weights chosen by the DEV ablation (config)
+    scoreWeights: config.generation.scoreWeights,
     // A8.5: threshold_P lives in the stats (WP15); absent → the best non-rejected candidate
     threshold: typeof persona.stats.scoreThreshold === 'number' && Number.isFinite(persona.stats.scoreThreshold)
       ? persona.stats.scoreThreshold : undefined,

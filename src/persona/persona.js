@@ -17,6 +17,8 @@ const { parseBible } = require('./bible');
 const { renderStyleCard } = require('./styleCard');
 const { Retriever } = require('./retrieval');
 const { realRates } = require('../post/repetition');
+const { realEchoShare } = require('../post/echo');
+const { fold, escapeRe } = require('../post/text');
 
 /** @typedef {import('../post/repetition').RealRates} RealRates */
 
@@ -82,6 +84,77 @@ function checkCharLm(lm, rel) {
   return lm;
 }
 
+/** Word characters of a tic boundary: the mined lexicon's (non-unicode regex, compiled with flags "gi"). */
+const TIC_WORD = "A-Za-z0-9\\u00C0-\\u024F'\\u2019";
+/** Folded letter → the class of its accented spellings. @type {Readonly<Record<string, string>>} */
+const ACCENTED = Object.freeze({ a: 'aàâä', e: 'eéèêë', i: 'iîï', o: 'oôö', u: 'uùûü', c: 'cç' });
+
+/**
+ * The tic regex of a bible formula's spellings, in the mined lexicon's format: word-bounded, accents optional, an
+ * apostrophe optional (or a space), spaces flexible.
+ * @param {readonly string[]} forms
+ */
+function bibleTicRegex(forms) {
+  const alt = forms.map((f) => [...fold(f).trim()].map((ch) => {
+    if (ACCENTED[ch]) return `[${ACCENTED[ch]}]`;
+    if (ch === "'" || ch === '’') return "['\\u2019 ]?";
+    if (/\s/.test(ch)) return '\\s+';
+    return escapeRe(ch);
+  }).join(''));
+  return `(?<![${TIC_WORD}])(?:${alt.join('|')})(?![${TIC_WORD}])`;
+}
+
+/** Recency half-life of a bible formula's rate: step 05's (the person's stats), so "now" weighs most. */
+const TIC_HALF_LIFE_MS = 540 * 86_400_000;
+
+/**
+ * The tics the post pipeline's quota applies (post/repetition.js): the mined lexicon's, plus the bible's formulas
+ * (front matter `tics`, REPORT2 P1 item 7), each at its real rate per message measured on the person's index units
+ * (each target line is a message; recency-weighted, half-life 540 days before the newest unit, as the stats); 0
+ * without an index (then one per 40 outputs). A bible formula replaces a mined tic of the same id. The mined lexicon
+ * as is when the bible has none.
+ * @param {Lexicon|null} lexicon
+ * @param {readonly import('./bible').BibleTic[]} tics
+ * @param {Pick<Retriever, 'units'|'target'>|null} retriever
+ * @param {string} personId
+ * @returns {Lexicon|null}
+ */
+function quotaLexiconOf(lexicon, tics, retriever, personId) {
+  if (!tics.length) return lexicon;
+  const units = retriever?.units ?? [];
+  const newest = units.reduce((m, u) => Math.max(m, Number(u.ts) || 0), 0);
+  const weighted = units.map((u) => ({
+    w: newest && u.ts ? 0.5 ** (Math.max(0, newest - u.ts) / TIC_HALF_LIFE_MS) : 1,
+    lines: /** @type {Retriever} */ (retriever).target(u).filter((l) => l.trim()),
+  }));
+  const total = weighted.reduce((s, u) => s + u.w * u.lines.length, 0);
+  const extra = tics.map((t) => {
+    const regex = bibleTicRegex(t.forms);
+    const re = new RegExp(regex, 'i');
+    const hits = weighted.reduce((s, u) => s + u.w * u.lines.filter((l) => re.test(l)).length, 0);
+    return { id: t.id, regex, ratePerMsg: total > 0 ? hits / total : 0 };
+  });
+  const ids = new Set(extra.map((t) => fold(t.id)));
+  return {
+    personId: lexicon?.personId ?? personId,
+    terms: lexicon?.terms ?? [],
+    tics: [...(lexicon?.tics ?? []).filter((t) => !ids.has(fold(t.id))), ...extra],
+  };
+}
+
+/**
+ * The person's real rates on the index units: reply forms and short replies (A11.1), and the echo share (REPORT2 P1
+ * item 8: content words taken from the turn answered, reply units only).
+ * @param {Retriever} retriever
+ * @returns {RealRates}
+ */
+function measureRealRates(retriever) {
+  const rates = realRates(retriever.units.map((u) => ({ lines: retriever.target(u), ctxType: u.ctxType, ts: u.ts || null })));
+  const lasts = retriever.lastTexts();
+  const echo = realEchoShare(retriever.units.filter((u) => u.kind === 'reply').map((u) => ({ lines: retriever.target(u), last: lasts.get(u.id) })));
+  return echo.n ? { ...rates, echo: echo.share } : rates;
+}
+
 class PersonaRuntime {
   /**
    * @param {object} o
@@ -106,19 +179,31 @@ class PersonaRuntime {
     this.pronoun = o.pronoun;
     const retriever = o.retriever ?? null;
     /**
-     * A11.1: the person's real reply rates (an emote alone, each short reply), measured once on the index units (their
-     * real replies; the eval index holds the train split only); null without an index. The emote-only rate also goes
-     * into `stats.rates.emoteOnly`, where the planner (live: the Director's samplePlan) draws `plan.emoteOnly`.
+     * A11.1: the person's real reply rates (an emote alone, a GIF, each short reply), measured once on the index units
+     * (their real replies; the eval index holds the train split only); null without an index. The emote-only and GIF
+     * rates (overall and per ctxType) also go into `stats.replyForms` (and `stats.rates.emoteOnly`), where the planner
+     * (live: the Director's samplePlan) draws `plan.emoteOnly` and `plan.gifOk`.
      * @type {RealRates|null}
      */
-    this.realRates = retriever ? realRates(retriever.units.map((u) => retriever.target(u))) : null;
-    // (`rates.emoteOnly` is not in src/types.js PersonStats yet: requested diff)
+    this.realRates = retriever ? measureRealRates(retriever) : null;
+    // (`rates.emoteOnly` and `replyForms` are not in src/types.js PersonStats yet: requested diff). `replyForms`: the
+    // emote-alone and GIF reply rates overall and per ctxType, where the planner draws `plan.emoteOnly` / `plan.gifOk`
     /** @type {PersonStats} */
     this.stats = this.realRates
-      ? { ...o.stats, rates: /** @type {PersonStats['rates']} */ ({ ...o.stats.rates, emoteOnly: this.realRates.emoteOnly }) }
+      ? /** @type {PersonStats} */ ({
+        ...o.stats,
+        rates: /** @type {PersonStats['rates']} */ ({ ...o.stats.rates, emoteOnly: this.realRates.emoteOnly }),
+        replyForms: { emoteOnly: this.realRates.emoteOnly, gif: this.realRates.gif, byCtx: this.realRates.byCtx },
+      })
       : o.stats;
     this.bible = o.bible;
     this.lexicon = o.lexicon ?? null;
+    /**
+     * The tic quota's lexicon (post pipeline): the mined tics plus the bible's formulas at their real rate (REPORT2 P1
+     * item 7). The style card keeps `lexicon`: the bible's formulas are quota only, never advertised in the prompt.
+     * @type {Lexicon|null}
+     */
+    this.quotaLexicon = quotaLexiconOf(this.lexicon, /** @type {import('./bible').BibleWithTics} */ (o.bible).tics ?? [], retriever, this.personId);
     this.charLm = o.charLm ?? null;
     this.serverLm = o.serverLm ?? null;
     this.retriever = o.retriever ?? null;
@@ -245,4 +330,4 @@ class PersonaRuntime {
   }
 }
 
-module.exports = { PersonaRuntime, DEFAULT_PATHS };
+module.exports = { PersonaRuntime, DEFAULT_PATHS, bibleTicRegex, quotaLexiconOf };

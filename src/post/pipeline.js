@@ -4,11 +4,12 @@
  *
  * Per candidate (`runCandidate`, up to n = 3):
  *   1 grammar → 2 clean → 3 shape → 4 idiolect (→ mode.postprocess) → 5 repetition → 6 local safety → 7 anticopy
- *   → 8 score; an emote alone is rejected before step 5 unless the plan drew `emoteOnly` (A11.1)
+ *   → 8 score; an emote alone is rejected before step 5 unless the plan drew `emoteOnly` (A11.1), and so is an
+ *   unprompted "je suis un bot / une IA" (`meta-bot`, A11.2: unless bots came up in the others' last 5 turns)
  * Selection (`selectCandidates`): a majority `[rien]` among the VALID candidates is silence (invalid ones —
  * truncated, empty, unusable reaction — abstain, AMENDMENTS A7.7); otherwise the best non-rejected candidate with
- * S ≥ threshold_P; no survivor → regenerate once (temperature + regenTempBump, cue suffix built from the reject
- * reasons), then silence.
+ * S ≥ threshold_P, a candidate of the form the plan drew (an emote alone, a GIF) first; no survivor → regenerate
+ * once (temperature + regenTempBump, cue suffix built from the reject reasons), then silence.
  * On the winner (`finalize`): 9 gifs → 10 emojis → 11 mentions → 12 moderation → 13 typos (flag). Moderation
  * reads the plain-name text of the winner as scored (`@Prénom`, `:name:`, `[gif: …]`), not the resolved
  * `<@id>` / `<:name:id>` content, so the "real person named" rule sees the names (A7.7).
@@ -40,11 +41,12 @@ const { idiolect } = require('./idiolect');
 const { repetitionCheck } = require('./repetition');
 const { anticopy } = require('./anticopy');
 const { scoreBreakdown, assistanteseHits } = require('./score');
+const { echoExcess } = require('./echo');
 const { resolveGifs } = require('./gifs');
 const { resolveEmojis } = require('./emojis');
 const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
-const { isGifSlot, isEmoteOnly, countWords, bucketOf, bucketIndex } = require('./text');
+const { isGifSlot, isEmoteOnly, countWords, bucketOf, bucketIndex, formOfLines, formOfPlan } = require('./text');
 
 /** The plan with the A11.1 `emoteOnly` draw (planner.js; to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
 
@@ -79,11 +81,17 @@ const STEPS = Object.freeze([
  * @property {string[]} [ownOutputs]  the persona's last outputs, oldest first (≥ 50); like the two below, in the
  *   §6.2 normalized `Turn.text` form (`@Prénom`, `:name:`), not the sent `<@id>` / `<:name:id>` content
  * @property {string[]} [channelTexts]  the channel's last turns, oldest first (≥ 15)
+ * @property {string[]} [recentTexts]  the channel's last turns of every author, the persona's own included, oldest
+ *   first (≥ 15): line-level anti-echo (REPORT2 §4b); absent → channelTexts
  * @property {string[]} [twinTexts]  the twin's last messages, oldest first (≥ 20)
+ * @property {string|null} [lastText]  the message the reply answers (the claim's anchor, else the last turn of
+ *   someone else): the score's echo term (post/echo.js)
  * @property {import('./repetition').RealRates|null} [realRates]  the person's real reply rates (A11.1 caps)
  * @property {{ has(h: string): boolean }|null} [copyset]
  * @property {{ target: string[] }[]} [shots]
  * @property {readonly string[]} [assistantese]
+ * @property {Partial<import('./score').ScoreWeights>|null} [scoreWeights]  config `generation.scoreWeights` (A11.5);
+ *   absent → the score.js defaults
  * @property {number} [threshold]  threshold_P (10th percentile of S on real dev replies); absent = no threshold
  * @property {boolean} [isRegen]  this is the one regeneration: no survivor → silence
  * @property {number} [regenTempBump]  generation.regenTempBump (default 0.1)
@@ -212,10 +220,13 @@ function runCandidate(raw, ctx, index = 0) {
   // A11.1: the planner draws `emoteOnly` at the person's real rate (like gifOk); an emote alone outside that draw is
   // rejected (no draw — no index to measure the rate on — leaves it to the repetition cap)
   if (/** @type {PlanA11} */ (ctx.plan).emoteOnly === false && isEmoteOnly(lines)) return rejected('emote-only', lines);
+  // A11.2 / REPORT2 §4c: never "je suis un bot / une IA" out of the blue; only when bots came up in the last 5 turns
+  if (metaBot(lines, ctx)) return rejected('meta-bot', lines);
 
   // 5. repetition
   const rep = repetitionCheck(lines, {
-    ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, twinTexts: ctx.twinTexts, lexicon: ctx.lexicon, realRates: ctx.realRates,
+    ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, recentTexts: ctx.recentTexts, twinTexts: ctx.twinTexts,
+    lexicon: ctx.lexicon, realRates: ctx.realRates,
   });
   lines = rep.lines;
   step('repetition', lines);
@@ -231,15 +242,53 @@ function runCandidate(raw, ctx, index = 0) {
   step('anticopy', lines);
   if (copy) return rejected(copy, lines);
 
-  // 8. score
-  const score = scoreBreakdown({ lines, ticOver: rep.ticOver, rep: rep.rep, assistantese: assistantesePre }, {
+  // 8. score (echo: the words taken from the message answered, above the person's own share, REPORT2 P1 item 8)
+  const echo = echoExcess(lines, ctx.lastText, ctx.realRates?.echo);
+  const score = scoreBreakdown({ lines, ticOver: rep.ticOver, rep: rep.rep, assistantese: assistantesePre, echo }, {
     stats: ctx.stats, plan: ctx.plan, charLm: ctx.charLm, serverLm: ctx.serverLm, assistantese: ctx.assistantese,
+    weights: ctx.scoreWeights,
   });
   step('score', lines);
   if (score.assistantese > 0) flags.add('assistantese');
   const words = lines.filter((l) => !isGifSlot(l)).reduce((s, l) => s + countWords(l), 0);
   if (bucketIndex(bucketOf(words)) > bucketIndex(ctx.plan.bucket) + 1) flags.add('long');
   return make({ lines, ticOver: rep.ticOver, rep: rep.rep, score, S: score.S });
+}
+
+/** The self-identification verbs of the meta-bot rule ("je suis", "jsuis", "chui", "c'est moi", "en tant qu'"). */
+const META_VERB = "(?:je\\s+(?:ne\\s+|n['’]\\s*)?suis|j['’]\\s*suis|jsuis|chuis|chui|suis|c['’]est\\s+moi|en\\s+tant\\s+qu(?:e|['’]))";
+/** Adverbs and negation allowed between the verb and the noun ("je suis pas / juste / vraiment un bot"). */
+const META_FILLER = "(?:ne|pas|plus|juste|vraiment|vrm|vrmt|clairement|carr[eé]ment|aussi|m[eê]me|moi|seulement|bien|genre"
+  + "|litt[eé]ralement|officiellement|d[eé]j[aà]|toujours|encore|devenue?)(?![\\p{L}])";
+/** The determiner before the noun ("un", "le", "l'", "qu'un", "ton"…), then at most 2 words ("un putain de bot"). */
+const META_DET = "(?:(?:un|une|le|la|ton|ta|votre|ce|cet|cette|qu['’]\\s*une?|que\\s+des|des)(?![\\p{L}])|l['’])";
+const META_NOUN = "(?:bots?|ia|robots?|intelligence\\s+artificielle)(?![\\p{L}])";
+/**
+ * "je suis [pas|juste…] [un|le|qu'un…] bot / IA / robot", "c'est moi le bot", "en tant qu'IA", "moi, le bot": a claim
+ * about being one — not any sentence where "je suis" and "IA" meet ("je suis fan d'IA", "je suis nul en IA", "je suis
+ * sur le bot musique": review FIX6, the first version took up to 2 free words there).
+ */
+const META_BOT_RE = new RegExp(
+  `(?<![\\p{L}])(?:${META_VERB}(?:[\\s'’]+${META_FILLER}){0,2}(?:[\\s'’]*${META_DET}(?:[\\s'’]+[\\p{L}'’]+){0,2}?)?`
+  + `|moi,?\\s+(?:le|un|une)(?![\\p{L}])(?:[\\s'’]+[\\p{L}'’]+){0,2}?)[\\s'’]*${META_NOUN}`,
+  'iu',
+);
+/** Bots or AI being the topic of a turn. */
+const BOT_TOPIC_RE = /(?<![\p{L}])(?:bots?|ia|robots?|chatgpt|gpt|intelligence\s+artificielle)(?![\p{L}])/iu;
+/** The meta-bot rule looks at this many recent turns (REPORT2 §4c). */
+const META_BOT_TURNS = 5;
+
+/**
+ * A11.2 / REPORT2 §4c: the candidate says the persona is a bot / an AI while nobody spoke of bots in the last
+ * META_BOT_TURNS turns of the others (smoke-2: unprompted "I'm the bot" lines, unmasked by every judge; the persona's
+ * own lines do not count, or one meta line would license the next). When bots are the topic, the persona reacts as the
+ * person would (CADRE), so the rule stays out of the way.
+ * @param {string[]} lines
+ * @param {PostContext} ctx
+ */
+function metaBot(lines, ctx) {
+  if (!META_BOT_RE.test(lines.filter((l) => !isGifSlot(l)).join('\n'))) return false;
+  return !(ctx.channelTexts ?? ctx.recentTexts ?? []).slice(-META_BOT_TURNS).some((t) => BOT_TOPIC_RE.test(t));
 }
 
 /**
@@ -271,9 +320,17 @@ function selectCandidates(cands, ctx) {
   if (reacts.length * 2 > n) return { kind: 'react', emoji: mostCommon(reacts.map((c) => /** @type {string} */ (c.reaction))) };
 
   const threshold = ctx.threshold ?? -Infinity;
+  // the plan drew an emote alone or a GIF at the person's real rate: a candidate of that form comes first, whatever
+  // its score (a reply without text has no char-LM score and a low featLL, A7.7, so S alone would never pick it —
+  // smoke-2: 0 emote alone and 0 GIF sent), and the threshold does not apply to it (real such replies sit below it too)
+  const form = formOfPlan(/** @type {PlanA11} */ (ctx.plan));
+  // a GIF fits only if the bank can send it: finalize (step 9) drops an unresolvable slot and would send the
+  // candidate's leftover text, which must compete on S and threshold_P like any other text
+  const fits = (/** @type {Candidate} */ c) => form !== 'text' && formOfLines(c.lines) === form
+    && (form !== 'gif' || resolveGifs(c.lines.filter(isGifSlot), ctx.gifs).length > 0);
   const ranked = cands
-    .filter((c) => c.kind === 'speak' && c.reject === null && c.S >= threshold)
-    .sort((a, b) => b.S - a.S || a.index - b.index);
+    .filter((c) => c.kind === 'speak' && c.reject === null && (c.S >= threshold || fits(c)))
+    .sort((a, b) => Number(fits(b)) - Number(fits(a)) || b.S - a.S || a.index - b.index);
   if (ranked.length) return { kind: 'speak', ranked };
   if (reacts.length) return { kind: 'react', emoji: /** @type {string} */ (reacts[0].reaction) };
   return noSurvivor(cands, ctx);
@@ -314,6 +371,7 @@ const CUES = /** @type {const} */ ([
   [['echo'], 'sans reprendre ce que les autres viennent de dire'],
   [['copy', 'copy-shot'], 'avec tes propres mots'],
   [['emote-only'], 'avec des mots, pas juste un emote'],
+  [['meta-bot'], 'sans parler de bot ni d’IA'],
 ]);
 
 /**

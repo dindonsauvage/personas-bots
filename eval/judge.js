@@ -85,13 +85,21 @@ const judgeDir = (dir) => path.join(dir, 'judge');
 const pairIdOf = (seed, caseId, order) => `p${sha1(`${seed}|${caseId}|${order}`).slice(0, 10)}`;
 
 /**
+ * Reply lines in the transcript's placeholder form, like the context shows a GIF ("[gif : mots]", core/normalize.js),
+ * not the output grammar's "[gif: mots]" both replies are stored in: smoke-2's judges took the format gap for a bot
+ * cue (REPORT2 §4d).
+ * @param {readonly string[]} lines
+ */
+const asTranscript = (lines) => lines.map((l) => l.replace(/^\[gif: (.+)\]$/, '[gif : $1]')).join('\n');
+
+/**
  * The two orders of one case.
  * @param {Triple} t @param {string} persona first name @param {string} context @param {string} seed
  * @returns {{ pairs: [PairLine, PairLine], keys: [KeyLine, KeyLine] }}
  */
 function pairsOf(t, persona, context, seed) {
-  const real = t.real.join('\n');
-  const gen = /** @type {string[]} */ (t.generated.lines).join('\n');
+  const real = asTranscript(t.real);
+  const gen = asTranscript(/** @type {string[]} */ (t.generated.lines));
   const realFirst = U.hashU(`ordre:${seed}:${t.caseId}`) < 0.5;
   /** @type {[KeyLine, KeyLine]} */
   const keys = [
@@ -183,7 +191,7 @@ function shotIdsOf(triples, personaId) {
 
 /** @param {string} firstName @param {string[][]} refs */
 function referencesText(firstName, refs) {
-  const body = refs.map((lines, i) => `${i + 1}. ${lines.join('\n   ')}`).join('\n');
+  const body = refs.map((lines, i) => `${i + 1}. ${asTranscript(lines).split('\n').join('\n   ')}`).join('\n');
   return `Exemples de vrais messages de ${firstName} (période d'entraînement, avant celle des paires) :\n${body}\n`;
 }
 
@@ -696,7 +704,7 @@ async function main(argv) {
 module.exports = {
   exportPairs, importVerdicts, normalizeVerdicts, caseVerdicts, judgeSummary, writeSummary, apiJudge, judgeMessages, parseJudgeAnswer,
   pairsOf, referencesOf, shotIdsOf, referencesText, contextText, secondOrder, spreadByPersona, readKey, judgeDir, README, main,
-  perReply, SCALAR_MODES,
+  perReply, SCALAR_MODES, asTranscript,
 };
 
 runCli(module, main);

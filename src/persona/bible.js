@@ -5,6 +5,7 @@
  *   ---                                  front matter (BibleFrontmatterSchema)
  *   personaId: exemple
  *   …
+ *   tics: "ah ouais | ah ouai ; genre"   optional: formulas under the tic quota, never injected (REPORT2 P1 item 7)
  *   ---
  *   ## Noyau / ## Voix / ## Humour / ## Ne fait jamais / ## Méta      free text
  *   ## Opinions     - sujet [mots-clés: a, b] : position (époque)
@@ -31,6 +32,13 @@ const { estimateTokens } = require('../core/render');
  * A lore entry; `rare` (A11.3, heading suffix "[rare]") until src/types.js Bible carries the field.
  * @typedef {Bible['lore'][number] & { rare?: boolean }} LoreEntry
  */
+/**
+ * A formula of the person under the tic quota (front matter `tics`, REPORT2 P1 item 7): its spellings, the first
+ * one being its id. PersonaRuntime measures its real rate on the person's replies and adds it to the quota (post
+ * repetition.js) — never to the prompt: unlike the mined tics, the style card does not list it.
+ * @typedef {{ id: string, forms: string[] }} BibleTic
+ */
+/** The parsed bible with its quota formulas (until src/types.js Bible carries the field). @typedef {Bible & { tics: BibleTic[] }} BibleWithTics */
 
 /**
  * §10.2 limits. relationTokens 90 (A9.6): a relation is written in ≤ 60 words (dossier BUDGETS.relation), ≈ 90
@@ -178,15 +186,35 @@ function subsections(lines) {
 }
 
 /**
+ * Front matter `tics: "a | a2 ; b"`: formula groups separated by ";", spellings by "|" (REPORT2 P1 item 7: the
+ * formulas the bot over-used, under the tic quota at their real rate). Empty groups are skipped; a spelling is
+ * at most 40 characters, a group at most 8 spellings, at most 12 groups.
+ * @param {string|undefined} raw
+ * @returns {BibleTic[]}
+ */
+function parseTics(raw) {
+  if (!raw) return [];
+  /** @type {BibleTic[]} */
+  const out = [];
+  for (const group of raw.split(';')) {
+    const forms = [...new Set(group.split('|').map((f) => f.trim().replace(/\s+/g, ' ')).filter((f) => f && f.length <= 40))].slice(0, 8);
+    if (forms.length && !out.some((t) => t.id === forms[0])) out.push({ id: forms[0], forms });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+/**
  * Parses a bible file (front matter validated with the §20 schema).
  * @param {string} md
- * @returns {Bible}
+ * @returns {BibleWithTics}
  */
 function parseBible(md) {
   const text = String(md ?? '').replace(/^﻿/, '').replace(/\r\n?/g, '\n');
   const fm = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
   if (!fm) throw bibleError('front matter « --- » absent');
-  const front = parseOrThrow(BibleFrontmatterSchema, parseFrontmatter(fm[1]), 'bible (front matter)');
+  const rawFront = parseFrontmatter(fm[1]);
+  const front = parseOrThrow(BibleFrontmatterSchema, rawFront, 'bible (front matter)');
 
   /** @type {Partial<Record<SectionKey, string[]>>} */
   const sections = {};
@@ -211,7 +239,8 @@ function parseBible(md) {
     if (id && body) relations[id] = body;
   }
 
-  return {
+  /** @type {BibleWithTics} */
+  const bible = {
     front,
     noyau: textOf(lines('noyau')),
     voix: textOf(lines('voix')),
@@ -232,7 +261,9 @@ function parseBible(md) {
     }).filter((l) => l.title && l.text),
     meta: textOf(lines('meta')),
     aEviter: listItems(lines('aEviter')),
+    tics: parseTics(rawFront.tics),
   };
+  return bible;
 }
 
 // ───────────────────────────── selection for the prompt ─────────────────────────────
@@ -339,4 +370,4 @@ function selectBible(bible, { peopleInWindow, windowFolded, recentFolded = '' })
   return { opinions, relations, lore };
 }
 
-module.exports = { parseBible, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS, RECENT_TURNS };
+module.exports = { parseBible, parseTics, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS, RECENT_TURNS };

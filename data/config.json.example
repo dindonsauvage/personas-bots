@@ -150,12 +150,21 @@
   "generation": {
     "temperature": 0.8,
     "topP": 0.95,
-    "n": 3,
+    "n": 1,
     "presencePenalty": 0.1,
     "frequencyPenalty": 0.1,
     "maxTokensMin": 40,
     "maxTokensMax": 220,
-    "regenTempBump": 0.1
+    "regenTempBump": 0.1,
+    "scoreWeights": {
+      "lmZ": 0,
+      "featLL": 0.8,
+      "planFit": 0.6,
+      "ticOver": 1,
+      "rep": 1,
+      "assistantese": 0.8,
+      "echo": 2
+    }
   },
   "transcript": {
     "bootstrapFetch": 100,

@@ -12,12 +12,14 @@
  * only ever a shot's real reply, never a live line (live bot lines are labels inside the final user message);
  * budgets are met by dropping sections F, D, G (in that order), then shots down to 4 (lowest-scored situational
  * first; anchors kept).
- * Also home of the French cue texts (§10.3): bucketText, reasonText, twinLine, noCommitLine.
+ * Also home of the French cue texts (§10.3): bucketText, reasonText, twinLine, noCommitLine, and the reply-form texts
+ * (an emote alone / a GIF, drawn by the planner: they replace the length hint, in the live cue and in the shots' cues).
  */
 const { render, estimateTokens, headerLine, gapMarker, frDuration } = require('../core/render');
 const { foldText } = require('../core/normalize');
-const { countWords, bucketOf } = require('../post/text');
+const { countWords, bucketOf, formOfLines, formOfPlan } = require('../post/text');
 const { selectBible, RECENT_TURNS } = require('./bible');
+const { EMOJI_MIN_P } = require('../post/idiolect');
 
 /** @typedef {import('../types').Plan} Plan */
 /** @typedef {import('../types').Bucket} Bucket */
@@ -96,11 +98,70 @@ function twinLine(state, firstName, { now, lastPostTs = null }) {
 const NO_COMMIT_LINE = ' On te demande un truc de la vraie vie : aucun engagement.';
 
 /**
- * "— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), 2 message(s)."
- * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
+ * The cue's form part for the two non-text forms (the length hint otherwise). The shots' cues are computed the same
+ * way from their real reply, so the model learns that an emote alone or a GIF answers these cues and nothing else
+ * (smoke-2: with the length hint only, 12 % of the choices were an emote alone and 3 % a GIF, regardless of the
+ * plan, and the planner's draws never met them: 0 emote alone and 0 GIF sent out of 323 cases).
+ * @type {Readonly<Record<'emote'|'gif', string>>}
  */
-function cueLine(firstName, reason, bucket, parts) {
-  return `— à toi (${firstName}). ${reason}. Longueur : ${bucketText(bucket)}, ${parts} message(s).`;
+const FORM_TEXT = Object.freeze({
+  emote: 'Réponds juste par un emote, sans texte.',
+  gif: 'Réponds par un GIF : [gif: description courte], seul ou avec un petit message.',
+});
+
+/** GIF favourites listed in a GIF cue; emote favourites listed in an emote cue. */
+const GIF_FAVOURITES = 6;
+const EMOTE_FAVOURITES = 6;
+
+/**
+ * The person's most used emotes (their repertoire, as idiolect keeps it: p ≥ EMOJI_MIN_P), listed in the live emote
+ * cue: an emote the person never uses is dropped by idiolect (A11.2 "seulement tes propres emotes"), which left the
+ * drawn reply empty (live dev run: 1 of 5 drawn emotes lost that way, then silence).
+ * @param {{ emoji?: { repertoire: readonly { key: string, p: number }[] } }|null|undefined} stats
+ * @param {number} [n]
+ * @returns {string[]}
+ */
+function emoteFavourites(stats, n = EMOTE_FAVOURITES) {
+  return [...(stats?.emoji?.repertoire ?? [])].filter((e) => e.p >= EMOJI_MIN_P && e.key.trim())
+    .sort((a, b) => b.p - a.p || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .slice(0, n).map((e) => e.key);
+}
+
+/**
+ * The person's most used GIFs (alive, with words), as `[gif: …]` descriptions that resolve in their bank (post/gifs.js:
+ * the description is the GIF's own tokens): listed in the live GIF cue, so that the model picks one the bank can send
+ * (live dev run, first 134 cases: 3 of 8 drawn GIFs were described in words no GIF of the bank carries, and the
+ * reply fell to text or silence). People reuse their favourite GIFs anyway.
+ * @param {import('../types').GifBank|null|undefined} bank
+ * @param {number} [n]
+ * @returns {string[]}
+ */
+function gifFavourites(bank, n = GIF_FAVOURITES) {
+  /** @type {Set<string>} */
+  const seen = new Set();
+  /** @type {string[]} */
+  const out = [];
+  const gifs = [...(bank?.gifs ?? [])].filter((g) => g.alive && g.tokens.length > 0)
+    .sort((a, b) => b.uses - a.uses || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+  for (const g of gifs) {
+    const d = g.tokens.slice(0, 4).join(' ');
+    if (seen.has(d)) continue;
+    seen.add(d);
+    out.push(d);
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
+/**
+ * "— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), 2 message(s)." — or, for an emote alone / a GIF,
+ * the form instead of the length.
+ * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
+ * @param {import('../post/text').ReplyForm} [form]
+ */
+function cueLine(firstName, reason, bucket, parts, form = 'text') {
+  const how = form === 'text' ? `Longueur : ${bucketText(bucket)}, ${parts} message(s).` : FORM_TEXT[form];
+  return `— à toi (${firstName}). ${reason}. ${how}`;
 }
 
 // ───────────────────────────── system sections ─────────────────────────────
@@ -171,6 +232,9 @@ function pronounForms(pronoun) {
  * @property {Bible} bible
  * @property {string} styleCard
  * @property {{ botAliases?: readonly string[] }} [cfg]  the bot's own name is its first botAlias (§19.2)
+ * @property {import('../types').GifBank|null} [gifs]  the person's GIF bank: its favourites go into a GIF cue
+ * @property {{ emoji?: { repertoire: readonly { key: string, p: number }[] } }} [stats]  the person's emotes: their
+ *   favourites go into an emote cue
  */
 
 /**
@@ -330,7 +394,7 @@ function shotMessages(shot, { firstName, people, tz }) {
   const parts = Math.max(1, Math.min(4, target.length));
   const where = shot.channelName ? `#${shot.channelName}, ` : '';
   const reason = reasonText(shot.ctxType, { who: interlocutorLabel(shot.interlocutor, people) });
-  const user = [`[exemple réel — ${where}${monthYear(shot.ts, tz)}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts)]
+  const user = [`[exemple réel — ${where}${monthYear(shot.ts, tz)}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, formOfLines(target))]
     .filter(Boolean).join('\n');
   return [{ role: 'user', content: user }, { role: 'assistant', content: target.join('\n') }];
 }
@@ -432,7 +496,11 @@ function buildMessages(input) {
   // final user message
   const header = headerLine(input.channel.name, now, tz);
   const twin = twinLine(input.twinState ?? plan.twin, persona.firstName, { now, lastPostTs: input.twinLastTs ?? null });
-  const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts)
+  const form = formOfPlan(plan);
+  const favourites = form === 'gif' ? gifFavourites(persona.gifs).map((d) => `[gif: ${d}]`)
+    : form === 'emote' ? emoteFavourites(persona.stats) : [];
+  const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts, form)
+    + (favourites.length ? ` Tes ${form === 'gif' ? 'GIF' : 'emotes'} habituels : ${favourites.join(' · ')}.` : '')
     + (plan.noCommit ? NO_COMMIT_LINE : '')
     + (input.mode?.cueSuffix?.(modeCtx) ?? '')
     + (input.extraCue ?? '');
@@ -551,6 +619,9 @@ module.exports = {
   systemSections,
   monthYear,
   BUCKET_TEXT,
+  FORM_TEXT,
+  gifFavourites,
+  emoteFavourites,
   NO_COMMIT_LINE,
   DEFAULT_BUDGETS,
   DROP_ORDER,

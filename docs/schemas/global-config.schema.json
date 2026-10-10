@@ -783,6 +783,55 @@
               "default": 0.1,
               "type": "number",
               "minimum": 0
+            },
+            "scoreWeights": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "lmZ": {
+                  "default": 1,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "featLL": {
+                  "default": 0.8,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "planFit": {
+                  "default": 0.6,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "ticOver": {
+                  "default": 1,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "rep": {
+                  "default": 1,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "assistantese": {
+                  "default": 0.8,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "echo": {
+                  "default": 2,
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

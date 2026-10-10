@@ -46,9 +46,9 @@ test('A11.1: same short reply and emote-only replies capped at the real rate ove
   assert.equal(rates.short.get('ah bon'), 0.01);
   assert.equal(rates.short.has('un vrai message assez long ici'), false, 'only replies of ≤ 2 words');
   const filler = (/** @type {number} */ k) => Array.from({ length: k }, (_, i) => `phrase de remplissage ${i}`);
-  // "mdr" at 9 %: 0.09 × 41 = 3.69 → 3 in the last 40 outputs + this one is too many, 2 + this one is fine
-  assert.equal(repetitionCheck(['mdr'], { ownOutputs: [...filler(38), 'mdr', 'mdr'], realRates: rates }).reject, undefined);
-  assert.equal(repetitionCheck(['mdr'], { ownOutputs: [...filler(37), 'mdr', 'mdr', 'mdr'], realRates: rates }).reject, 'repeat');
+  // "mdr" at 9 %: 0.09 × 41 = 3.69 → 4 expected: 4 in the last 40 outputs + this one is too many, 3 + this one is fine
+  assert.equal(repetitionCheck(['mdr'], { ownOutputs: [...filler(37), 'mdr', 'mdr', 'mdr'], realRates: rates }).reject, undefined);
+  assert.equal(repetitionCheck(['mdr'], { ownOutputs: [...filler(36), 'mdr', 'mdr', 'mdr', 'mdr'], realRates: rates }).reject, 'repeat');
   // older than the 40-output window: forgotten
   assert.equal(repetitionCheck(['mdr'], { ownOutputs: ['mdr', 'mdr', 'mdr', ...filler(40)], realRates: rates }).reject, undefined);
   // emote alone: any emote-only output counts, whatever the emote; at 1 % only one per window
@@ -111,4 +111,77 @@ test('a tic regex that matches the empty string is ignored (it would hit every c
   const r = repetitionCheck(['ouais grave'], { lexicon: lex, ownOutputs: Array.from({ length: 40 }, (_, i) => `autre ${i}`) });
   assert.equal(r.ticOver, 0);
   assert.deepEqual(r.lines, ['ouais grave']);
+});
+
+test('REPORT2 §4a: a tic inside an emote name removes the whole emote, never a lone ":"', () => {
+  const re = /(?:aaaah)/gi;
+  assert.deepEqual(removePureTic([':aaaah: salut'], re), ['salut']);
+  assert.deepEqual(removePureTic([':aaaah:', 'salut'], re), ['salut']);
+  assert.deepEqual(removePureTic(['salut :aaaah:'], re), ['salut']);
+  assert.deepEqual(removePureTic(['<:aaaah:123456789012345678> salut'], re), ['salut']);
+  assert.deepEqual(removePureTic([':AAAAAH_2: ok'], /(?:aaaah)/gi), ['ok'], 'case and a longer emote name');
+  assert.deepEqual(removePureTic([':aaaah_aaaah: ok'], re), ['ok'], 'two hits in one emote: removed once');
+  assert.deepEqual(removePureTic(['aaaah :chat: ok'], re), [':chat: ok'], 'plain text tic before an emote');
+  assert.deepEqual(removePureTic(['ok :chat: aaaah'], re), ['ok :chat:'], 'an emote between the tic and the line end counts as punctuation');
+  assert.equal(removePureTic(['ok :aaaah: ok'], re), null, 'an emote inside a sentence stays (counted, not removed)');
+  assert.deepEqual(removePureTic(["@Sam t'es où"], /(?:sam)/gi), ["t'es où"], 'a name under quota goes with its mention mark');
+});
+
+test('REPORT2 §4b: a copied line of ≥ 3 words is an echo (recent turns, own turns included) or a repeat (own outputs)', () => {
+  const recentTexts = ['salut tout le monde', 'on joue ce soir les gars\net vous'];
+  // the second line copies a recent turn's line (here the persona's own context message, teacher-forced)
+  assert.equal(repetitionCheck(['ah ouais carrément', 'On joue ce soir les gars !'], { recentTexts }).reject, 'echo');
+  // channelTexts is the fallback when recentTexts is absent
+  assert.equal(repetitionCheck(['bref', 'salut tout le monde'], { channelTexts: recentTexts }).reject, 'echo');
+  // the twin's messages count too
+  assert.equal(repetitionCheck(['ok', 'je passe plus tard'], { twinTexts: ['je passe plus tard'] }).reject, 'echo');
+  // a line of an own output is a repeat, even when the whole reply is far from it
+  const long = 'franchement je comprends pas pourquoi vous relancez encore une partie à cette heure';
+  const own = ['autre chose avant', 'grave nul ce jeu'];
+  assert.ok(repetitionCheck([long], { ownOutputs: own }).rep < 0.5);
+  assert.equal(repetitionCheck([long, 'Grave nul ce jeu.'], { ownOutputs: own }).reject, 'repeat');
+  // lines of < 3 words, and older turns, do not count
+  assert.equal(repetitionCheck(['ah ok', 'trop bien'], { recentTexts: ['trop bien'] }).reject, undefined);
+  const old = ['on joue ce soir les gars', ...repeat(15, 'autre sujet complet')];
+  assert.equal(repetitionCheck(['ah bon', 'on joue ce soir les gars'], { recentTexts: old }).reject, undefined);
+});
+
+test('realRates: GIF rate and per-ctxType rates shrunk toward the overall rates', () => {
+  const replies = [
+    ...Array.from({ length: 10 }, () => ({ lines: ['[gif: chat]'], ctxType: 'media' })),
+    ...Array.from({ length: 10 }, (_, i) => ({ lines: [`super photo ${i}`], ctxType: 'media' })),
+    ...Array.from({ length: 70 }, (_, i) => ({ lines: [`une phrase normale ${i}`], ctxType: 'statement' })),
+    ...Array.from({ length: 10 }, () => ({ lines: [':ricardo:'], ctxType: 'statement' })),
+  ];
+  const r = realRates(replies);
+  assert.equal(r.n, 100);
+  assert.equal(r.gif, 0.1);
+  assert.equal(r.emoteOnly, 0.1);
+  // media: (10 + 30 × 0.1) / (20 + 30) = 0.26; statement: (0 + 3) / (80 + 30)
+  assert.equal(r.byCtx.media.n, 20);
+  assert.ok(Math.abs(r.byCtx.media.gif - 0.26) < 1e-9);
+  assert.ok(Math.abs(r.byCtx.statement.gif - 3 / 110) < 1e-9);
+  assert.ok(Math.abs(r.byCtx.statement.emoteOnly - 13 / 110) < 1e-9);
+  // plain line arrays (no ctxType) still work
+  assert.deepEqual(realRates([['[gif: chat]'], ['ok']]).byCtx, {});
+});
+
+test('realRates: replies with a time are recency-weighted (half-life 540 days before the newest)', () => {
+  const DAY = 86_400_000;
+  // one GIF reply now, one text reply 540 days earlier: weights 1 and 0.5
+  const r = realRates([{ lines: ['[gif: chat]'], ts: 1000 * DAY }, { lines: ['texte ancien'], ts: 460 * DAY }]);
+  assert.ok(Math.abs(r.gif - 1 / 1.5) < 1e-9, String(r.gif));
+  assert.equal(r.n, 2);
+});
+
+test('emoteCapReached: the A11.1 emote-alone cap, as repetitionCheck applies it', () => {
+  const { emoteCapReached } = require('../../src/post/repetition');
+  const rates = /** @type {any} */ ({ n: 100, emoteOnly: 0.05, gif: 0, byCtx: {}, short: new Map() });
+  const filler = Array.from({ length: 30 }, (_, i) => `phrase ${i} ici`);
+  assert.equal(emoteCapReached(filler, rates), false);
+  // 5 % × 41 ≈ 2: one emote alone in the window still allows another, two do not
+  assert.equal(emoteCapReached([...filler, ':chat:'], rates), false);
+  assert.equal(emoteCapReached([...filler, ':chat:', '<:pepe:123456789012345678>'], rates), true);
+  assert.equal(repetitionCheck([':ok_hand:'], { ownOutputs: [...filler, ':chat:', ':pepe:'], realRates: rates }).reject, 'repeat');
+  assert.equal(emoteCapReached([], null), false, 'one is always allowed');
 });

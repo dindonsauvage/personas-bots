@@ -4,6 +4,8 @@
  * - reject an exact normalized duplicate of one of the persona's last 50 outputs (`repeat`);
  * - reject when the char-4 Jaccard is ≥ 0.5 against the last 30 own outputs (`repeat`), the last 15 channel turns
  *   or the twin's last 20 messages (`echo`, anti-echo);
+ * - line level (REPORT2 §4b): reject a reply with a line of ≥ 3 words equal (normalized) to a line of the last 30 own
+ *   outputs (`repeat`) or of the last 15 turns of any author, the persona's own included, or of the twin (`echo`);
  * - tic quota: a mined tic that would run above 1.5 × its real rate over the last 40 outputs + the candidate is
  *   removed when it is a pure tic (at the start or end of a line), else counted in `ticOver`.
  * `rep` (max Jaccard) feeds the score. A candidate of ≤ 2 words is not judged by the two rules above ("mdr" or
@@ -15,7 +17,7 @@
 
 /** @typedef {import('../types').Lexicon} Lexicon */
 
-const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, isEmoteOnly, tidy } = require('./text');
+const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, isEmoteOnly, tidy, emojiTokenRe } = require('./text');
 
 const DUP_WINDOW = 50;
 const OWN_WINDOW = 30;
@@ -27,13 +29,31 @@ const TIC_RATIO_MAX = 1.5;
 const SHORT_WORDS = 2;
 /** A11.1: window of the short / emote-only caps (the last 40 outputs). */
 const SHORT_WINDOW = 40;
+/** Line-level anti-echo (REPORT2 §4b): a copied line of at least this many words is an echo. */
+const ECHO_LINE_WORDS = 3;
 
 /**
  * A11.1: the person's real reply rates, computed once from their real replies (PersonaRuntime: the index units).
  * @typedef {object} RealRates
- * @property {number} n  replies counted
+ * @property {number} n  replies counted (the shares below are recency-weighted when the replies carry their time)
  * @property {number} emoteOnly  share of the replies that are an emote alone
+ * @property {number} gif  share of the replies with a GIF (alone or with text)
+ * @property {Readonly<Record<string, { n: number, emoteOnly: number, gif: number }>>} byCtx  the same two rates per
+ *   ctxType of the reply (when the replies carry one), shrunk toward the overall rates (CTX_PRIOR pseudo-replies):
+ *   a GIF answers a posted media far more often than a question (train: 15 % vs 2 %)
  * @property {ReadonlyMap<string, number>} short  normalized short reply (≤ 2 words, not emote-only) → share of the replies
+ * @property {number} [echo]  the person's mean echo share (post/echo.js realEchoShare: content words taken from the
+ *   message answered), set by PersonaRuntime from the index units; the score's echo term starts above it
+ */
+
+/** Pseudo-replies at the overall rate added to each ctxType cell of RealRates.byCtx. */
+const CTX_PRIOR = 30;
+/** Recency half-life of the real rates (step 05's, for the stats). */
+const RATE_HALF_LIFE_MS = 540 * 86_400_000;
+
+/**
+ * One real reply: its lines, and the ctxType it answered and its time (UTC ms) when known.
+ * @typedef {readonly string[] | { lines: readonly string[], ctxType?: string|null, ts?: number|null }} RealReply
  */
 
 /**
@@ -42,34 +62,92 @@ const SHORT_WINDOW = 40;
  * @typedef {object} RepetitionContext
  * @property {string[]} [ownOutputs]  the persona's recent outputs, oldest first
  * @property {string[]} [channelTexts]  recent channel turns (text), oldest first
+ * @property {string[]} [recentTexts]  the channel's recent turns of EVERY author, the persona's own included, oldest
+ *   first (line-level anti-echo; absent → channelTexts)
  * @property {string[]} [twinTexts]  the twin's recent messages, oldest first
  * @property {Lexicon|null} [lexicon]
  * @property {RealRates|null} [realRates]  absent → rate 0: no repeat of a short reply / emote alone within the window
  */
 
 /**
- * The real rates of a person's replies (A11.1), each reply given as its lines (§6.2 text form).
- * @param {Iterable<readonly string[]>} replies
+ * The real rates of a person's replies (A11.1), each reply given as its lines (§6.2 text form), with its ctxType and
+ * timestamp when known. Replies with a timestamp are recency-weighted (half-life RATE_HALF_LIFE_MS before the newest
+ * one, step 05's half-life for the stats): the bot imitates the person as they write now.
+ * @param {Iterable<RealReply>} replies
  * @returns {RealRates}
  */
 function realRates(replies) {
+  const items = [...replies].map((r) => (Array.isArray(r)
+    ? { lines: /** @type {readonly string[]} */ (r), ctxType: null, ts: null }
+    : { lines: /** @type {{ lines: readonly string[] }} */ (r).lines, ctxType: /** @type {{ ctxType?: string|null }} */ (r).ctxType ?? null,
+      ts: Number.isFinite(/** @type {{ ts?: number|null }} */ (r).ts) ? /** @type {number} */ (/** @type {{ ts?: number|null }} */ (r).ts) : null }));
+  const newest = items.reduce((m, r) => (r.ts !== null && r.ts > m ? r.ts : m), -Infinity);
   let n = 0;
+  let wSum = 0;
   let emote = 0;
+  let gif = 0;
   /** @type {Map<string, number>} */
   const counts = new Map();
-  for (const lines of replies) {
-    const kept = lines.map((l) => l.trim()).filter(Boolean);
+  /** @type {Map<string, { n: number, w: number, emote: number, gif: number }>} */
+  const cells = new Map();
+  for (const r of items) {
+    const kept = r.lines.map((l) => l.trim()).filter(Boolean);
     if (!kept.length) continue;
+    const w = r.ts !== null && Number.isFinite(newest) ? 0.5 ** (Math.max(0, newest - r.ts) / RATE_HALF_LIFE_MS) : 1;
     n++;
-    if (isEmoteOnly(kept)) {
-      emote++;
-      continue;
+    wSum += w;
+    const isEmote = isEmoteOnly(kept);
+    const hasGif = kept.some(isGifSlot);
+    if (isEmote) emote += w;
+    if (hasGif) gif += w;
+    if (r.ctxType) {
+      const c = cells.get(r.ctxType) ?? { n: 0, w: 0, emote: 0, gif: 0 };
+      c.n++;
+      c.w += w;
+      if (isEmote) c.emote += w;
+      if (hasGif) c.gif += w;
+      cells.set(r.ctxType, c);
     }
+    if (isEmote) continue;
     const text = kept.filter((l) => !isGifSlot(l)).join(' ');
     const key = normalizeForCompare(text);
-    if (key && countWords(text) <= SHORT_WORDS) counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (key && countWords(text) <= SHORT_WORDS) counts.set(key, (counts.get(key) ?? 0) + w);
   }
-  return { n, emoteOnly: n ? emote / n : 0, short: new Map([...counts].map(([k, c]) => [k, c / n])) };
+  const emoteOnly = wSum ? emote / wSum : 0;
+  const gifRate = wSum ? gif / wSum : 0;
+  /** @type {Record<string, { n: number, emoteOnly: number, gif: number }>} */
+  const byCtx = {};
+  for (const [k, c] of [...cells].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    byCtx[k] = {
+      n: c.n,
+      emoteOnly: (c.emote + CTX_PRIOR * emoteOnly) / (c.w + CTX_PRIOR),
+      gif: (c.gif + CTX_PRIOR * gifRate) / (c.w + CTX_PRIOR),
+    };
+  }
+  return { n, emoteOnly, gif: gifRate, byCtx, short: new Map([...counts].map(([k, c]) => [k, c / wSum])) };
+}
+
+/**
+ * A11.1 cap: one more output matching `same` would exceed the person's real rate over the last SHORT_WINDOW outputs —
+ * the expected count, rounded (1.9 expected allows 2: a floor kept every rate below 4.9 % at one per window, about
+ * half the real rate of the emote-heaviest persons); one is always allowed.
+ * @param {readonly string[]} own  untagged own outputs, oldest first
+ * @param {(o: string) => boolean} same
+ * @param {number|undefined} rate
+ */
+function overCap(own, same, rate) {
+  const window = own.slice(-SHORT_WINDOW);
+  return window.filter(same).length + 1 > Math.max(1, Math.round((rate ?? 0) * (window.length + 1)));
+}
+
+/**
+ * A11.1: an emote alone now would exceed the person's real emote-alone rate over the last 40 outputs (the composer
+ * asks before drawing the cue: a drawn emote alone that the cap would reject is asked as words instead).
+ * @param {readonly string[]} ownOutputs  oldest first (sent tags are mapped back)
+ * @param {RealRates|null|undefined} rates
+ */
+function emoteCapReached(ownOutputs, rates) {
+  return overCap(ownOutputs.map(untag), (o) => isEmoteOnly(o), rates?.emoteOnly);
 }
 
 /** @param {string} s */
@@ -102,17 +180,28 @@ function repetitionCheck(lines, ctx) {
   const rep = Math.max(repOwn, repOther);
 
   const emote = isEmoteOnly(lines);
-  if (emote || (short && norm)) {
+  if (emote ? emoteCapReached(own, ctx.realRates) : short && norm && overCap(own, (o) => normalizeForCompare(o) === norm, ctx.realRates?.short.get(norm))) {
     // A11.1: an emote alone / the same short reply, capped at the person's real rate over the last 40 outputs
-    const window = own.slice(-SHORT_WINDOW);
-    const rate = (emote ? ctx.realRates?.emoteOnly : ctx.realRates?.short.get(norm)) ?? 0;
-    const same = window.filter((o) => (emote ? isEmoteOnly(o) : normalizeForCompare(o) === norm)).length;
-    if (same + 1 > Math.max(1, rate * (window.length + 1))) return { reject: 'repeat', ticOver: 0, rep, lines };
+    return { reject: 'repeat', ticOver: 0, rep, lines };
   }
   if (!short) {
     if (norm && own.slice(-DUP_WINDOW).some((o) => normalizeForCompare(o) === norm)) return { reject: 'repeat', ticOver: 0, rep, lines };
     if (repOwn >= JACCARD_MAX) return { reject: 'repeat', ticOver: 0, rep, lines };
     if (repOther >= JACCARD_MAX) return { reject: 'echo', ticOver: 0, rep, lines };
+  }
+  // REPORT2 §4b: a line (≥ 3 words) copied from an own output is a repeat, from a recent turn of any author (the
+  // persona's own turns included) or from the twin an echo, even inside a longer reply (smoke-2: a teacher-forced
+  // persona copied its own context message as the first line of a two-line reply; the whole-reply Jaccard above did
+  // not see it)
+  const long = lines.filter((l) => !isGifSlot(l) && countWords(l) >= ECHO_LINE_WORDS).map((l) => normalizeForCompare(untag(l)));
+  if (long.length) {
+    /** @param {readonly string[]} texts */
+    const lineSet = (texts) => new Set(texts.flatMap((t) => untag(t).split('\n'))
+      .filter((t) => countWords(t) >= ECHO_LINE_WORDS).map(normalizeForCompare));
+    const ownLines = lineSet(own.slice(-OWN_WINDOW));
+    if (long.some((l) => ownLines.has(l))) return { reject: 'repeat', ticOver: 0, rep, lines };
+    const recent = lineSet([...(ctx.recentTexts ?? ctx.channelTexts ?? []).slice(-CHANNEL_WINDOW), ...(ctx.twinTexts ?? []).slice(-TWIN_WINDOW)]);
+    if (long.some((l) => recent.has(l))) return { reject: 'echo', ticOver: 0, rep, lines };
   }
 
   let ticOver = 0;
@@ -179,15 +268,29 @@ function removePureTic(lines, re) {
     let l = line;
     re.lastIndex = 0;
     const hits = [...line.matchAll(re)];
+    // a tic inside an emote's name (":aaaah:", "<:aaaah:123>") is that emote: the whole token goes, never a lone ":"
+    // (smoke-2: "aaaah" removed from ":AAAAAH:" left ": salut", "salut:", "<: 123>")
+    const tokens = [...line.matchAll(emojiTokenRe())].map((t) => [t.index ?? 0, (t.index ?? 0) + t[0].length]);
+    /** @type {[number, number][]} spans to remove, last first, never overlapping */
+    const spans = [];
     for (const m of hits.reverse()) {
-      const start = m.index ?? 0;
-      const end = start + m[0].length;
-      const atStart = !/[\p{L}\p{N}]/u.test(l.slice(0, start));
-      const atEnd = !/[\p{L}\p{N}]/u.test(l.slice(end));
+      let start = m.index ?? 0;
+      let end = start + m[0].length;
+      const tok = tokens.find(([a, b]) => a <= start && end <= b);
+      if (tok) [start, end] = tok;
+      else if (start > 0 && line[start - 1] === '@') start--; // a name under quota goes with its mention mark
+      if (spans.length && start >= spans[spans.length - 1][0]) continue; // a second hit in the same emote
+      spans.push([start, end]);
+    }
+    for (const [start, end] of spans) {
+      // emotes count as punctuation here (their names hold letters)
+      const atStart = !/[\p{L}\p{N}]/u.test(l.slice(0, start).replace(emojiTokenRe(), ' '));
+      const atEnd = !/[\p{L}\p{N}]/u.test(l.slice(end).replace(emojiTokenRe(), ' '));
       if (!atStart && !atEnd) return null;
+      // the separator left behind goes, but never the colon of a neighbouring ":emote:"
       l = atStart
-        ? `${l.slice(0, start)} ${l.slice(end).replace(/^[\s,;:.!-]+/, '')}`
-        : `${l.slice(0, start).replace(/[\s,;:-]+$/, '')}${l.slice(end)}`;
+        ? `${l.slice(0, start)} ${l.slice(end).replace(/^(?:[\s,;.!-]|:(?![A-Za-z0-9_]{2,32}:))+/, '')}`
+        : `${l.slice(0, start).replace(/(?:[\s,;-]|(?<!:[A-Za-z0-9_]{2,32}):)+$/, '')}${l.slice(end)}`;
     }
     l = tidy(l);
     if (l) out.push(l);
@@ -195,4 +298,4 @@ function removePureTic(lines, re) {
   return out;
 }
 
-module.exports = { repetitionCheck, removePureTic, compileTic, realRates, SHORT_WINDOW };
+module.exports = { repetitionCheck, removePureTic, compileTic, realRates, emoteCapReached, SHORT_WINDOW };

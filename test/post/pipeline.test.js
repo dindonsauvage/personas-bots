@@ -211,6 +211,20 @@ test('the best-scoring non-rejected candidate above threshold_P wins', async () 
   assert.ok(some.kind === 'speak' && some.ranked.every((c) => c.S >= mid));
 });
 
+test('A11.5: the context\'s scoreWeights (config generation.scoreWeights) weigh S; the echo penalty can be turned off', () => {
+  const { totalOf, WEIGHTS } = require('../../src/post/score');
+  // the candidate takes "pizza" from the message it answers: an echo term above the (unknown → 0) real share
+  const raw = 'la pizza de ce soir';
+  const base = P.runCandidate(raw, flatCtx({ lastText: 'qui veut une pizza ce soir ?' }));
+  assert.ok(base.score && base.score.echo > 0 && base.reject === null, 'the fixture candidate echoes the message answered');
+  assert.ok(Math.abs(base.S - totalOf(base.score, WEIGHTS)) < 1e-12, 'no scoreWeights: the defaults');
+  const w = { lmZ: 0.5, echo: 0 };
+  const c = P.runCandidate(raw, flatCtx({ lastText: 'qui veut une pizza ce soir ?', scoreWeights: w }));
+  assert.deepEqual(c.lines, base.lines, 'only the score changes');
+  assert.ok(Math.abs(c.S - totalOf(base.score, w)) < 1e-12);
+  assert.ok(Math.abs(c.S - (base.S - 0.5 * base.score.lmZ + WEIGHTS.echo * base.score.echo)) < 1e-12);
+});
+
 test('regeneration: temperature bump and a French cue built from the reject reasons', async () => {
   const ctx = flatCtx({ regenTempBump: 0.15 });
   const r = await P.postProcess(['"N’hésite pas si tu as besoin d’aide, je suis là pour ça."'], { ...ctx, threshold: 100 });
@@ -332,7 +346,7 @@ test('A11.1: an emote alone is rejected unless the plan drew emoteOnly; a short 
   assert.equal(P.runCandidate(':pepe_triste:', flatCtx({ plan: emotePlan(undefined) })).reject, null, 'no draw (no index): no gate');
   assert.equal(P.runCandidate('ouais :pepe_triste:', flatCtx({ plan: emotePlan(false) })).reject, null, 'a word with it is fine');
   // drawn, but the persona already posted an emote alone in its last 40 outputs and its real rate is ~0
-  const capped = P.runCandidate('💀', flatCtx({ plan: emotePlan(true), ownOutputs: [':mlp:'], realRates: { n: 100, emoteOnly: 0, short: new Map() } }));
+  const capped = P.runCandidate('💀', flatCtx({ plan: emotePlan(true), ownOutputs: [':mlp:'], realRates: { n: 100, emoteOnly: 0, gif: 0, byCtx: {}, short: new Map() } }));
   assert.equal(capped.reject, 'repeat');
   // the same two-word formula again: no more exemption for short replies
   assert.equal(P.runCandidate('ah ouais', flatCtx({ ownOutputs: ['ah ouais', 'autre chose'] })).reject, 'repeat');
@@ -340,4 +354,73 @@ test('A11.1: an emote alone is rejected unless the plan drew emoteOnly; a short 
   const r = await P.postProcess([':pepe_triste:', '😂', '💀 💀'], flatCtx({ plan: emotePlan(false) }));
   assert.equal(r.kind, 'regenerate');
   assert.match(r.kind === 'regenerate' ? r.cueSuffix : '', /pas juste un emote/);
+});
+
+test('reply forms: the drawn emote alone or GIF is ranked first, whatever its score and threshold_P; otherwise S decides', async () => {
+  const plan = (/** @type {Record<string, unknown>} */ o) => /** @type {any} */ ({ ...makePlan({ parts: 1 }), ...o });
+  const raws = ['jsp ce que tu racontes mdr', ':pepe_triste:', 'ouais grave'];
+  const emoteCtx = flatCtx({ plan: plan({ emoteOnly: true }) });
+  const cands = raws.map((r, i) => P.runCandidate(r, emoteCtx, i));
+  const sel = P.selectCandidates(cands, emoteCtx);
+  assert.equal(sel.kind === 'speak' && sel.ranked[0].index, 1, 'the emote alone first');
+  assert.ok(sel.kind === 'speak' && sel.ranked.slice(1).every((c, i, a) => i === 0 || a[i - 1].S >= c.S), 'then by score');
+  const high = P.selectCandidates(cands, flatCtx({ plan: plan({ emoteOnly: true }), threshold: Math.max(...cands.map((c) => c.S)) + 1 }));
+  assert.deepEqual(high.kind === 'speak' && high.ranked.map((c) => c.index), [1], 'the drawn form passes threshold_P alone');
+  // a GIF drawn: the GIF candidate first and sent (resolved in the bank)
+  const gifCtx = flatCtx({ plan: plan({ gifOk: true }) });
+  const r = await P.postProcess(['ouais grave', '[gif: chat qui danse]'], gifCtx);
+  assert.deepEqual(speakParts(r).map((p) => p.text), ['https://tenor.com/view/chat-qui-danse-gif-1001']);
+  // unresolvable GIF → the text candidate is sent (the dead GIF is not the drawn form: see the next test)
+  const fallback = await P.postProcess(['ouais grave', '[gif: licorne]'], gifCtx);
+  assert.deepEqual(speakParts(fallback).map((p) => p.text), ['ouais grave']);
+  // no form drawn: plain score order (a GIF is dropped, an emote alone rejected)
+  const textCtx = flatCtx({ plan: plan({ emoteOnly: false }) });
+  const plain = raws.map((x, i) => P.runCandidate(x, textCtx, i));
+  const s2 = P.selectCandidates(plain, textCtx);
+  assert.ok(s2.kind === 'speak' && s2.ranked.every((c) => c.index !== 1));
+});
+
+test('reply forms (review FIX6): a drawn GIF the bank cannot send is neither ranked first nor exempt from threshold_P', async () => {
+  // finalize drops an unresolvable slot and would send the candidate's leftover text, ahead of a better candidate
+  // and below threshold_P
+  const plan = makePlan({ gifOk: true });
+  const ctx = flatCtx({ plan, threshold: 0 });
+  const text = { ...P.runCandidate('ouais grave', ctx, 0), S: 1 };
+  const deadGif = { ...P.runCandidate('mdr trop bien\n[gif: licorne]', ctx, 1), S: -1 };
+  const liveGif = { ...P.runCandidate('mdr trop bien\n[gif: chat qui danse]', ctx, 2), S: -1 };
+  assert.equal(deadGif.reject, null);
+  assert.ok(deadGif.lines.some((l) => l.startsWith('[gif: ')), 'the slot is still there before finalize');
+  const sel = P.selectCandidates([text, deadGif], ctx);
+  assert.deepEqual(sel.kind === 'speak' && sel.ranked.map((c) => c.index), [0], 'the dead GIF competes as text: below threshold_P');
+  const r = await P.postProcess(['mdr trop bien\n[gif: licorne]'], flatCtx({ plan, threshold: Infinity }));
+  assert.equal(r.kind, 'regenerate', 'its leftover text is never sent below threshold_P');
+  // a GIF the bank sends keeps the preference (and the exemption)
+  const sel2 = P.selectCandidates([text, deadGif, liveGif], ctx);
+  assert.deepEqual(sel2.kind === 'speak' && sel2.ranked.map((c) => c.index), [2, 0]);
+  // no bank: no GIF can be the drawn form
+  const noBank = P.selectCandidates([text, liveGif], flatCtx({ plan, threshold: 0, gifs: null }));
+  assert.deepEqual(noBank.kind === 'speak' && noBank.ranked.map((c) => c.index), [0]);
+});
+
+test('REPORT2 §4c: an unprompted "je suis un bot / une IA" is rejected unless bots came up in the others\' last 5 turns', () => {
+  const ctx = (/** @type {string[]} */ channelTexts) => flatCtx({ channelTexts });
+  const calm = ['on joue ce soir ?', 'grave', 'à quelle heure', '21h', 'ok'];
+  for (const line of ['jsuis qu’un bot moi', 'Je suis le bot du serveur mdr', 'chui une IA tkt', 'en tant qu\'IA je dirais non', "c'est moi le robot", 'je ne suis qu\'un bot']) {
+    assert.equal(P.runCandidate(line, ctx(calm)).reject, 'meta-bot', line);
+  }
+  for (const line of ['je suis là', 'je suis bottée', 'le bot de Sam est cassé', 'je suis allé voir le film']) {
+    assert.equal(P.runCandidate(line, ctx(calm)).reject, null, line);
+  }
+  // review FIX6: a claim about being one, not any sentence where "je suis" and IA / bot meet
+  for (const line of ['je suis vraiment un bot', 'je suis juste une IA', 'je suis pas un robot moi', 'je suis l’IA du serveur', 'je suis un putain de bot', 'moi, le bot ?']) {
+    assert.equal(P.runCandidate(line, ctx(calm)).reject, 'meta-bot', line);
+  }
+  for (const line of ["je suis fan d'IA", 'je suis nul en IA', 'je suis sur le bot musique', 'jsuis chaud pour coder une IA']) {
+    assert.equal(P.runCandidate(line, ctx(calm)).reject, null, line);
+  }
+  // bots are the topic (a recent turn of someone else): the persona answers as the person would
+  assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx([...calm.slice(0, 3), 't’es un bot ou quoi', 'ok'])).reject, null);
+  // older than 5 turns: not the topic any more
+  assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx(['t’es un bot ou quoi', ...calm])).reject, 'meta-bot');
+  assert.equal(P.buildRegenCue(['meta-bot']), ' Sans parler de bot ni d’IA.');
 });

@@ -1,7 +1,12 @@
 'use strict';
 /**
  * Step 8 (SPEC §14): candidate score
- *   S = 1.0·lmZ + 0.8·featLL + 0.6·planFit − 1.0·ticOver − 1.0·rep − 0.8·assistantese
+ *   S = 1.0·lmZ + 0.8·featLL + 0.6·planFit − 1.0·ticOver − 1.0·rep − 0.8·assistantese − 2.0·echo
+ * The weights are the config's `generation.scoreWeights` (AMENDMENTS A11.5: set by the DEV ablation, the char-LM
+ * weight and the echo penalty included); WEIGHTS below are its defaults, a missing key falls back to them.
+ * - echo (REPORT2 P1 item 8, post/echo.js): the share of the candidate's content words taken from the message it
+ *   answers, above the person's own mean share on their real replies (train); 0 when not above. A one-word reply
+ *   that repeats the last message's word costs ≈ 1.8, a long reply with one borrowed word ≈ 0.1;
  * - lmZ: mean per-symbol log P_person − log P_server under two order-4 Witten–Bell char LMs, z-scored with the
  *   person LM's mu/sd (measured on dev replies with `meanLogRatio`), clamped to [−5, 5];
  * - featLL: log-likelihood of (word bucket, parts, first-letter casing, final period, emoji count, laughs) under
@@ -29,7 +34,29 @@ const EOS = '\u0003';
 const UNK = '\u001a';
 const SPECIAL_RE = /[\u0002\u0003\u001a]/g;
 
-const WEIGHTS = Object.freeze({ lmZ: 1.0, featLL: 0.8, planFit: 0.6, ticOver: 1.0, rep: 1.0, assistantese: 0.8 });
+/**
+ * Weights of the S terms (the penalties are subtracted). The defaults of `generation.scoreWeights`
+ * (src/data/schemas.js holds the same numbers; a test keeps them equal).
+ * @typedef {{ lmZ: number, featLL: number, planFit: number, ticOver: number, rep: number, assistantese: number, echo: number }} ScoreWeights
+ */
+/** @type {Readonly<ScoreWeights>} */
+const WEIGHTS = Object.freeze({ lmZ: 1.0, featLL: 0.8, planFit: 0.6, ticOver: 1.0, rep: 1.0, assistantese: 0.8, echo: 2.0 });
+
+/**
+ * The weights S uses: WEIGHTS, with each finite weight of `w` instead (unknown keys ignored).
+ * @param {Partial<ScoreWeights>|null|undefined} w
+ * @returns {Readonly<ScoreWeights>}
+ */
+function weightsOf(w) {
+  if (!w) return WEIGHTS;
+  /** @type {ScoreWeights} */
+  const out = { ...WEIGHTS };
+  for (const k of /** @type {(keyof ScoreWeights)[]} */ (Object.keys(WEIGHTS))) {
+    const v = w[k];
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
+}
 const LMZ_CLAMP = 5;
 const EPS = 1e-3;
 
@@ -359,6 +386,7 @@ function assistanteseHits(lines, terms = DEFAULT_ASSISTANTESE) {
  * @property {CharLm|null} [charLm]  the person's LM
  * @property {CharLm|null} [serverLm]
  * @property {readonly string[]} [assistantese]
+ * @property {Partial<ScoreWeights>|null} [weights]  config `generation.scoreWeights` (A11.5); absent → WEIGHTS
  */
 
 /**
@@ -369,6 +397,7 @@ function assistanteseHits(lines, terms = DEFAULT_ASSISTANTESE) {
  * @property {number} ticOver
  * @property {number} rep
  * @property {number} assistantese
+ * @property {number} echo
  * @property {number} S
  */
 
@@ -379,6 +408,7 @@ function assistanteseHits(lines, terms = DEFAULT_ASSISTANTESE) {
  * @property {number} [rep]  from repetitionCheck
  * @property {number} [assistantese]  hits already counted on an earlier form of the text (the pipeline counts them
  *   before idiolect too, since dropping `ne` turns « n'hésite pas » into « hésite pas »); the max is kept
+ * @property {number} [echo]  post/echo.js echoExcess (the pipeline computes it: it knows the message answered)
  */
 
 /**
@@ -394,15 +424,26 @@ function scoreBreakdown(cand, ctx) {
     ticOver: cand.ticOver ?? 0,
     rep: cand.rep ?? 0,
     assistantese: Math.max(cand.assistantese ?? 0, assistanteseHits(cand.lines, ctx.assistantese)),
+    echo: Number.isFinite(cand.echo) ? Math.max(0, /** @type {number} */ (cand.echo)) : 0,
   };
-  const S =
-    WEIGHTS.lmZ * parts.lmZ +
-    WEIGHTS.featLL * parts.featLL +
-    WEIGHTS.planFit * parts.planFit -
-    WEIGHTS.ticOver * parts.ticOver -
-    WEIGHTS.rep * parts.rep -
-    WEIGHTS.assistantese * parts.assistantese;
-  return { ...parts, S };
+  return { ...parts, S: totalOf(parts, ctx.weights) };
+}
+
+/**
+ * S of a breakdown's terms under the given weights (WEIGHTS where absent): rescoring a candidate with other weights
+ * needs no new char-LM pass (the A11.5 ablation rescores recorded candidates this way).
+ * @param {Omit<ScoreBreakdown, 'S'>} parts
+ * @param {Partial<ScoreWeights>|null} [weights]
+ */
+function totalOf(parts, weights) {
+  const W = weightsOf(weights);
+  return W.lmZ * parts.lmZ +
+    W.featLL * parts.featLL +
+    W.planFit * parts.planFit -
+    W.ticOver * parts.ticOver -
+    W.rep * parts.rep -
+    W.assistantese * parts.assistantese -
+    W.echo * parts.echo;
 }
 
 /**
@@ -414,6 +455,8 @@ const score = (cand, ctx) => scoreBreakdown(cand, ctx).S;
 module.exports = {
   score,
   scoreBreakdown,
+  totalOf,
+  weightsOf,
   trainCharLm,
   charProb,
   logProb,

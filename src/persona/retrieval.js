@@ -368,6 +368,20 @@ class Retriever {
     return parseTarget(u.targetJson);
   }
 
+  /**
+   * The turn each reply unit answered (`ctx_last`, step 07), by unit id: read on demand, not kept (PersonaRuntime
+   * measures the person's echo share with it once at load). Empty when the index cannot give it.
+   * @returns {Map<number, string>}
+   */
+  lastTexts() {
+    try {
+      return new Map(this.db.all("SELECT id, ctx_last FROM units WHERE kind = 'reply'")
+        .map((r) => /** @type {[number, string]} */ ([Number(r.id), String(r.ctx_last ?? '')])));
+    } catch {
+      return new Map();
+    }
+  }
+
   /** @param {IndexUnit} u */
   _targetShingles(u) {
     let s = this._shingles.get(u.id);

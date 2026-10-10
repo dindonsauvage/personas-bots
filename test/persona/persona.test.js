@@ -143,11 +143,21 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   const { persona } = await loadPersona();
   try {
     const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
-    const expected = realRates(r.units.map((u) => r.target(u)));
-    assert.deepEqual(persona.realRates, expected);
+    const expected = realRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null })));
+    const { echo, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    assert.deepEqual(rest, expected);
+    // the echo share (REPORT2 P1 item 8) is measured on the reply units and the turn each one answered
+    const lasts = r.lastTexts();
+    assert.ok(lasts.size > 0, 'the fixture index has ctx_last');
+    const { realEchoShare } = require('../../src/post/echo');
+    assert.equal(echo, realEchoShare(r.units.filter((u) => u.kind === 'reply').map((u) => ({ lines: r.target(u), last: lasts.get(u.id) }))).share);
+    assert.ok(typeof echo === 'number' && echo >= 0 && echo < 1);
     assert.ok(expected.n > 0 && expected.n <= r.size);
     assert.ok(expected.short.size > 0, 'the fixture has short replies');
+    assert.ok(Object.keys(expected.byCtx).length > 0, 'per-ctxType rates (the units carry their ctxType)');
     assert.equal(/** @type {any} */ (persona.stats.rates).emoteOnly, expected.emoteOnly);
+    // the reply forms the planner draws from (emote alone, GIF; overall and per ctxType)
+    assert.deepEqual(/** @type {any} */ (persona.stats).replyForms, { emoteOnly: expected.emoteOnly, gif: expected.gif, byCtx: expected.byCtx });
     assert.equal(persona.stats.personId, 'camille', 'the other stats are untouched');
   } finally {
     persona.close();
@@ -155,4 +165,46 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   // without an index: no rates, the stats file as is
   const bare = new PersonaRuntime({ cfg: personaConfig(), stats: persona.stats, bible: persona.bible, firstName: 'Camille', pronoun: 'elle' });
   assert.equal(bare.realRates, null);
+});
+
+test('REPORT2 P1 item 7: the bible\'s formulas join the tic quota at their real rate, never the style card', async () => {
+  const { bibleTicRegex, quotaLexiconOf } = require('../../src/persona/persona');
+  const { compileTic } = require('../../src/post/repetition');
+  const re = /** @type {RegExp} */ (compileTic(bibleTicRegex(["t'inquiète", 'pas de souci'])));
+  for (const s of ["t'inquiète", 'T’INQUIETE', 'tinquiete', 't inquiete mec', 'ok pas de  souci']) {
+    re.lastIndex = 0;
+    assert.ok(re.test(s), s);
+  }
+  for (const s of ['inquiète', "t'inquiètes-tu", 'pas de soucis']) {
+    re.lastIndex = 0;
+    assert.ok(!re.test(s), s);
+  }
+  // the rate is measured on the index's target lines; a mined tic of the same id is replaced
+  const units = [{ t: ['tkt ça va'] }, { t: ['bof', 'genre ouais'] }, { t: ['rien'] }, { t: ['genre'] }];
+  const fake = /** @type {any} */ ({ units, target: (/** @type {{ t: string[] }} */ u) => u.t });
+  const lex = { personId: 'camille', terms: [], tics: [{ id: 'genre', regex: '(?:genre)', ratePerMsg: 0.9 }, { id: 'wesh', regex: '(?:wesh)', ratePerMsg: 0.1 }] };
+  const q = /** @type {NonNullable<ReturnType<typeof quotaLexiconOf>>} */ (quotaLexiconOf(lex, [{ id: 'genre', forms: ['genre'] }, { id: 'tkt', forms: ['tkt'] }], fake, 'camille'));
+  assert.deepEqual(q.tics.map((t) => [t.id, t.ratePerMsg]), [['wesh', 0.1], ['genre', 0.4], ['tkt', 0.2]]);
+  assert.equal(quotaLexiconOf(lex, [], fake, 'camille'), lex, 'no formula: the mined lexicon as is');
+  assert.equal(/** @type {any} */ (quotaLexiconOf(null, [{ id: 'tkt', forms: ['tkt'] }], null, 'camille')).tics[0].ratePerMsg, 0, 'no index: rate 0');
+  // the runtime: the quota lexicon carries them, the style card does not
+  const { persona } = await loadPersona();
+  try {
+    const bible = /** @type {any} */ ({ ...persona.bible, tics: [{ id: 'zorglub', forms: ['zorglub'] }] });
+    const rt = new PersonaRuntime({ cfg: persona.cfg, stats: persona.stats, bible, firstName: 'Camille', pronoun: 'elle', lexicon: persona.lexicon, retriever: persona.retriever });
+    assert.ok(rt.quotaLexicon?.tics.some((t) => t.id === 'zorglub'));
+    assert.ok(!rt.lexicon?.tics.some((t) => t.id === 'zorglub'));
+    assert.ok(!rt.styleCard.includes('zorglub'));
+  } finally {
+    persona.close();
+  }
+});
+
+test('a bible formula\'s rate is recency-weighted (half-life 540 days before the newest unit)', () => {
+  const { quotaLexiconOf } = require('../../src/persona/persona');
+  const DAY = 86_400_000;
+  const units = [{ ts: 1000 * DAY, t: ['tkt'] }, { ts: (1000 - 540) * DAY, t: ['autre'] }];
+  const fake = /** @type {any} */ ({ units, target: (/** @type {{ t: string[] }} */ u) => u.t });
+  const q = /** @type {any} */ (quotaLexiconOf(null, [{ id: 'tkt', forms: ['tkt'] }], fake, 'camille'));
+  assert.ok(Math.abs(q.tics[0].ratePerMsg - 1 / 1.5) < 1e-9, String(q.tics[0].ratePerMsg));
 });
