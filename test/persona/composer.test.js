@@ -336,6 +336,27 @@ test('A8.9: memory gets the window start, and an initiative claim asks for the s
   assert.equal(opener.includeSummary, true);
 });
 
+test('opener retrieval key (WP8 review): keyText of the window like the index, the summary only without any turn', async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  /** @type {string[]} */
+  const keys = [];
+  const base = s.persona;
+  const spy = /** @type {any} */ ({ ...base, styleCard: base.styleCard, stats: base.stats });
+  Object.setPrototypeOf(spy, Object.getPrototypeOf(base));
+  const real = /** @type {any} */ (base.retriever);
+  spy.retriever = { search: (/** @type {any} */ q, /** @type {any} */ embed) => { keys.push(q.keyText); return real.search(q, embed); } };
+  const memory = { forPrompt: () => ({ summary: 'résumé synthétique de la conversation', facts: [], selfClaims: [] }) };
+  const initiative = () => makeClaim({ id: `o${keys.length}`, kind: 'initiative', cond: 'cold', anchorId: null, plan: makePlan({ ctxType: 'opener' }) });
+  await compose(initiative(), { ...composeDeps(s, { memory }), persona: spy });
+  assert.ok(keys[0].length > 0);
+  assert.ok(!keys[0].includes('résumé synthétique'), 'the window turns, not the summary');
+  assert.ok(!/il est \d+ h/.test(keys[0]), 'no hour line');
+  const { ChannelTranscript } = require('../../src/core/transcript');
+  const empty = new ChannelTranscript({ channelId: s.transcript.channelId });
+  await compose(initiative(), { ...composeDeps({ ...s, transcript: empty }, { memory }), persona: spy });
+  assert.equal(keys[1], 'résumé synthétique de la conversation', 'no turn at all: the summary');
+});
+
 test('memory windowStartSeq (LEFT review): a pinned anchor that starts the window counts; a pin above the window does not', async () => {
   const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
   // the window holds the 3 newest turns (seq 3, 4, 5)

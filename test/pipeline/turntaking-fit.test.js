@@ -107,7 +107,12 @@ test('settle: bots, commands and system turns join the undecided list but never 
   assert.deepEqual(out2, [{ ids: [late.id, b.id], now: 124_500 }], 'it is decided with the next human burst');
 });
 
-test('settle parity: the offline Settler ticks on the same bursts, at the same times, as the live Director', async () => {
+/**
+ * Parity of the offline Settler and the live Director on 80 seeded random turns.
+ * @param {Record<string, any>} config  merged into the world's config
+ * @param {boolean} hardCap  the 30 s hard cap must be reached at least once
+ */
+async function settleParity(config, hardCap) {
   // the Director's own synthetic world (WP10 helpers): a model that never speaks, so only settle ticks happen
   const dir = require('../director/helpers');
   const settleByUserId = {
@@ -116,6 +121,7 @@ test('settle parity: the offline Settler ticks on the same bursts, at the same t
     [dir.U.camille]: { q80IntraGapMs: 20_000, pBurst2: 0.2 },
   };
   const w = dir.makeWorld({
+    config,
     model: dir.makeModel({}, -50),
     globalStats: { version: 1, settleByUserId, convGapMinByChannel: {}, serverMeans: {}, inlineEmojiMap: {} },
   });
@@ -153,9 +159,17 @@ test('settle parity: the offline Settler ticks on the same bursts, at the same t
   assert.ok(offline.some((b) => b.ids.length >= 3) && offline.some((b) => b.ids.length === 1), 'long and single-turn bursts');
   const tsOf = new Map(posted.map((t) => [t.id, t.ts]));
   const first = (/** @type {{ ids: string[] }} */ b) => /** @type {number} */ (tsOf.get(b.ids[0]));
-  assert.ok(offline.some((b) => b.now === first(b) + 30_000), 'the hard cap is exercised');
+  if (hardCap) assert.ok(offline.some((b) => b.now === first(b) + 30_000), 'the hard cap is exercised');
   assert.ok(offline.some((b) => b.ids.length === 1 && b.now === first(b) + 1500), 'the fast lane is exercised');
   assert.deepEqual(offline, live);
+}
+
+test('settle parity: the offline Settler ticks on the same bursts, at the same times, as the live Director (maxMs 12 s: hard cap reached)', async () => {
+  await settleParity({ turnTaking: { settle: { maxMs: 12000 } } }, true);
+});
+
+test('settle parity with the A9.1 defaults (maxMs 6 s)', async () => {
+  await settleParity({}, false);
 });
 
 test('activity view answers as of its cursor and ignores later posts', () => {

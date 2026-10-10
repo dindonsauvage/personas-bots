@@ -56,6 +56,12 @@ un HEALTHCHECK Docker dans le conteneur ; `"0.0.0.0"` pour une supervision exté
   après un changement.
 - Modes : un `pb mode` (propriétaires) l'emporte sur `modes.byChannel`, qui l'emporte sur le `mode` de la persona, puis
   `modes.default`.
+- Tour de parole (A9) : `turnTaking.settle.maxMs` 6000 (prolongé en direct par l'indicateur de frappe),
+  `turnTaking.attention.factor` 1. Le modèle `models/turntaking.json` (étape 10) est pondéré par récence (demi-vie
+  choisie sur le dernier trimestre du split train) et porte une recalibration par personne (8 dernières semaines du
+  train, pénalité choisie sur ce même trimestre) que le moteur applique. Le split est fixe (train ≤ 2026-06-30) :
+  relancer l'étape 10 sur un export plus récent n'y fait entrer aucune donnée nouvelle ; corriger une dérive récente
+  passe par `scales.speak` ou par un modèle de production réajusté sur toutes les données (décision à prendre).
 
 ## Commandes
 
@@ -65,7 +71,13 @@ un HEALTHCHECK Docker dans le conteneur ; `"0.0.0.0"` pour une supervision exté
 | `npm run check-config` | valide la config (et la migration v1) en n'affichant que des compteurs |
 | `npm run dry-boot` (ou `node . --dry-boot [--dry-run]`) | monte tout le moteur sur `test/fixtures/data` (transport et LLM simulés, base en mémoire, horloge virtuelle) : un message, un tick, arrêt (code 0) ; ni Discord, ni réseau, ni secret lu |
 | `PB_DATA_DIR=data npm run dry-boot` | le même essai à blanc sur les vraies données : charge toutes les personas dont l'identité est confirmée (une bible absente est remplacée en mémoire par une bible minimale, signalée dans le log) ; LLM simulé, rien n'est envoyé ni écrit |
-| `node . --sim` | moteur avec le transport simulé au lieu de Discord (provisoire jusqu'à WP11 : enregistre les envois) |
+| `node . --sim` | moteur avec le transport simulé (sim/transport.js : enregistre et renvoie les envois comme des événements) |
+| `npm run sim:scenarios` | les 18 scénarios CI de §22.1 (LLM stub, sans clé) |
+| `npm run sim -- --mode shadow\|closed …` puis `npm run eval:turns -- --run <dossier>` | simulation sur le corpus et métriques de tour de parole (§22.1–22.2, portes redéfinies par A9.5 ; les portes d'origine restent affichées pour information) |
+| `npm run eval:turns -- --addressing --split dev` | précision de l'adressage (A8.2 / A9.5 : signaux déduits vs locuteur précédent + 5 pts, signaux explicites rapportés) |
+| `npm run pipeline -- --export "<dossier json>" [--from NN] [--only NN]` | pipeline hors ligne (§21) ; l'étape 08 (embeddings) reprend où elle s'est arrêtée et ne repaie jamais un texte (data/cache/embed) |
+| `node --disable-warning=ExperimentalWarning scripts/pipeline/09-assistantese.js --limit 300` | étape optionnelle : marqueurs « voix d'assistant » appris → data/lexicons/assistantese.local.json |
+| `npm run data:pack` | écrit data/deploy.tar (config, personas, identité, stats des personnes qui ont un bot + fichiers _* partagés, index de prod, modèles, GIF, bibles, sécurité) à copier dans le DATA_DIR du serveur ; les `channelKinds` se règlent dans data/config.json (l'étape 07 les lit là, comme le bot) |
 | `npm run check-types` / `npm test` | vérification des types JSDoc / tests (LLM simulé, sans clé) |
 | `npm run schemas` | régénère `docs/schemas/*.json` depuis `src/data/schemas.js` |
 | `npm run check-public -- --all` | cherche secrets et données privées dans tout ce qui pourrait être commité |

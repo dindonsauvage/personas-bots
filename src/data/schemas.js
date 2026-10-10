@@ -234,6 +234,26 @@ const TurnTakingModelSchema = z.object({
   defaultPerson: z.object({ b: z.number() }),
   metrics: z.record(z.string(), z.object({ auc: z.number(), brier: z.number(), ece: z.number(), nPos: NonNegInt })),
   trainedOn: z.object({ from: z.string(), to: z.string(), rows: NonNegInt, inputHash: z.string() }),
+  /**
+   * A9.3 recency weighting of the fit: row weight × 0.5^(age / halfLifeDays) before `refDate` (the end of train);
+   * halfLifeDays null = none. The half-life was chosen on the last train quarter (`chosenOn`), never on test.
+   */
+  recency: z.object({
+    halfLifeDays: z.number().positive().nullable(),
+    refDate: z.string(),
+    chosenOn: z.object({ from: z.string(), to: z.string() }),
+  }).optional(),
+  /**
+   * A9.3 per-person recalibration, applied by the live scorer (turnTaking.hazardOf): logit h = a + s · logit h_model.
+   * Fitted on the last weeks of TRAIN [from, to] (n rows, nPos positives), penalty `lambda` toward the identity (chosen
+   * with the half-life on the last train quarter).
+   */
+  recalibration: z.object({
+    from: z.string(),
+    to: z.string(),
+    lambda: z.number().positive(),
+    persons: z.record(z.string(), z.object({ a: z.number(), s: z.number(), n: NonNegInt, nPos: NonNegInt })),
+  }).optional(),
 }).superRefine((m, ctx) => {
   const n = m.features.length;
   for (const [path, arr] of /** @type {const} */ ([['w', m.w], ['norm.mean', m.norm.mean], ['norm.sd', m.norm.sd]])) {
@@ -477,7 +497,8 @@ const GlobalConfigSchema = z.strictObject({
     engagedMin: PosInt.default(45),
     settle: section({
       minMs: NonNegInt.default(2500),
-      maxMs: NonNegInt.default(12000),
+      // A9.1: 6 s (+ the live typing extension); 12 s made every settle hit the cap and bots answer after ≥ 13 s
+      maxMs: NonNegInt.default(6000),
       defaultMs: NonNegInt.default(6000),
       hardCapMs: NonNegInt.default(30000),
       typingExtendMs: NonNegInt.default(10000),
@@ -506,7 +527,8 @@ const GlobalConfigSchema = z.strictObject({
       realWorldAway: Prob.default(0.05),
       explicitBotAddressHere: Prob.default(0.8),
     }),
-    attention: section({ otherChannelMin: PosInt.default(5), factor: Prob.default(0.3) }),
+    // A9.1: factor 1 (the data contradicts the ×0.3: P posts more, not less, after posting in another channel)
+    attention: section({ otherChannelMin: PosInt.default(5), factor: Prob.default(1) }),
     lateAnswer: section({ enabled: z.boolean().default(true), maxAgeH: PosInt.default(8) }),
   }),
   timing: section({

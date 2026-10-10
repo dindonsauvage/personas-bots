@@ -157,6 +157,103 @@
             "inputHash"
           ],
           "additionalProperties": false
+        },
+        "recency": {
+          "type": "object",
+          "properties": {
+            "halfLifeDays": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "refDate": {
+              "type": "string"
+            },
+            "chosenOn": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "from",
+                "to"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "halfLifeDays",
+            "refDate",
+            "chosenOn"
+          ],
+          "additionalProperties": false
+        },
+        "recalibration": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "lambda": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "persons": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "a": {
+                    "type": "number"
+                  },
+                  "s": {
+                    "type": "number"
+                  },
+                  "n": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "nPos": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "a",
+                  "s",
+                  "n",
+                  "nPos"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "lambda",
+            "persons"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

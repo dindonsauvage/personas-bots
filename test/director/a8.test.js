@@ -7,8 +7,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { makeWorld, stubComposer, U, CH, CH2, S, MIN } = require('./helpers');
 const { channelKindOf, compileChannelKinds, DEFAULT_CHANNEL_KINDS, CHANNEL_KINDS } = require('../../src/core/channelKinds');
-const { resolveModeA8, MAX_PERSONA_CALLS } = require('../../src/core/director');
-const { createModeRegistry } = require('../../src/modes');
+const { MAX_PERSONA_CALLS } = require('../../src/core/director');
+const { createModeRegistry, resolveMode } = require('../../src/modes');
 const { GlobalConfigSchema } = require('../../src/data/schemas');
 
 test('channelKindOf (A8.6): the first matching rule on the own name; no match → thread for a thread, else general', () => {
@@ -115,7 +115,7 @@ test('A8.1: a `pb mode` override wins over modes.byChannel and the persona mode,
   const registry = createModeRegistry([{ id: 'entraide' }, { id: 'bagarre' }]);
   const cfg = { modes: { default: 'realistic', byChannel: { 'aide|help': 'entraide' } }, personas: [{ id: 'exemple', mode: 'bagarre' }, { id: 'autre', mode: null }] };
   /** @param {string} ch @param {string} p @param {import('../../src/modes').ModeOverride[]} [ov] @param {number} [now] */
-  const id = (ch, p, ov = [], now = 500) => resolveModeA8(ch, p, cfg, ov, { registry, now, channelId: '9' }).id;
+  const id = (ch, p, ov = [], now = 500) => resolveMode(ch, p, cfg, ov, { registry, now, channelId: '9' }).id;
   assert.equal(id('aide-maths', 'exemple'), 'entraide', 'byChannel over the persona mode');
   assert.equal(id('spam', 'exemple'), 'bagarre', 'persona mode over the default');
   assert.equal(id('spam', 'autre'), 'realistic');

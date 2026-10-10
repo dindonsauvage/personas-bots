@@ -83,7 +83,9 @@ test('shadow --compose none on a synthetic day: records, teacher-forced turns, n
   assert.equal(m.mode, 'shadow');
   assert.equal(m.shadow.byPersona.autre.volume.real, 7);
   assert.ok(m.shadow.settle.ticks > 0);
-  assert.match(formatRunMetrics(m), /settle :/);
+  assert.match(formatRunMetrics(m), /settle \(d'origine\) :/);
+  assert.match(formatRunMetrics(m), /interruptions \(A9\.5\)/);
+  assert.ok(m.shadow.interruption.real.n > 0 && m.shadow.volumeA95.byPersona.autre.sumY === m.shadow.byPersona.autre.nPos);
   assert.ok(lines.some((l) => /ticks/.test(l)));
 });
 

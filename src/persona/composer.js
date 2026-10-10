@@ -22,13 +22,17 @@
  * - A8.5: threshold_P is `stats.scoreThreshold` when the pipeline wrote it, else none (the best non-rejected candidate).
  * - A8.6: retrieval gets the live channel kind (`deps.channel.kind`, core/channelKinds.js).
  * - A8.9: an initiative claim asks memory for the channel's summary whatever the window (`includeSummary`).
+ *
+ * Initiative (§16, WP17): an opener's cue gets the Director's one-line hint (memory hook or seed, `deps.initiative.cue`),
+ * and its mentions are restricted to the one ping the Director drew (a human active in the last 24 h, at the persona's
+ * opener ping rate); without one, an opener pings nobody (names stay plain).
  */
 const { LlmError } = require('../llm/errors');
 const { isTruncated } = require('../llm/providers/common');
 const { postProcess } = require('../post/pipeline');
 const { checkLocal, checkModeration } = require('../safety/safety');
 const { LEXICONS } = require('../core/lexicons');
-const { isRenderable, hhmm } = require('../core/render');
+const { isRenderable } = require('../core/render');
 const { nullLogger } = require('../obs/log');
 const { buildMessages, peopleInWindow, windowFoldedOf, reasonText } = require('./promptBuilder');
 const { keyText } = require('./retrieval');
@@ -122,6 +126,8 @@ const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 2
  * @property {readonly (number|string)[]} [excludeConvIds]  eval: corpus conversation of the case (no leakage)
  * @property {Partial<PromptBudgets>} [budgets]
  * @property {Logger} [log]
+ * @property {import('../core/initiative').InitiativeExtras|null} [initiative]  an initiative claim's hint cue and only
+ *   allowed ping (§16; the Director's ComposeContext.initiative)
  */
 
 /**
@@ -385,7 +391,9 @@ async function composeInner(claim, deps, meta) {
     const opener = claim.kind === 'initiative';
     const labelOf = (/** @type {Turn} */ t) => people.authorLabel(t.author, null);
     const last = ctx.windowTurns.filter(isRenderable).at(-1) ?? null;
-    const key = opener && memory?.summary ? `${memory.summary}\nil est ${hhmm(now, tz).slice(0, 2)} h` : keyText(ctx.windowTurns, labelOf);
+    // the dense key must read like the index's (step 07/08: keyText of the ≤ 3 turns before the unit, openers included);
+    // the summary is only the fallback of an opener without any turn before it (WP8 review)
+    const key = keyText(ctx.windowTurns, labelOf) || (opener && memory?.summary ? memory.summary : '');
     shots = await persona.retriever.search({
       kind: opener ? 'opener' : 'reply',
       keyText: key,
@@ -409,6 +417,8 @@ async function composeInner(claim, deps, meta) {
   }
 
   const plan = { ...claim.plan, reasonText: liveReason(claim, ctx.anchor, persona, people, now) };
+  // §16: the opener's hint (memory hook or seed) and its allowed ping come first, a regeneration cue after them
+  const openerCue = claim.kind === 'initiative' ? deps.initiative?.cue ?? '' : '';
   /** @param {string} extraCue */
   const prompt = (extraCue) => buildMessages({
     persona,
@@ -432,7 +442,7 @@ async function composeInner(claim, deps, meta) {
     maxTokens: config.transcript.promptTokens,
     gapMarkerMin: config.transcript.gapMarkerMin,
     addresseeId: ctx.addresseeId,
-    extraCue,
+    extraCue: openerCue + extraCue,
     budgets: deps.budgets,
   });
 
@@ -500,6 +510,12 @@ function postContext(claim, deps, ctx, shots) {
   const twin = people.person(persona.personId);
   const anchorAuthor = ctx.anchor?.author ?? null;
   const moderation = { moderate: (/** @type {string[]} */ texts) => llm.moderate(texts, { signal: deps.signal }) };
+  // §16: an opener may ping only the human the Director drew (at the persona's opener ping rate), nobody else
+  const opener = claim.kind === 'initiative';
+  const pingUserId = opener ? deps.initiative?.pingUserId ?? null : null;
+  const mentionRate = opener
+    ? (pingUserId ? (deps.initiative?.pingRate ?? 0) * persona.scales.mentions : 0)
+    : persona.stats.mentionRate * persona.scales.mentions;
   return {
     stats: persona.stats,
     plan: claim.plan,
@@ -535,9 +551,9 @@ function postContext(claim, deps, ctx, shots) {
         const r = people.resolveOutputMention(name);
         return r ? { userId: r.userId, kind: r.kind } : null;
       },
-      mentionRate: persona.stats.mentionRate * persona.scales.mentions,
-      anchorAuthorId: anchorAuthor?.id ?? null,
-      recentAuthorIds: ctx.recentAuthorIds,
+      mentionRate,
+      anchorAuthorId: opener ? pingUserId : anchorAuthor?.id ?? null,
+      recentAuthorIds: opener ? [] : ctx.recentAuthorIds,
       twinUserIds: twin?.userIds ?? [],
       twinAddressedBot: Boolean(anchorAuthor && anchorAuthor.kind === 'human' && anchorAuthor.personId === persona.personId && claim.cond === 'addressed'),
       selfUserIds: ctx.botUserId ? [ctx.botUserId] : [],

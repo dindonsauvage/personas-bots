@@ -49,7 +49,10 @@ const say = (people, text, o = {}) => run(people, [], [{ by: 'lea', text, mentio
 /** Weights only, for compact assertions. @param {Addressing['bots']|Addressing['humans']} r */
 const weights = (r) => Object.fromEntries(Object.entries(r).map(([k, e]) => [k, e.w]));
 
-/** [text, personId, expected weight] — a vocative is 0.7, a reference 0.3 (§7.1). */
+/**
+ * [text, personId, expected weight] — a vocative is 0.7 with a 2nd person, a question or an imperative in the message,
+ * 0.5 bare (A9.4), a reference 0.3 (§7.1).
+ */
 const NAME_CASES = /** @type {const} */ ([
   ["camille t'en penses quoi", 'camille', 0.7],
   ["t'en penses quoi camille", 'camille', 0.7],
@@ -59,13 +62,13 @@ const NAME_CASES = /** @type {const} */ ([
   ['alex est nul', 'alex', 0.3],
   ["alex m'a saoulé", 'alex', 0.3],
   ["j'ai vu alex hier au parc", 'alex', 0.3],
-  ['salut alex ça va', 'alex', 0.7],
+  ['salut alex ça va', 'alex', 0.5],
   ["ouais alex, t'as raison", 'alex', 0.7],
   ["mdr. alex t'es nul", 'alex', 0.7],
   ["j'ai parlé à alex", 'alex', 0.3],
   ["c'est qui alex ?", 'alex', 0.3],
   ["l'ami d'alex est là", 'alex', 0.3],
-  ['bien joué alex mdr', 'alex', 0.7],
+  ['bien joué alex mdr', 'alex', 0.5],
   ['viens alex stp', 'alex', 0.7],
   ['alexxx tu fous quoi', 'alex', 0.7],
   ["Noémie t'es où ?", 'noemie', 0.7],
@@ -76,9 +79,17 @@ const NAME_CASES = /** @type {const} */ ([
   ['alex à toi de jouer', 'alex', 0.7],
   ['alex a gagné', 'alex', 0.3],
   // "à" folds to "a": a farewell after the name is not "alex a …"
-  ['salut alex à demain', 'alex', 0.7],
-  ['merci alex à plus', 'alex', 0.7],
-  ['alex à table !', 'alex', 0.7],
+  ['salut alex à demain', 'alex', 0.5],
+  ['merci alex à plus', 'alex', 0.5],
+  ['alex à table !', 'alex', 0.5],
+  // A9.4: an imperative makes a vocative an address; a bare vocative stays below 0.7
+  ['alex regarde ça', 'alex', 0.7],
+  ['regarde alex', 'alex', 0.7],
+  ['alex, viens voir', 'alex', 0.7],
+  ['dis-moi alex', 'alex', 0.7],
+  ['alex stp', 'alex', 0.7],
+  ['alex trop drôle', 'alex', 0.5],
+  ['alex joue ce soir', 'alex', 0.5],
   ['alex a plus de vies que toi', 'alex', 0.3],
   // the case-sensitive alias "JO"
   ['JO ?', 'jeanol', 0.7],
@@ -101,7 +112,7 @@ const NOT_NAMES = /** @type {const} */ ([
 ]);
 
 for (const [implName, makePeople] of IMPLS) {
-  test(`${implName}: vocative (0.7) vs reference (0.3)`, () => {
+  test(`${implName}: vocative (0.7 with a cue, 0.5 bare) vs reference (0.3)`, () => {
     const people = makePeople();
     const got = NAME_CASES.map(([text, personId]) => [text, personId, say(people, text).humans[personId]?.w]);
     assert.deepEqual(got, NAME_CASES.map((c) => [...c]));

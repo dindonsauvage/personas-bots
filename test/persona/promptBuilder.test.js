@@ -233,3 +233,10 @@ test('empty sections are omitted; a persona with pronoun "il" gets the masculine
   assert.match(messages[0].content, /- Camille \(le vrai\) : toi en humain\. S'il parle, ce qu'il dit fait foi ; tu ne le répètes pas, tu peux le chambrer\./);
   assert.match(messages[0].content, /réagis comme Camille le ferait\.\n/);
 });
+
+test('A9.6 budgets: system 2100, shots 960, live 1500, total 4400 (measured on the real bibles)', () => {
+  const { DEFAULT_BUDGETS } = require('../../src/persona/promptBuilder');
+  const { LIMITS } = require('../../src/persona/bible');
+  assert.deepEqual({ ...DEFAULT_BUDGETS }, { system: 2100, shots: 960, live: 1500, total: 4400 });
+  assert.equal(LIMITS.relationTokens, 90);
+});

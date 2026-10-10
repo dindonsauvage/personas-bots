@@ -426,6 +426,9 @@
  * @property {{ b: number }} defaultPerson
  * @property {Record<string, { auc: number, brier: number, ece: number, nPos: number }>} metrics
  * @property {{ from: string, to: string, rows: number, inputHash: string }} trainedOn
+ * @property {{ halfLifeDays: number|null, refDate: string, chosenOn: { from: string, to: string } }} [recency]  A9.3
+ * @property {{ from: string, to: string, lambda: number, persons: Record<PersonId, { a: number, s: number, n: number, nPos: number }> }} [recalibration]
+ *   A9.3: logit h = a + s · logit h_model, applied by the live scorer
  */
 
 /**

@@ -145,6 +145,29 @@ test('wilson interval and the signal list', () => {
   assert.deepEqual(E.wilson(0, 0), null);
   const [lo, hi] = /** @type {[number, number]} */ (E.wilson(5, 10));
   assert.ok(lo > 0.23 && lo < 0.24 && hi > 0.76 && hi < 0.77);
-  assert.deepEqual([...E.SIGNALS], ['mention', 'reply', 'botAlias', 'name', 'reference', 'continuity']);
+  assert.deepEqual([...E.SIGNALS], ['mention', 'reply', 'botAlias', 'name', 'bareName', 'reference', 'continuity']);
+  assert.deepEqual({ ...E.ADDRESSING_GATE_A95 }, { gold: 'g2p', inferredMinW: 0.6, margin: 0.05 });
   assert.deepEqual({ ...E.ADDRESSING_GATE }, { minW: 0.7, precision: 0.75 });
+});
+
+test('A9.5 addressing gate: inferred signals on G2p ≥ previous speaker + 5 points; explicit signals and A8.2 reported', () => {
+  const p = (/** @type {number|null} */ precision, n = 100) => ({ n, precision, ci95: null });
+  /** @param {number|null} inferred @param {number|null} baseline */
+  const summary = (inferred, baseline) => /** @type {any} */ ({
+    gate: { ...p(0.4, 15), minW: 0.7, coverage: 0.01 },
+    inferred: { ...p(inferred), minW: 0.6, coverage: 0.2 },
+    explicit: p(0.68),
+    previousSpeaker: { ...p(baseline), coverage: 0.9 },
+    signals: { mention: p(0.66), reply: p(0.68) },
+    botAliasHits: 0,
+  });
+  const r = (/** @type {number|null} */ inferred, /** @type {number|null} */ baseline) => E.addressingGateA95({ g1: summary(0.5, 0.5), g2: summary(0.5, 0.5), g2p: summary(inferred, baseline) });
+  assert.equal(r(0.69, 0.63).ok, true);
+  assert.equal(r(0.67, 0.63).ok, false);
+  assert.equal(r(0.69, 0.63).threshold, 0.68);
+  assert.equal(r(null, 0.63).ok, null);
+  const a = r(0.69, 0.63);
+  assert.equal(a.gold, 'g2p');
+  assert.equal(a.explicit.mention.precision, 0.66);
+  assert.deepEqual(a.a82, { gold: 'g1', precision: 0.4, n: 15, ok: false });
 });

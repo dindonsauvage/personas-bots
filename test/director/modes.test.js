@@ -17,7 +17,7 @@ test('realistic is the identity mode', () => {
   assert.equal(Object.isFrozen(realistic), true);
 });
 
-test('resolution order: byChannel regex, then persona.mode, then the admin override, then the default', () => {
+test('resolution order (A8.1): the admin override, then byChannel regex, then persona.mode, then the default', () => {
   const registry = createModeRegistry([entraide, bagarre]);
   const cfg = { modes: { default: 'realistic', byChannel: { 'aide|help': 'entraide' } }, personas: [{ id: 'exemple', mode: 'bagarre' }, { id: 'autre', mode: null }] };
   assert.equal(resolveModeId('entraide-maths', 'exemple', cfg), 'entraide');
@@ -32,6 +32,11 @@ test('resolution order: byChannel regex, then persona.mode, then the admin overr
   assert.equal(resolveModeId('spam', 'tiers', cfg, overrides, { now: 2000 }), 'realistic', 'expired');
   assert.equal(resolveModeId('aide', 'autre', cfg, overrides, { now: 500 }), 'entraide');
   assert.equal(resolveMode('spam', 'exemple', cfg, [], { registry }), registry.get('bagarre'));
+  assert.equal(resolveModeId('aide', 'exemple', cfg, [{ mode: 'realistic', personaId: 'exemple' }], { now: 500 }), 'realistic');
+  assert.equal(resolveModeId('spam', 'exemple', cfg, [{ mode: 'realistic', personaId: 'exemple' }], { now: 500 }), 'realistic');
+  // with a registry, an override naming an unregistered mode is skipped (the next source applies)
+  assert.equal(resolveModeId('spam', 'exemple', cfg, [{ mode: 'inconnu' }], { now: 500, registry }), 'bagarre');
+  assert.equal(resolveMode('spam', 'exemple', cfg, [{ mode: 'inconnu' }], { now: 500, registry }).id, 'bagarre');
 });
 
 test('an unknown mode id falls back to realistic with one warning', () => {

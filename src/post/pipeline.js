@@ -46,6 +46,9 @@ const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
 const { isGifSlot, countWords, bucketOf, bucketIndex } = require('./text');
 
+/** §3 a message has 1–4 parts; the Director sends at most plan.parts + 1 of them (the units Claims.create reserved). */
+const MAX_PARTS = 4;
+
 /** The §14 order; `mode` (mode.postprocess) runs only when the mode defines it. */
 const STEPS = Object.freeze([
   'grammar', 'clean', 'shape', 'idiolect', 'mode', 'repetition', 'safety', 'anticopy', 'score',
@@ -357,9 +360,11 @@ async function finalize(best, ctx) {
     typingMs: 0,
     gapMs: 0,
   }));
-  // 13. typos (flag)
+  // 13. typos (flag); a `*mot` correction part must fit the claim's reserved parts (plan.parts + 1, at most 4)
   if (ctx.typosEnabled) {
-    parts = applyTypos(parts, ctx.stats, ctx.rng.fork('typos', ctx.isRegen ? 1 : 0, best.index));
+    parts = applyTypos(parts, ctx.stats, ctx.rng.fork('typos', ctx.isRegen ? 1 : 0, best.index), {
+      maxParts: Math.min(MAX_PARTS, ctx.plan.parts + 1),
+    });
     step('typos', parts.map((p) => p.text));
   }
   return { ok: true, parts, mentionIds: m.mentionIds };

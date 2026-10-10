@@ -3,6 +3,8 @@
  * Step 13 (SPEC §14, flag `typos.enabled`, default off): w.p. rates.selfCorrection × 2, one AZERTY adjacent-key
  * typo in a word of ≥ 4 letters; half the time it is followed by a `*mot` correction part. The whole message is
  * never resent (the b4d1674 typo resent the full text after a prefix).
+ * The correction part must fit the parts the claim reserved (`maxParts`, the Director sends at most plan.parts + 1,
+ * §8.6): when it would not, there is no typo at all (an extra part would push the claim's last part out).
  */
 
 /** @typedef {import('../types').Part} Part */
@@ -23,10 +25,13 @@ const neighbours = (c) => /** @type {Record<string, string>} */ (AZERTY)[c.toLow
  * @param {Part[]} parts
  * @param {PersonStats} stats
  * @param {Rng} rng
+ * @param {{ maxParts?: number }} [o]  parts the message may have in all (a correction part included)
  * @returns {Part[]}
  */
-function applyTypos(parts, stats, rng) {
+function applyTypos(parts, stats, rng, o = {}) {
   if (rng.fork('fire').u() >= Math.min(1, (stats.rates.selfCorrection ?? 0) * 2)) return parts;
+  const correct = rng.fork('correct').u() < 0.5;
+  if (correct && parts.length + 1 > (o.maxParts ?? Infinity)) return parts;
 
   /** @type {{ part: number, start: number, word: string }[]} */
   const words = [];
@@ -53,7 +58,7 @@ function applyTypos(parts, stats, rng) {
   const text = target.text.slice(0, pick.start) + bad + target.text.slice(pick.start + pick.word.length);
   /** @type {Part[]} */
   const out = parts.map((p, i) => (i === pick.part ? { ...p, text } : p));
-  if (rng.fork('correct').u() < 0.5) {
+  if (correct) {
     out.splice(pick.part + 1, 0, { text: `*${pick.word}`, mentionIds: [], replyTo: null, typingMs: 0, gapMs: 0 });
   }
   return out;

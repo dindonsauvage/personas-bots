@@ -22,8 +22,7 @@ const { foldText } = require('../core/normalize');
 const { muteScope } = require('../store/repos');
 const { explain, formatExplain } = require('../obs/trace');
 const { nullLogger } = require('../obs/log');
-const { DEFAULT_REGISTRY } = require('../modes');
-const { resolveModeA8 } = require('../core/director');
+const { DEFAULT_REGISTRY, resolveMode } = require('../modes');
 
 /** @typedef {import('../types').Logger} Logger */
 /** @typedef {import('../types').Clock} Clock */
@@ -430,7 +429,7 @@ function createAdmin({ config, store, people, clock, log = nullLogger, reply, ll
     const twin = people.twinOf(personaId);
     const parts = [twin ? `${personaId} (bot de ${people.displayName(twin.personId)})` : personaId];
     parts.push(p.enabled ? 'activé' : 'désactivé');
-    parts.push(`mode ${resolveModeA8(name, personaId, modeCfg, readModeOverrides(store, now), { now, channelId }).id}`);
+    parts.push(`mode ${resolveMode(name, personaId, modeCfg, readModeOverrides(store, now), { now, channelId }).id}`);
     const muted = store?.mutes.isMuted({ personaId, channelId }, clock.now()) ?? null;
     if (muted) parts.push(`muet ici jusqu'à ${when(muted.until)}`);
     if (g.dryRun) parts.push('dryRun');

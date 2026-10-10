@@ -1,0 +1,585 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * Teacher-forced generation (SPEC §22.1 "--compose teacher", §22.2; AMENDMENTS A9.7): every eval case of
+ * data/eval/cases/<personaId>.jsonl (pipeline step 12) is composed by its persona from the REAL prefix, with the
+ * EVAL index (train split only), and the (context ids, real reply, generated reply, plan, scores, cost) triples go
+ * to data/eval/runs/<name>/triples.jsonl, with run.json (parameters, counts, cost).
+ *
+ *   node eval/generate.js --name <run> [--split test|dev] [--per-persona N] [--personas all|a,b] [--llm live|cache|stub]
+ *        [--config <v2 config>] [--set a.b=value]... [--seed 42] [--oracle-plan] [--concurrency 3] [--data <dir>] [--fresh]
+ *
+ * `--set` overrides one key of the run's config (value read as JSON, else a string; the key must exist; the result is
+ * validated again): the config-level ablations of §22.2 on `--split dev`, e.g. shots `retrieval.situational=0` (and
+ * `retrieval.lowDataSituational`), anchors `retrieval.anchors=0`, `generation.n=1`, penalties
+ * `generation.presencePenalty=0`, the reply model `llm.routes.reply.model="…"`. They are recorded in run.json; a run
+ * folder made with other parameters (split, seed, oracle plan, config file, overrides: params.json) is not resumed
+ * (use --fresh or another name).
+ *
+ * A dedicated runner rather than `sim/run.js --mode shadow --compose teacher`: shadow replays the whole window through
+ * the Director (and, live, moderates every human burst of it), while a case needs only its prefix. The composition is
+ * the SAME as shadow's teacher step and as live: Director-equivalent compose deps, real composer (persona/composer.js:
+ * retrieval → prompt → persona call → post pipeline → safety), sampled plan (persona/planner.js; `--oracle-plan`: the
+ * real reply's bucket and part count), twin AWAY. Only the composing persona's human is replayed as the persona
+ * ("Prénom (toi)", teacher-forced); everyone else stays the human they were — shadow relabels every persona human
+ * as a bot, which would tell the model it is talking to bots.
+ *
+ * LLM: `stub` (no key, no network: tests, plumbing), `cache` (record/replay cache read-only: a miss is an error,
+ * never a network call), `live` (Mistral, cache read-write, so a rerun is a cache hit; `random_seed` fixed per case).
+ * The config defaults to data/config-pipeline.json (A1-bis: a higher dailyUsd). The key comes from MISTRAL_API_KEY,
+ * else the v1 `mistralApiKey` of data/config.json, read by code and never printed.
+ *
+ * Resumable: a case already in triples.jsonl with a result other than `error` is kept (`--fresh` starts over), as long
+ * as the run parameters are the same (params.json).
+ * Console and logs: counts, ids and costs only.
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const { ChannelTranscript } = require('../src/core/transcript');
+const { People } = require('../src/core/people');
+const { buildScene, isSpeech } = require('../src/core/scene');
+const { analyze, anchorOf } = require('../src/core/addressing');
+const { makeRng, hash32 } = require('../src/core/rng');
+const { frDuration } = require('../src/core/render');
+const { channelKindOf, compileChannelKinds } = require('../src/core/channelKinds');
+const { resolveMode } = require('../src/modes');
+const { LlmClient } = require('../src/llm/client');
+const { createStubProvider } = require('../src/llm/providers/stub');
+const { PersonaRuntime } = require('../src/persona/persona');
+const { compose } = require('../src/persona/composer');
+const { samplePlan } = require('../src/persona/planner');
+const { createLogger } = require('../src/obs/log');
+const { countWords, bucketOf } = require('../src/post/text');
+const { rowToTurn, TURN_COLUMNS } = require('../scripts/pipeline/lib/corpus');
+const { readJsonl, readJsonIfExists } = require('../scripts/pipeline/lib/common');
+const { channelKindSource, assertNetworkAllowed } = require('../scripts/pipeline/persona/shared');
+const { casesFile } = require('../scripts/pipeline/12-evalsets');
+const { GlobalConfigSchema } = require('../src/data/schemas');
+const { simSecrets } = require('../sim/engine');
+const { openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig } = require('../sim/corpus');
+const {
+  DEFAULT_DATA_DIR, runDirOf, writeJsonl, appendJsonl, writeJsonFile, parseCli, runCli, replyLine, round,
+} = require('./common');
+
+/** @typedef {import('../src/types').Turn} Turn */
+/** @typedef {import('../src/types').Claim} Claim */
+/** @typedef {import('../src/types').EvalCase} EvalCase */
+/** @typedef {import('../src/types').GlobalConfig} GlobalConfig */
+/** @typedef {import('../src/types').PersonaConfig} PersonaConfig */
+/** @typedef {import('../src/types').Logger} Logger */
+/** @typedef {import('./common').Triple} Triple */
+/** @typedef {import('../sim/corpus').SimCorpus} SimCorpus */
+
+const ENGAGED_MS = 45 * 60_000;
+const BURST_TURNS = 10;
+const ADDRESSED_W = 0.7;
+
+/**
+ * @typedef {object} GenerateArgs
+ * @property {string|null} name
+ * @property {string} data
+ * @property {'test'|'dev'} split
+ * @property {number|null} perPersona  null: every case of the split
+ * @property {string} personas
+ * @property {'live'|'cache'|'stub'} llm
+ * @property {string|null} config
+ * @property {string} seed
+ * @property {boolean} oraclePlan
+ * @property {number} concurrency
+ * @property {boolean} fresh
+ * @property {'error'|'warn'|'info'|'debug'} logLevel
+ * @property {string[]} [set]  config overrides "a.b.c=value" (ablations)
+ */
+
+/** @param {readonly string[]} argv @returns {GenerateArgs} */
+function parseArgs(argv) {
+  const a = parseCli(argv, {
+    '--name': ['name', 'string'], '--data': ['data', 'path'], '--split': ['split', 'string'], '--per-persona': ['perPersona', 'int'],
+    '--personas': ['personas', 'string'], '--llm': ['llm', 'string'], '--config': ['config', 'path'], '--seed': ['seed', 'string'],
+    '--oracle-plan': ['oraclePlan', 'flag'], '--concurrency': ['concurrency', 'int'], '--fresh': ['fresh', 'flag'],
+    '--log-level': ['logLevel', 'string'], '--set': ['set', 'list'],
+  }, /** @type {GenerateArgs} */ ({
+    name: null, data: DEFAULT_DATA_DIR, split: 'test', perPersona: null, personas: 'all', llm: 'cache', config: null, seed: '42',
+    oraclePlan: false, concurrency: 3, fresh: false, logLevel: 'warn', set: [],
+  }));
+  if (!a.name) throw new Error('--name requis (dossier data/eval/runs/<nom>)');
+  if (!['test', 'dev'].includes(a.split)) throw new Error(`--split : test ou dev (${a.split})`);
+  if (!['live', 'cache', 'stub'].includes(a.llm)) throw new Error(`--llm : live, cache ou stub (${a.llm})`);
+  if (!['error', 'warn', 'info', 'debug'].includes(a.logLevel)) throw new Error(`--log-level : ${a.logLevel}`);
+  if (a.concurrency < 1) throw new Error('--concurrency : au moins 1');
+  return a;
+}
+
+/**
+ * The run's global config: the given v2 file, else data/config-pipeline.json, else the defaults (sim settings:
+ * every channel allowed, dry run), then the `--set` overrides.
+ * @param {string|null} file @param {string} dataDir @param {readonly string[]} [sets]
+ */
+function evalConfig(file, dataDir, sets = []) {
+  const profile = path.join(dataDir, 'config-pipeline.json');
+  return applyOverrides(simGlobalConfig(file ?? (fs.existsSync(profile) ? profile : null), { dryRun: true }), sets);
+}
+
+/**
+ * Keys `--set` may change: the generation knobs of the §22.2 ablations only. Never safety, paths, modes, budget or a
+ * provider's URL (the floor holds in every run, and the API key goes to the configured host only).
+ */
+const SET_ALLOWED = Object.freeze([
+  /^retrieval\.[^.]+$/, /^generation\.[^.]+$/, /^transcript\.[^.]+$/, /^llm\.routes\.[^.]+\.(?:model|fallbackModel)$/,
+  /^llm\.providers\.[^.]+\.capabilities\.(?:n|penalties|seed)$/,
+]);
+
+/**
+ * `--set a.b.c=value` overrides (see the header): JSON value, else the raw string; the key must be an allowed one
+ * (SET_ALLOWED) and already exist (a typo is an error, not a silent no-op); the config is validated again.
+ * @param {GlobalConfig} global @param {readonly string[]} sets
+ * @returns {GlobalConfig}
+ */
+function applyOverrides(global, sets) {
+  if (!sets.length) return global;
+  /** @type {any} */
+  const raw = structuredClone(global);
+  for (const s of sets) {
+    const eq = s.indexOf('=');
+    if (eq <= 0) throw new Error(`--set : chemin=valeur attendu (${s})`);
+    const keyPath = s.slice(0, eq).trim();
+    if (!SET_ALLOWED.some((re) => re.test(keyPath))) {
+      throw new Error(`--set : ${keyPath} non modifiable (seulement retrieval.*, generation.*, transcript.*, llm.routes.<route>.model|fallbackModel, llm.providers.<p>.capabilities.n|penalties|seed)`);
+    }
+    const keys = keyPath.split('.');
+    const text = s.slice(eq + 1);
+    /** @type {unknown} */
+    let v;
+    try {
+      v = JSON.parse(text);
+    } catch {
+      v = text;
+    }
+    let o = raw;
+    for (const k of keys.slice(0, -1)) {
+      if (o === null || typeof o !== 'object' || o[k] === null || typeof o[k] !== 'object') throw new Error(`--set : clé inconnue ${keys.join('.')}`);
+      o = o[k];
+    }
+    const last = /** @type {string} */ (keys.at(-1));
+    if (!Object.prototype.hasOwnProperty.call(o, last)) throw new Error(`--set : clé inconnue ${keys.join('.')}`);
+    o[last] = v;
+  }
+  return GlobalConfigSchema.parse(raw);
+}
+
+/**
+ * The LLM gateway of a run (see the header). Every request's cost is summed in `usage`.
+ * @param {GlobalConfig} global
+ * @param {{ llm: 'live'|'cache'|'stub', dataDir: string, seed: string, log: Logger, env?: NodeJS.ProcessEnv,
+ *   stub?: Parameters<typeof createStubProvider>[0] }} o
+ */
+function makeLlm(global, o) {
+  /** @type {{ calls: number, usd: number, byPurpose: Record<string, { calls: number, usd: number }>, cacheHits: number, errors: number }} */
+  const usage = { calls: 0, usd: 0, byPurpose: {}, cacheHits: 0, errors: 0 };
+  /** @param {import('../src/llm/types').UsageRecord} rec */
+  const onUsage = (rec) => {
+    usage.calls++;
+    usage.usd += Number(rec.usd) || 0;
+    if (rec.cacheHit) usage.cacheHits++;
+    if (rec.status !== 'ok' && rec.status !== 'cache') usage.errors++;
+    const k = String(rec.purpose ?? 'autre');
+    const b = usage.byPurpose[k] ?? (usage.byPurpose[k] = { calls: 0, usd: 0 });
+    b.calls++;
+    b.usd += Number(rec.usd) || 0;
+  };
+  const rng = makeRng(`${o.seed}|llm`);
+  const log = o.log.child({ scope: 'llm' });
+  if (o.llm === 'stub') {
+    /** @type {Record<string, any>} */
+    const providers = {};
+    for (const name of Object.keys(global.llm.providers)) providers[name] = createStubProvider({ name, ...o.stub });
+    const g = global.llm;
+    // the stub has no quota: no rate limit (route, model, global)
+    const routes = /** @type {any} */ (Object.fromEntries(Object.entries(g.routes).map(([k, r]) => [k, r ? { ...r, rps: null } : r])));
+    const cfg = { ...g, cache: /** @type {const} */ ('off'), rps: 1000, routes, modelRps: {} };
+    return { llm: new LlmClient({ cfg, log, rng, providers, cache: null, timeZone: global.timeZone, onUsage }), usage, providers };
+  }
+  if (o.llm === 'live') assertNetworkAllowed('eval/generate --llm live');
+  const llm = new LlmClient({
+    cfg: { ...global.llm, cache: o.llm === 'live' ? 'rw' : 'ro' }, log, rng, secrets: simSecrets(global, o.dataDir, o.env ?? process.env),
+    cachePath: path.join(o.dataDir, global.paths.llmCache), timeZone: global.timeZone, onUsage,
+  });
+  return { llm, usage, providers: null };
+}
+
+/**
+ * The persona's world: People where only this persona has a bot user id (its human's: teacher forcing), its runtime
+ * with the eval index, and the relabelling of its human's turns.
+ * @param {{ personaId: string, personId: string, userIds: string[] }} p
+ * @param {{ personaId: string, personId: string, userIds: string[] }[]} all
+ * @param {any} peopleFile
+ * @param {SimCorpus} corpus
+ * @param {GlobalConfig} global
+ * @param {ReturnType<typeof createDataLoader>} loader
+ * @param {Logger} log
+ */
+async function personaWorld(p, all, peopleFile, corpus, global, loader, log) {
+  const cfgs = simPersonaConfigs(all, 'eval').map((c) => (c.id === p.personaId ? c : { ...c, discord: { ...c.discord, botUserId: null } }));
+  const people = People.load(peopleFile, cfgs);
+  corpus.rememberNames(people);
+  const cfg = /** @type {PersonaConfig} */ (cfgs.find((c) => c.id === p.personaId));
+  const runtime = await PersonaRuntime.load(cfg, loader, people, {
+    log: log.child({ scope: 'persona' }), retrieval: global.retrieval,
+    paths: { globalStats: global.paths.globalStats, denylist: global.paths.denylist },
+  });
+  return { p, cfg, people, runtime, relabel: makeRelabel([p]), userIds: new Set(p.userIds) };
+}
+
+/** @param {string} dataDir */
+const createDataLoader = (dataDir) => require('../src/main').createDataLoader(dataDir);
+
+/**
+ * Custom emojis of the guild as the live cache would hold them (name → id), from the corpus (most used id per name).
+ * @param {SimCorpus} corpus
+ * @returns {Map<string, { id: string, animated: boolean }>}
+ */
+function corpusEmojis(corpus) {
+  /** @type {Map<string, { id: string, animated: boolean }>} */
+  const out = new Map();
+  try {
+    for (const r of corpus.db.all('SELECT name, emoji_id, animated FROM custom_emojis ORDER BY name, n DESC')) {
+      if (!out.has(String(r.name))) out.set(String(r.name), { id: String(r.emoji_id), animated: Number(r.animated) === 1 });
+    }
+  } catch {
+    // older corpus without the table: no custom emoji resolves (they are dropped, as live with an empty cache)
+  }
+  return out;
+}
+
+/**
+ * @param {SimCorpus} corpus @param {readonly string[]} ids
+ * @returns {Turn[]} ascending seq
+ */
+function turnsById(corpus, ids) {
+  if (!ids.length) return [];
+  const rows = /** @type {Record<string, any>[]} */ (corpus.db.all(`SELECT ${TURN_COLUMNS} FROM messages m WHERE m.id IN (${ids.map(() => '?').join(',')})`, ...ids));
+  return rows.map((r) => toTurn(corpus, r)).sort((a, b) => a.seq - b.seq);
+}
+
+/** @param {SimCorpus} corpus @param {Record<string, any>} r */
+function toTurn(corpus, r) {
+  return rowToTurn(r, { guildId: corpus.guildId, parentId: corpus.channels.get(String(r.channel_id))?.parentId ?? null });
+}
+
+/**
+ * Composes one case. Never throws: a failure is an `error` triple (its reason is an error name, no text).
+ * @param {EvalCase} kase
+ * @param {Awaited<ReturnType<typeof personaWorld>>} world
+ * @param {{ corpus: SimCorpus, global: GlobalConfig, llm: any, seed: string, oraclePlan: boolean, guildEmojis: Map<string, any>,
+ *   kinds: ReturnType<typeof compileChannelKinds>, log: Logger }} env
+ * @returns {Promise<Triple>}
+ */
+async function composeCase(kase, world, env) {
+  const { corpus, global, log } = env;
+  const { p, people, runtime, relabel } = world;
+  const t0 = Date.now();
+  /** @type {Triple} */
+  const base = {
+    caseId: kase.caseId, personaId: kase.personaId, personId: p.personId, split: kase.split, channelId: kase.channelId,
+    convId: kase.convId, ts: 0, ctxType: kase.ctxType, wasAddressed: kase.wasAddressed, bucket: kase.bucket,
+    contextIds: [...kase.contextMsgIds], anchorId: null, cond: null, real: [...kase.realReply],
+    generated: { kind: 'skip', reason: 'non composé' }, plan: null, scores: null, cost: null,
+  };
+  try {
+    const ctxTurns = turnsById(corpus, kase.contextMsgIds);
+    if (ctxTurns.length === 0) return { ...base, generated: { kind: 'skip', reason: 'contexte introuvable' } };
+    const lastCtx = ctxTurns[ctxTurns.length - 1];
+    const firstRow = corpus.db.get(`SELECT ${TURN_COLUMNS} FROM messages m WHERE m.channel_id = ? AND m.seq > ? ORDER BY m.seq LIMIT 1`,
+      kase.channelId, lastCtx.seq);
+    const first = firstRow ? toTurn(corpus, /** @type {Record<string, any>} */ (firstRow)) : null;
+    if (!first || first.author.personId !== p.personId) return { ...base, generated: { kind: 'skip', reason: 'réponse réelle introuvable' } };
+    const now = first.ts;
+    base.ts = now;
+
+    // the transcript as the persona would hold it: the real prefix, its human's turns as its own (teacher forcing)
+    const ch = corpus.channels.get(kase.channelId);
+    const tr = new ChannelTranscript({ channelId: kase.channelId, cfg: global.transcript });
+    tr.load(ctxTurns.map(relabel));
+    const missing = [...new Set([...ctxTurns, first].map((t) => t.replyTo?.id).filter((id) => id && !tr.has(/** @type {string} */ (id))))];
+    for (const t of turnsById(corpus, /** @type {string[]} */ (missing))) tr.addAnchor(relabel(t));
+
+    // the burst P answers: the speech turns since P's previous one (≤ 10), as sim/shadow.js teacherCompose
+    const before = tr.turns().filter((t) => isSpeech(t) && !t.deleted);
+    let k = before.length;
+    while (k > 0 && before[k - 1].author.personaId !== p.personaId && before.length - k < BURST_TURNS) k--;
+    const turns = before.slice(k).filter((t) => t.author.personaId !== p.personaId);
+    if (!turns.length) return { ...base, generated: { kind: 'skip', reason: 'pas de contexte' } };
+    const last = turns[turns.length - 1];
+    const burst = { channelId: kase.channelId, authorId: last.author.id, turns, startTs: turns[0].ts, endTs: last.ts };
+    const scene = buildScene(burst, tr);
+    const A = analyze(burst, tr, people, () => 'AWAY', scene, { personaIds: [p.personaId] });
+    const ctxType = kase.ctxType;
+    const late = ctxType === 'late';
+    const anchorId = late && first.replyTo?.id && tr.get(first.replyTo.id) ? first.replyTo.id : anchorOf(A, p.personaId);
+    const anchor = anchorId ? tr.get(anchorId) ?? null : null;
+    const w = A.bots[p.personaId]?.w ?? 0;
+    const lastPost = Number(corpus.db.get(`SELECT max(ts) AS t FROM messages WHERE author_id IN (${[...world.userIds].map(() => '?').join(',')}) AND ts < ?`,
+      ...world.userIds, now)?.t ?? NaN);
+    const cond = w >= ADDRESSED_W ? 'addressed' : Number.isFinite(lastPost) && now - lastPost <= ENGAGED_MS ? 'engaged' : 'cold';
+    const channel = { id: kase.channelId, name: ch?.name ?? null, isThread: ch?.isThread ?? false };
+    const mode = resolveMode(channel.name, p.personaId, { modes: global.modes, personas: [world.cfg] }, [], { now, channelId: kase.channelId });
+
+    // plan (Director.planFor), sampled; --oracle-plan: the real reply's length bucket and parts
+    const rng = makeRng(env.seed);
+    const lateMs = late && anchor ? Math.max(0, now - anchor.ts) : undefined;
+    let plan = samplePlan(runtime.stats, {
+      ctxType, scene, twin: 'AWAY', mode, scales: world.cfg.scales,
+      anchorLabel: anchor ? people.authorLabel(anchor.author, p.personaId) : undefined, whoIsTwin: false,
+      firstName: people.displayName(p.personId), modeCtx: { personaId: p.personaId, twin: 'AWAY', ctxType, scene },
+      ...(lateMs !== undefined ? { lateMs, durationText: frDuration(lateMs) } : {}),
+    }, rng.fork('plan', kase.caseId));
+    plan = { ...plan, twin: 'AWAY' };
+    if (env.oraclePlan) {
+      const words = kase.realReply.reduce((s, l) => s + countWords(l), 0);
+      plan = { ...plan, bucket: bucketOf(words), parts: /** @type {1|2|3|4} */ (Math.min(4, Math.max(1, kase.realReply.length))) };
+    }
+
+    /** @type {Claim} */
+    const claim = {
+      id: `e${hash32(kase.caseId).toString(36)}`, personaId: p.personaId, channelId: kase.channelId, kind: late ? 'late' : 'reply',
+      anchorId, createdSeq: tr.version, composeSeq: tr.version, createdAt: now, cond, L: Math.max(0, now - last.ts), sendAt: now,
+      genStartAt: now, plan, state: 'composing', regen: 0, forceReply: false, reason: null, parts: [], sentIds: [],
+      traceId: `eval-${kase.caseId}`,
+    };
+    const r = await compose(claim, {
+      persona: runtime, llm: env.llm, people, config: global, transcript: tr,
+      channel: { id: kase.channelId, name: channel.name, kind: channelKindOf(channel, env.kinds) },
+      rng: rng.fork('compose', claim.id, 0), rootRng: rng, maxPersonaCalls: 2, clock: { now: () => now }, mode,
+      modeCtx: { channelId: kase.channelId, now, twin: 'AWAY', kind: claim.kind, cond }, memory: null, twinState: 'AWAY',
+      twin: { lastPostTs: null }, reactClass: scene.reactClass, guildEmojis: env.guildEmojis,
+      seed: hash32(`${env.seed}|${kase.caseId}`) % 2_147_483_647, excludeConvIds: [kase.convId], log,
+    });
+    /** @type {Triple['generated']} */
+    let generated;
+    if (r.kind === 'speak') {
+      const lines = r.parts.map((x) => replyLine(x.text, people)).filter(Boolean);
+      generated = lines.length ? { kind: 'speak', lines } : { kind: 'silence', reason: 'vide-apres-normalisation' };
+    } else if (r.kind === 'react') {
+      generated = { kind: 'react', emoji: r.emoji };
+    } else {
+      generated = { kind: 'silence', reason: r.reason };
+    }
+    const m = r.meta;
+    return {
+      ...base,
+      anchorId,
+      cond,
+      generated,
+      plan: {
+        ctxType: plan.ctxType, bucket: plan.bucket, parts: plan.parts, laugh: plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
+        oracle: env.oraclePlan,
+      },
+      scores: {
+        candidateScore: r.kind === 'speak' ? round(r.candidateScore) : null, regenerated: m.regenerated,
+        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, candidates: pm.candidates.map((c) => ({ kind: c.kind, reject: c.reject, S: round(c.S) })) })),
+        prompt: m.prompt ? { tokens: m.prompt.tokens, shots: m.prompt.shotIds.length, dropped: m.prompt.dropped } : null,
+        params: m.params,
+      },
+      cost: { usd: round(m.usd, 6) ?? 0, calls: m.calls, model: m.model, fallback: m.fallback, cacheHit: m.cacheHit, ms: Date.now() - t0 },
+    };
+  } catch (e) {
+    log.warn('cas en échec', { case: kase.caseId, error: e instanceof Error ? e.name : 'erreur' });
+    return { ...base, generated: { kind: 'error', reason: e instanceof Error ? e.name : 'erreur' } };
+  }
+}
+
+/**
+ * @typedef {object} RunSession  one generate() call that composed cases
+ * @property {string|null} at
+ * @property {string} llm  live | cache | stub
+ * @property {number|null} composed
+ * @property {number|null} requests
+ * @property {number|null} usd
+ * @property {number|null} cacheHits
+ * @property {number|null} durationMs
+ */
+
+/**
+ * The sessions of an existing run.json (one built before sessions were recorded counts as one session).
+ * @param {any} prev
+ * @returns {RunSession[]}
+ */
+function runSessions(prev) {
+  if (!prev) return [];
+  if (Array.isArray(prev.sessions)) return [...prev.sessions];
+  return [{
+    at: prev.createdAt ?? null, llm: String(prev.llm ?? '?'), composed: prev.counts?.cases ?? null, requests: prev.cost?.requestsThisRun ?? null,
+    usd: prev.cost?.usdThisRun ?? null, cacheHits: prev.cost?.cacheHitsThisRun ?? null, durationMs: prev.durationMs ?? null,
+  }];
+}
+
+/**
+ * Cases of a run: per persona (in order), the first `perPersona` cases of the split (step 12 orders them so that any
+ * prefix is a stratified sample).
+ * @param {string} dataDir @param {readonly string[]} personaIds @param {'test'|'dev'} split @param {number|null} perPersona
+ * @returns {EvalCase[]}
+ */
+function loadCases(dataDir, personaIds, split, perPersona) {
+  /** @type {EvalCase[]} */
+  const out = [];
+  for (const p of personaIds) {
+    const all = /** @type {EvalCase[]} */ (readJsonl(casesFile(dataDir, p))).filter((c) => c.split === split);
+    out.push(...(perPersona === null ? all : all.slice(0, perPersona)));
+  }
+  return out;
+}
+
+/**
+ * Runs the generation; returns the run folder and its run.json.
+ * @param {GenerateArgs} a
+ * @param {{ out?: (line: string) => void, env?: NodeJS.ProcessEnv, stub?: Parameters<typeof createStubProvider>[0] }} [o]
+ */
+async function generate(a, o = {}) {
+  const out = o.out ?? (() => {});
+  const dataDir = a.data;
+  const runData = loadRunData(dataDir);
+  const personas = selectPersonas(runData.peopleFile, a.personas);
+  const overrides = [...(a.set ?? [])];
+  const global = evalConfig(a.config, dataDir, overrides);
+  const log = createLogger({ level: a.logLevel, sink: (line) => process.stderr.write(`${line}\n`) });
+  const dir = runDirOf(dataDir, /** @type {string} */ (a.name));
+  fs.mkdirSync(dir, { recursive: true });
+  const triplesFile = path.join(dir, 'triples.jsonl');
+  const partial = path.join(dir, 'triples.partial.jsonl');
+  const paramsFile = path.join(dir, 'params.json');
+  const runFile = path.join(dir, 'run.json');
+  const params = { split: a.split, seed: a.seed, oraclePlan: a.oraclePlan, config: a.config, overrides };
+  if (a.fresh) for (const f of [triplesFile, partial, paramsFile, runFile]) fs.rmSync(f, { force: true });
+  const prevRun = readJsonIfExists(runFile);
+  const startedAt = new Date().toISOString();
+  const before = readJsonIfExists(paramsFile);
+  if (before && JSON.stringify(before) !== JSON.stringify(params)) {
+    throw new Error(`${path.basename(dir)} : run fait avec d'autres paramètres (${JSON.stringify(before)}) : --fresh ou un autre --name`);
+  }
+  writeJsonFile(paramsFile, params);
+
+  const cases = loadCases(dataDir, personas.map((p) => p.personaId), a.split, a.perPersona);
+  if (!cases.length) throw new Error(`aucun cas ${a.split} : lancez l'étape 12 du pipeline (npm run pipeline -- --only 12)`);
+  /** @type {Map<string, Triple>} */
+  const done = new Map();
+  for (const f of [triplesFile, partial]) {
+    for (const t of /** @type {Triple[]} */ (readJsonl(f))) if (t.generated?.kind !== 'error') done.set(t.caseId, t);
+  }
+  const todo = cases.filter((c) => !done.has(c.caseId));
+  out(`génération : ${cases.length} cas (${personas.length} personas, split ${a.split}), ${cases.length - todo.length} déjà faits, LLM ${a.llm}`);
+
+  const { llm, usage } = makeLlm(global, { llm: a.llm, dataDir, seed: a.seed, log, env: o.env, stub: o.stub });
+  /** @type {SimCorpus} */
+  let corpus;
+  try {
+    corpus = openSimCorpus(dataDir);
+  } catch (e) {
+    llm.close();
+    throw e;
+  }
+  /** @type {Map<string, Awaited<ReturnType<typeof personaWorld>>>} */
+  const worlds = new Map();
+  const t0 = Date.now();
+  try {
+    const loader = createDataLoader(dataDir);
+    const env = {
+      corpus, global, llm, seed: a.seed, oraclePlan: a.oraclePlan, guildEmojis: corpusEmojis(corpus),
+      kinds: compileChannelKinds(channelKindSource(dataDir).rules), log,
+    };
+    /** @param {string} personaId */
+    const worldOf = async (personaId) => {
+      let w = worlds.get(personaId);
+      if (!w) {
+        const p = /** @type {{ personaId: string, personId: string, userIds: string[] }} */ (personas.find((x) => x.personaId === personaId));
+        w = await personaWorld(p, personas, runData.peopleFile, corpus, global, loader, log);
+        worlds.set(personaId, w);
+      }
+      return w;
+    };
+    // personas load one by one (shared files are read once per loader), then the cases run `concurrency` at a time
+    for (const id of new Set(todo.map((c) => c.personaId))) await worldOf(id);
+    let next = 0;
+    let finished = 0;
+    const worker = async () => {
+      while (next < todo.length) {
+        const kase = todo[next++];
+        const t = await composeCase(kase, await worldOf(kase.personaId), env);
+        done.set(kase.caseId, t);
+        appendJsonl(partial, t);
+        finished++;
+        if (finished % 25 === 0 || finished === todo.length) {
+          out(`génération : ${finished}/${todo.length} (${round(usage.usd, 4)} $, ${Math.round((Date.now() - t0) / 1000)} s)`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(a.concurrency, Math.max(1, todo.length)) }, worker));
+  } finally {
+    for (const w of worlds.values()) w.runtime.close();
+    llm.close();
+    corpus.close();
+  }
+
+  const triples = cases.map((c) => done.get(c.caseId)).filter((t) => t !== undefined);
+  writeJsonl(triplesFile, triples);
+  fs.rmSync(partial, { force: true });
+  /** @type {Record<string, number>} */
+  const kinds = {};
+  for (const t of triples) kinds[t.generated.kind] = (kinds[t.generated.kind] ?? 0) + 1;
+  /** @type {Record<string, number>} */
+  const models = {};
+  for (const t of triples) if (t.cost?.model) models[t.cost.model] = (models[t.cost.model] ?? 0) + 1;
+  // every call that composed cases is a session: a resumed or replayed run keeps the live session's provenance and cost
+  const sessions = runSessions(prevRun);
+  if (todo.length) {
+    sessions.push({
+      at: startedAt, llm: a.llm, composed: todo.length, requests: usage.calls, usd: round(usage.usd, 6), cacheHits: usage.cacheHits,
+      durationMs: Date.now() - t0,
+    });
+  }
+  const modes = [...new Set(sessions.map((s) => s.llm))];
+  const run = {
+    version: 1,
+    kind: 'teacher-forced',
+    name: path.basename(dir),
+    createdAt: prevRun?.createdAt ?? startedAt,
+    updatedAt: new Date().toISOString(),
+    split: a.split,
+    perPersona: a.perPersona,
+    personas: personas.map((p) => ({ id: p.personaId, personId: p.personId, cases: triples.filter((t) => t.personaId === p.personaId).length })),
+    llm: modes.length ? modes.join('+') : a.llm,
+    seed: a.seed,
+    oraclePlan: a.oraclePlan,
+    overrides,
+    index: 'eval',
+    routes: { reply: global.llm.routes.reply, replyAddressed: global.llm.routes.replyAddressed },
+    models,
+    counts: { cases: triples.length, ...kinds },
+    cost: {
+      usdChat: round(triples.reduce((s, t) => s + (t.cost?.usd ?? 0), 0), 6),
+      usdAllSessions: round(sessions.reduce((s, x) => s + (Number(x.usd) || 0), 0), 6),
+      requestsAllSessions: sessions.reduce((s, x) => s + (Number(x.requests) || 0), 0),
+      usdThisRun: round(usage.usd, 6),
+      requestsThisRun: usage.calls,
+      cacheHitsThisRun: usage.cacheHits,
+      byPurpose: Object.fromEntries(Object.entries(usage.byPurpose).map(([k, v]) => [k, { calls: v.calls, usd: round(v.usd, 6) }])),
+    },
+    sessions,
+    durationMs: Date.now() - t0,
+  };
+  writeJsonFile(runFile, run);
+  out(`génération terminée : ${dir} — ${JSON.stringify(run.counts)}, ${run.cost.usdThisRun} $`);
+  return { dir, run };
+}
+
+/** @param {readonly string[]} argv */
+async function main(argv) {
+  const a = parseArgs(argv);
+  await generate(a, { out: (l) => process.stdout.write(`${l}\n`) });
+  return 0;
+}
+
+module.exports = {
+  parseArgs, generate, composeCase, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis, turnsById, main,
+};
+
+runCli(module, main);

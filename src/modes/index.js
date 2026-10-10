@@ -7,8 +7,8 @@
  * thresholds or prompt-section orders; runtime clamps (`hazardMult`, `timingMult`) bound what the engine takes from
  * a hook. The safety layer re-runs after `postprocess` (composer) and is never configurable by a mode.
  *
- * Resolution order (first that applies wins), as listed in §18: `modes.byChannel` (channel-name regex → id), then the
- * persona's `mode`, then a `pb mode <id> [ttl]` admin override, then `modes.default` (`realistic`).
+ * Resolution order (first that applies wins, AMENDMENTS A8.1): a `pb mode <id> [ttl]` admin override, then
+ * `modes.byChannel` (channel-name regex → id), then the persona's `mode`, then `modes.default` (`realistic`).
  * Pure: no I/O.
  */
 const realistic = require('./realistic');
@@ -125,14 +125,19 @@ function overrideFor(overrides, channelName, personaId, now, channelId) {
 }
 
 /**
- * Mode id for a channel and persona (§18 order), or the default. Does not check that the id is registered.
+ * Mode id for a channel and persona (A8.1 order: admin override > byChannel > persona mode > default). Does not check
+ * that the configured ids are registered; with `registry`, an override naming a mode that is not registered is
+ * ignored (resolution goes on with the next source).
  * @param {string|null} channelName
  * @param {PersonaId} personaId
  * @param {ModeConfig} cfg
  * @param {readonly ModeOverride[]} [overrides]
- * @param {{ now?: number, channelId?: string|null }} [o]
+ * @param {{ now?: number, channelId?: string|null, registry?: ModeRegistry|null }} [o]
  */
-function resolveModeId(channelName, personaId, cfg, overrides = [], { now = 0, channelId = null } = {}) {
+function resolveModeId(channelName, personaId, cfg, overrides = [], { now = 0, channelId = null, registry = null } = {}) {
+  const usable = registry ? overrides.filter((x) => x && registry.has(x.mode)) : overrides;
+  const forced = overrideFor(usable, channelName, personaId, now, channelId);
+  if (forced) return forced;
   const byChannel = cfg.modes?.byChannel ?? {};
   if (channelName) {
     for (const [pattern, id] of Object.entries(byChannel)) {
@@ -141,15 +146,16 @@ function resolveModeId(channelName, personaId, cfg, overrides = [], { now = 0, c
   }
   const own = cfg.personas?.find((p) => p.id === personaId)?.mode;
   if (own) return own;
-  return overrideFor(overrides, channelName, personaId, now, channelId) ?? cfg.modes?.default ?? realistic.id;
+  return cfg.modes?.default ?? realistic.id;
 }
 
 /** @type {WeakSet<object>} */
 const warnedUnknown = new WeakSet();
 
 /**
- * SPEC §4 resolveMode(channelName, personaId, cfg, overrides) → Mode. An id that is not registered (an expired admin
- * typo, a mode removed from the code) falls back to `realistic` with one warning per logger.
+ * SPEC §4 resolveMode(channelName, personaId, cfg, overrides) → Mode, in the A8.1 order. An admin override naming a
+ * mode that is not registered is ignored (the next source applies); a configured id that is not registered (a mode
+ * removed from the code) falls back to `realistic` with one warning per logger.
  * @param {string|null} channelName
  * @param {PersonaId} personaId
  * @param {ModeConfig} cfg
@@ -159,7 +165,7 @@ const warnedUnknown = new WeakSet();
  */
 function resolveMode(channelName, personaId, cfg, overrides = [], o = {}) {
   const registry = o.registry ?? DEFAULT_REGISTRY;
-  const id = resolveModeId(channelName, personaId, cfg, overrides, o);
+  const id = resolveModeId(channelName, personaId, cfg, overrides, { now: o.now, channelId: o.channelId, registry });
   const mode = registry.get(id);
   if (mode) return mode;
   if (o.log && !warnedUnknown.has(o.log)) {

@@ -175,7 +175,9 @@ test('decide: attention, bot share, ping-pong, mode clamp, scales and chattiness
   /** @param {Parameters<typeof k.tick>[1]} over */
   const h = (over) => /** @type {number} */ (k.tick([open], over).trace.cands?.tiers.h);
   const near = (/** @type {number} */ a, /** @type {number} */ b) => assert.ok(Math.abs(a - b) < 2e-4, `${a} ≠ ${b}`);
-  near(h({ presence: { twinState: () => 'AWAY', engaged: () => false, status: () => 'online', spokeInOtherChannelWithin: () => true } }), base * 0.3);
+  const elsewhere = { twinState: () => /** @type {const} */ ('AWAY'), engaged: () => false, status: () => /** @type {const} */ ('online'), spokeInOtherChannelWithin: () => true };
+  near(h({ presence: elsewhere }), base); // A9.1: attention.factor defaults to 1
+  near(h({ presence: elsewhere, cfg: { ...k.global.turnTaking, attention: { otherChannelMin: 5, factor: 0.3 } } }), base * 0.3);
   near(h({ channelState: { botShare: 0.8, humansPresent: true } }), base * 0.3);
   near(h({ channelState: { botShare: 0.8, humansPresent: false } }), base);
   near(h({ mode: () => ({ id: 'test', adjustHazard: () => 100 }) }), base * 4);

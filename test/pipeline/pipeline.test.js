@@ -19,6 +19,8 @@ writeData(dataDir, exp.ids);
 const lines = [];
 const sink = (/** @type {string} */ line) => lines.push(line);
 const args = ['--export', exp.jsonDir, '--data', dataDir];
+/** Steps 00–05 only: the later steps (WP8, WP9, WP16) have their own tests and some reach the network. */
+const STEPS = discoverSteps().filter((s) => s.id <= '05');
 
 /** @param {string} rel */
 const readJson = (rel) => JSON.parse(fs.readFileSync(path.join(dataDir, rel), 'utf8'));
@@ -35,7 +37,7 @@ function query(sql, ...params) {
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 test('pipeline 00 → 05 runs on the synthetic export', async () => {
-  const res = await main(args, { sink });
+  const res = await main(args, { sink, steps: STEPS });
   assert.deepEqual(res.ran, ['00', '01', '02', '03', '04', '05']);
   for (const step of res.ran) assert.ok(fs.existsSync(path.join(dataDir, '.manifests', `${step}.json`)), step);
 });
@@ -171,9 +173,9 @@ test('05: every person has schema-valid stats, plus _global.json', () => {
 test('idempotent: a second run skips every step; a forced run gives the same files', async () => {
   const before = ['identity/people.json', 'eval/split.json', 'stats/camille.json', 'stats/_global.json']
     .map((f) => fs.readFileSync(path.join(dataDir, f), 'utf8'));
-  const again = await main(args, { sink });
+  const again = await main(args, { sink, steps: STEPS });
   assert.deepEqual(again.skipped, ['00', '01', '02', '03', '04', '05']);
-  const forced = await main([...args, '--from', '01'], { sink });
+  const forced = await main([...args, '--from', '01'], { sink, steps: STEPS });
   assert.deepEqual(forced.ran, ['01', '02', '03', '04', '05']);
   const after = ['identity/people.json', 'eval/split.json', 'stats/camille.json', 'stats/_global.json']
     .map((f) => fs.readFileSync(path.join(dataDir, f), 'utf8'));
@@ -191,20 +193,20 @@ const unsplit = () => query("SELECT (SELECT count(*) FROM bursts WHERE split IS 
 test('a step re-run alone that rewrites the corpus makes the later steps run again', async () => {
   assert.equal(unsplit(), 0);
   // 03 drops and rewrites convs and bursts (and their split): 04 must run again although its own inputs are the same
-  await main([...args, '--only', '03'], { sink });
-  const after03 = await main(args, { sink });
+  await main([...args, '--only', '03'], { sink, steps: STEPS });
+  const after03 = await main(args, { sink, steps: STEPS });
   assert.ok(after03.ran.includes('04'), `ran ${after03.ran.join(',')}`);
   assert.equal(unsplit(), 0);
   // 01 rebuilds the corpus from scratch: 02, 03 and 04 must run again
-  await main([...args, '--only', '01'], { sink });
-  const after01 = await main(args, { sink });
+  await main([...args, '--only', '01'], { sink, steps: STEPS });
+  const after01 = await main(args, { sink, steps: STEPS });
   for (const s of ['02', '03', '04']) assert.ok(after01.ran.includes(s), `ran ${after01.ran.join(',')}`);
   assert.equal(unsplit(), 0);
   assert.ok(query('SELECT count(*) AS n FROM messages WHERE exclude_reason IS NOT NULL')[0].n > 0, 'step 02 columns are back');
 });
 
 test('a step that fails half-way leaves no manifest: the next run does it again', async () => {
-  const steps = discoverSteps().map((s) => (s.id !== '03' ? s : {
+  const steps = STEPS.map((s) => (s.id !== '03' ? s : {
     ...s,
     run: async (/** @type {any} */ ctx, /** @type {any} */ fp) => {
       ctx.log.info('arrêt simulé');
@@ -216,7 +218,7 @@ test('a step that fails half-way leaves no manifest: the next run does it again'
   }));
   await assert.rejects(main([...args, '--only', '03'], { sink, steps }), /panne simulée/);
   assert.equal(fs.existsSync(path.join(dataDir, '.manifests', '03.json')), false);
-  const res = await main(args, { sink });
+  const res = await main(args, { sink, steps: STEPS });
   assert.ok(res.ran.includes('03') && res.ran.includes('04'), `ran ${res.ran.join(',')}`);
   assert.ok(query('SELECT count(*) AS n FROM bursts')[0].n > 500);
   assert.equal(unsplit(), 0);
@@ -256,7 +258,7 @@ test('a human edit of people.json is never overwritten silently', async () => {
   const file = path.join(dataDir, 'identity', 'people.json');
   const edited = fs.readFileSync(file, 'utf8').replace('"Sam"', '"Samuel"');
   fs.writeFileSync(file, edited);
-  await main([...args, '--only', '02'], { sink });
+  await main([...args, '--only', '02'], { sink, steps: STEPS });
   assert.equal(fs.readFileSync(file, 'utf8'), edited);
   assert.ok(fs.existsSync(path.join(dataDir, 'identity', 'people.proposed.json')));
 });

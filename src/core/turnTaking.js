@@ -10,7 +10,9 @@
  * hazards) → the fastest latency wins; a second speaker only as a rare crossed message (§8.4).
  *
  * The model file (data/models/turntaking.json) is fitted by pipeline step 10 (WP9). Until it exists, `loadModel(null)`
- * returns FALLBACK_MODEL, a hand-set prior documented below; it is replaced as soon as the file is there.
+ * returns FALLBACK_MODEL, a hand-set prior documented below; it is replaced as soon as the file is there. The file's
+ * per-person recalibration (A9.3, fitted on the last weeks of train) is applied here, to every hazard the Director
+ * computes (hazardOf / logitOf; rawLogitOf is the model before it).
  */
 const { buildScene, isSpeech } = require('./scene');
 const { analyze, anchorOf } = require('./addressing');
@@ -93,6 +95,7 @@ const FALLBACK_MODEL = Object.freeze({
  * @property {Record<PersonId, { b: number, delta: { addr: number, aff: number, engaged: number } }>} persons
  * @property {number} defaultB
  * @property {string} inputHash
+ * @property {Record<PersonId, { a: number, s: number }>} recal  A9.3 per-person recalibration (empty: none)
  */
 
 const IDX = Object.freeze({
@@ -124,9 +127,14 @@ function prepareModel(json, { log = nullLogger } = {}) {
   /** @type {string[]} */
   const missing = FEATURE_NAMES.filter((n) => !m.features.includes(n));
   if (unknown.length || missing.length) log.warn('modèle de tour de parole : colonnes inattendues', { unknown, missing });
+  /** @type {Record<PersonId, { a: number, s: number }>} */
+  const recal = {};
+  for (const [p, r] of Object.entries(m.recalibration?.persons ?? {})) {
+    if (Number.isFinite(r.a) && Number.isFinite(r.s)) recal[p] = { a: r.a, s: r.s };
+  }
   return {
     fallback: m.trainedOn.inputHash === FALLBACK_MODEL.trainedOn.inputHash,
-    w, mean, sd, persons: m.persons, defaultB: m.defaultPerson.b, inputHash: m.trainedOn.inputHash,
+    w, mean, sd, persons: m.persons, defaultB: m.defaultPerson.b, inputHash: m.trainedOn.inputHash, recal,
   };
 }
 
@@ -146,12 +154,13 @@ function loadModel(json, { log = nullLogger } = {}) {
 }
 
 /**
- * §8.3 logit h = b_P + Σ_k w_k x̃_k + Σ_{k∈{addr,aff,engaged}} δ_{P,k} x̃_k.
+ * §8.3 logit h = b_P + Σ_k w_k x̃_k + Σ_{k∈{addr,aff,engaged}} δ_{P,k} x̃_k, before the A9.3 recalibration (what step
+ * 10 fits).
  * @param {HazardModel} model
  * @param {PersonId|null} personId
  * @param {ArrayLike<number>} x  FEATURE_NAMES order
  */
-function logitOf(model, personId, x) {
+function rawLogitOf(model, personId, x) {
   const person = personId !== null && Object.hasOwn(model.persons, personId) ? model.persons[personId] : null;
   /** @param {number} i */
   const z = (i) => ((Number.isFinite(x[i]) ? x[i] : 0) - model.mean[i]) / model.sd[i];
@@ -161,10 +170,22 @@ function logitOf(model, personId, x) {
   return s;
 }
 
+/**
+ * The live logit: rawLogitOf with the person's A9.3 recalibration applied (a + s · raw), fitted by step 10 on the last
+ * weeks of train; a person without one (or defaultPerson) keeps the raw logit.
+ * @param {HazardModel} model @param {PersonId|null} personId @param {ArrayLike<number>} x
+ */
+function logitOf(model, personId, x) {
+  const raw = rawLogitOf(model, personId, x);
+  const r = personId !== null && model.recal && Object.hasOwn(model.recal, personId) ? model.recal[personId] : null;
+  return r ? r.a + r.s * raw : raw;
+}
+
 /** @param {number} v */
 const sigmoid = (v) => 1 / (1 + Math.exp(-v));
 
 /**
+ * The hazard the Director uses (recalibration included).
  * @param {HazardModel} model @param {PersonId|null} personId @param {ArrayLike<number>} x
  */
 function hazardOf(model, personId, x) {
@@ -607,6 +628,7 @@ module.exports = {
   scaleToChainCap,
   loadModel,
   prepareModel,
+  rawLogitOf,
   logitOf,
   hazardOf,
   fallbackPlan,

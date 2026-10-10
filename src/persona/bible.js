@@ -29,7 +29,8 @@ const { estimateTokens } = require('../core/render');
 /** @typedef {Bible['lore'][number]} LoreEntry */
 
 /** §10.2 limits. */
-const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 4, relationTokens: 50 });
+/** relationTokens 90 (A9.6): a relation is written in ≤ 60 words (dossier BUDGETS.relation), ≈ 90 tokens. */
+const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 4, relationTokens: 90 });
 
 /** Folded heading → section key. */
 const SECTION_KEYS = /** @type {const} */ ({
@@ -258,7 +259,7 @@ function clipTokens(s, maxTokens) {
 /**
  * @typedef {object} BibleSelection
  * @property {Opinion[]} opinions  ≤ 4, by keyword hits
- * @property {{ personId: PersonId, text: string }[]} relations  ≤ 6, in `peopleInWindow` order, ≤ 50 tokens each
+ * @property {{ personId: PersonId, text: string }[]} relations  ≤ 6, in `peopleInWindow` order, ≤ LIMITS.relationTokens (90) tokens each
  * @property {LoreEntry[]} lore  ≤ 4, keyword match required, entries about the people present first
  */
 
@@ -298,4 +299,4 @@ function selectBible(bible, { peopleInWindow, windowFolded }) {
   return { opinions, relations, lore };
 }
 
-module.exports = { parseBible, selectBible, parseFrontmatter, keywordHits, clipTokens, LIMITS };
+module.exports = { parseBible, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS };

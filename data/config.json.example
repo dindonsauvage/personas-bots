@@ -174,7 +174,7 @@
     "engagedMin": 45,
     "settle": {
       "minMs": 2500,
-      "maxMs": 12000,
+      "maxMs": 6000,
       "defaultMs": 6000,
       "hardCapMs": 30000,
       "typingExtendMs": 10000,
@@ -209,7 +209,7 @@
     },
     "attention": {
       "otherChannelMin": 5,
-      "factor": 0.3
+      "factor": 1
     },
     "lateAnswer": {
       "enabled": true,

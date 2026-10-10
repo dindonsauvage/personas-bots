@@ -27,7 +27,8 @@
     "/(?<!\\btu\\s)\\b(?:t'?\\s*es|tu es|vous etes|espece d'?\\s*|sale|sales|gros|grosse|bande d'?\\s*|quel|quelle)\\s*handicape(?:e|s|es)?\\b/",
     "/\\bhandicape(?:e|s|es)?\\s+mentale?s?\\b/",
     "/(?<!\\btu\\s)\\b(?:t'?\\s*es|tu es|espece de|sale|gros|grosse)\\s+schizos?\\b/",
-    "/\\b(?:you|ur|youre|you'?re|u|such a|fucking|fkin|fking)\\s+retards?\\b/"
+    "/\\b(?:you|ur|youre|you'?re|u|such a|fucking|fkin|fking)\\s+retards?\\b/",
+    "/(?<![a-z])ch[iy]ng\\s*-?\\s*ch[aeo]ng/"
   ],
   "groups": [
     "juif", "juive", "feuj", "arabe", "rebeu", "reubeu", "beur", "beurette", "maghrébin", "maghrébine",

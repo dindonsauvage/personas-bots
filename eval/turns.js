@@ -5,10 +5,13 @@
  *
  *   node eval/turns.js --run <dir> [--data <dir>] [--json]
  *       metrics of a sim run (sim/run.js shadow or closed), written to <dir>/turns.json:
- *       shadow: per-persona AUC / Brier / ECE of the live decision h ("speaks within H"), volume ratio, latency KS
- *       per condition (per tick, and `latencyUncond`: realized bot latency vs the step-05 latency reference read from
- *       the corpus of --data), multi-responder rate vs real, settle accuracy;
- *       closed: chain length distribution, cap hits and violations, bot share, cancels by reason, [rien] rate.
+ *       shadow: per-persona AUC / Brier / ECE of the live decision h ("speaks within H"), also month by month, volume
+ *       (Σh/Σy per persona, A9.5; and the simulated/real messages per hour), latency KS per condition (per tick, and
+ *       `latencyUncond`: realized bot latency vs the step-05 latency reference read from the corpus of --data),
+ *       multi-responder rate vs real, settle accuracy and interruption rates (A9.5);
+ *       closed: chain length distribution, cap hits and violations (posted messages, A9.5; plan time), bot share,
+ *       cancels by reason, [rien] rate, bot messages vs the real persona humans of the same conversations (A9.5).
+ *       `gates` holds the A9.5 definitions, `gatesOriginal` the §22.3 ones as first written (for information).
  *   node eval/turns.js --addressing [--split dev] [--data <dir>] [--out <file>] [--max-convs N]
  *       precision of the addressing rules on the corpus (A8.2: gate = precision at w ≥ 0.7 ≥ 0.75 on the dev split),
  *       per signal, with the "previous speaker" baseline, against two gold labels:
@@ -38,12 +41,24 @@ const H_MS = 300_000;
 const BURST_GAP_MS = 60_000;
 /** Turns of history loaded before a conversation (the rules look at ≤ 100 turns before a burst). */
 const HISTORY_TURNS = 120;
-/** A8.2 gate. */
+/** A8.2 gate (kept for information since A9.5). */
 const ADDRESSING_GATE = Object.freeze({ minW: 0.7, precision: 0.75 });
+/**
+ * A9.5 addressing gate, on G2p of the dev split: the precision of the inferred signals (a vocative name with a cue,
+ * 0.7, and continuity, 0.6: what the rules read from the text, not a mention or a reply) ≥ the previous-speaker
+ * baseline + 5 points; the explicit signals (mention, reply) are reported alongside.
+ */
+const ADDRESSING_GATE_A95 = Object.freeze({ gold: 'g2p', inferredMinW: 0.6, margin: 0.05 });
 /** G2p: a target is present when he spoke in the channel at most this long before the burst (twin HERE, §8.7). */
 const PRESENT_MS = 20 * 60_000;
-/** Signals reported by A8.2 (name = vocative 0.7; reference = name 0.3, informational). */
-const SIGNALS = /** @type {const} */ (['mention', 'reply', 'botAlias', 'name', 'reference', 'continuity']);
+/**
+ * Signals reported by A8.2 / A9.5: name = vocative with a cue (0.7), bareName = bare vocative (0.5, A9.4), reference =
+ * name 0.3 (informational).
+ */
+const SIGNALS = /** @type {const} */ (['mention', 'reply', 'botAlias', 'name', 'bareName', 'reference', 'continuity']);
+/** A9.5: signals inferred from the text vs explicit ones. */
+const INFERRED = new Set(['name', 'continuity']);
+const EXPLICIT = new Set(['mention', 'reply']);
 
 // ───────────────────────────── small statistics ─────────────────────────────
 
@@ -277,8 +292,15 @@ function responders(turns, burst) {
 const emptySignals = () => Object.fromEntries(SIGNALS.map((s) => [s, { n: 0, hit: 0 }]));
 
 /**
+ * The signal of one target: name 0.7 → `name`, a bare vocative (0.5, A9.4) → `bareName`, name 0.3 → `reference`.
+ * @param {{ w: number, why: string }} e
+ */
+const signalOf = (e) => (e.why === 'name' ? (e.w >= 0.7 ? 'name' : e.w >= 0.45 ? 'bareName' : 'reference') : e.why);
+
+/**
  * Accumulates the predictions of one addressing result against a gold set.
- * @param {{ signals: Record<string, SignalCount>, gate: SignalCount, any: SignalCount, top1: SignalCount }} acc
+ * @param {{ signals: Record<string, SignalCount>, gate: SignalCount, any: SignalCount, top1: SignalCount, inferred: SignalCount,
+ *   explicit: SignalCount }} acc
  * @param {Addressing} A
  * @param {Set<string>} gold
  * @param {(personId: string) => boolean} [keep]  targets taken into account (G2p: present ones)
@@ -287,12 +309,20 @@ function score(acc, A, gold, keep = () => true) {
   let best = null;
   for (const [p, e] of Object.entries(A.humans)) {
     if (!keep(p)) continue;
-    const sig = e.why === 'name' ? (e.w >= 0.7 ? 'name' : 'reference') : e.why;
+    const sig = signalOf(e);
     const hit = gold.has(p) ? 1 : 0;
     const s = acc.signals[sig];
     if (s) {
       s.n++;
       s.hit += hit;
+    }
+    if (INFERRED.has(sig) && e.w >= ADDRESSING_GATE_A95.inferredMinW) {
+      acc.inferred.n++;
+      acc.inferred.hit += hit;
+    }
+    if (EXPLICIT.has(sig)) {
+      acc.explicit.n++;
+      acc.explicit.hit += hit;
     }
     if (e.w >= 0.6) {
       acc.any.n++;
@@ -313,8 +343,11 @@ function score(acc, A, gold, keep = () => true) {
   return bots;
 }
 
-/** @returns {{ signals: Record<string, SignalCount>, gate: SignalCount, any: SignalCount, top1: SignalCount, items: number, baseline: SignalCount, botAlias: number }} */
-const emptyAcc = () => ({ signals: emptySignals(), gate: { n: 0, hit: 0 }, any: { n: 0, hit: 0 }, top1: { n: 0, hit: 0 }, items: 0, baseline: { n: 0, hit: 0 }, botAlias: 0 });
+/** @returns {{ signals: Record<string, SignalCount>, gate: SignalCount, any: SignalCount, top1: SignalCount, inferred: SignalCount, explicit: SignalCount, items: number, baseline: SignalCount, botAlias: number }} */
+const emptyAcc = () => ({
+  signals: emptySignals(), gate: { n: 0, hit: 0 }, any: { n: 0, hit: 0 }, top1: { n: 0, hit: 0 }, inferred: { n: 0, hit: 0 },
+  explicit: { n: 0, hit: 0 }, items: 0, baseline: { n: 0, hit: 0 }, botAlias: 0,
+});
 
 /**
  * Wilson 95 % interval of a proportion, or null without data.
@@ -344,6 +377,8 @@ function summarizeAcc(acc) {
     gate: { minW: ADDRESSING_GATE.minW, ...prec(acc.gate), coverage: ratio(acc.gate.n, acc.items) },
     any06: prec(acc.any),
     top1: { ...prec(acc.top1), recall: ratio(acc.top1.hit, acc.items) },
+    inferred: { minW: ADDRESSING_GATE_A95.inferredMinW, ...prec(acc.inferred), coverage: ratio(acc.inferred.n, acc.items) },
+    explicit: prec(acc.explicit),
     signals: Object.fromEntries(Object.entries(acc.signals).map(([s, c]) => [s, prec(c)])),
     previousSpeaker: { ...prec(acc.baseline), coverage: ratio(acc.baseline.n, acc.items) },
     botAliasHits: acc.botAlias,
@@ -430,6 +465,27 @@ function presentBefore(turns, first) {
 }
 
 /**
+ * A9.5 addressing gate from a measurement: inferred-signal precision on G2p ≥ the previous-speaker baseline + 5 points
+ * (null when either is not measurable); the explicit signals and the A8.2 gate are reported alongside.
+ * @param {{ g1: ReturnType<typeof summarizeAcc>, g2: ReturnType<typeof summarizeAcc>, g2p: ReturnType<typeof summarizeAcc> }} r
+ */
+function addressingGateA95(r) {
+  const g = r[ADDRESSING_GATE_A95.gold === 'g2p' ? 'g2p' : 'g2'];
+  const inferred = g.inferred.precision;
+  const baseline = g.previousSpeaker.precision;
+  const threshold = baseline === null ? null : round(baseline + ADDRESSING_GATE_A95.margin);
+  return {
+    gold: ADDRESSING_GATE_A95.gold,
+    inferred: g.inferred,
+    baseline: g.previousSpeaker,
+    threshold,
+    explicit: { all: g.explicit, mention: g.signals.mention, reply: g.signals.reply, botAliasHits: g.botAliasHits },
+    ok: inferred === null || threshold === null ? null : inferred >= threshold,
+    a82: { gold: 'g1', precision: r.g1.gate.precision, n: r.g1.gate.n, ok: r.g1.gate.precision === null ? null : r.g1.gate.precision >= ADDRESSING_GATE.precision },
+  };
+}
+
+/**
  * A8.2 measurement over the conversations of one split.
  * @param {{ dataDir?: string, split?: string, maxConvs?: number|null, onItem?: Parameters<typeof evalConversation>[5],
  *   log?: (msg: string) => void }} [o]
@@ -457,7 +513,7 @@ function addressingEval({ dataDir = path.join(REPO_ROOT, 'data'), split = 'dev',
       done++;
       if (done % 200 === 0) log(`adressage : ${done}/${convs.length} conversations`);
     }
-    return {
+    const out = {
       version: 1,
       split,
       conversations: done,
@@ -467,6 +523,7 @@ function addressingEval({ dataDir = path.join(REPO_ROOT, 'data'), split = 'dev',
       g2: summarizeAcc(acc.g2),
       g2p: summarizeAcc(acc.g2p),
     };
+    return { ...out, gateA95: addressingGateA95(out) };
   } finally {
     db.close();
   }
@@ -474,11 +531,83 @@ function addressingEval({ dataDir = path.join(REPO_ROOT, 'data'), split = 'dev',
 
 // ───────────────────────────── run metrics (§22.2) ─────────────────────────────
 
-/** §22.3 turn-taking gates. */
+/** §22.3 turn-taking gates as first written (reported for information since A9.5). */
 const TURN_GATES = Object.freeze({
   auc: 0.75, ece: 0.05, minPositives: 300, volume: [0.75, 1.25], ks: 0.2, multiResponderSlack: 0.05, settle: 0.95, chainP95: 3,
 });
+/**
+ * AMENDMENTS A9.5 redefinitions:
+ * - volume (shadow): Σh / Σy in [0.75, 1.25] for every active persona (≥ activeMinPositives positive ticks); closed runs:
+ *   bot messages vs the real persona humans of the same conversations over the same hours, within ±25 %;
+ * - settle: the bots' interruption rate (messages landing inside another author's real burst) ≤ the real persona
+ *   humans' rate;
+ * - latency: KS ≤ 0.2 against the step-05 reference (realized bot latency, `latencyUncond`);
+ * - caps: counted on the messages actually posted;
+ * - calibration unchanged (AUC ≥ 0.75, ECE ≤ 0.05, personas with ≥ 300 positives), also month by month (a persona-month
+ *   with fewer than monthMinPositives positives is reported, not judged).
+ */
+const TURN_GATES_A95 = Object.freeze({ activeMinPositives: 50, volume: [0.75, 1.25], closedVolume: [0.75, 1.25], monthMinPositives: 50 });
 const MULTI_RESPONDER_MS = 30_000;
+const MONTH_FMT = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit' });
+/** Paris month "YYYY-MM" of a UTC ms time. @param {number} ts */
+const monthOf = (ts) => MONTH_FMT.format(new Date(ts)).slice(0, 7);
+
+/**
+ * A9.5 settle measure: the share of messages that land inside another author's real burst, i.e. between two speech
+ * turns of one other author at most 60 s apart (step-03 bursts), the sender's own real turns (his teacher-forced
+ * human, for a bot) skipped. Real persona humans' messages are judged against the real stream, the bots' (dry) sends
+ * against the same stream, so both rates compare.
+ * @param {Map<string, TurnRec[]>} idx  speech turns per channel, ascending ts
+ * @param {Map<string, { ts: number, p: string }[]>} sends  bots' sends per channel
+ * @param {(ts: number) => boolean} judged  messages taken into account (window, look-ahead)
+ */
+function interruptions(idx, sends, judged) {
+  /** @type {Record<string, { bot: SignalCount, real: SignalCount }>} */
+  const byPersona = {};
+  const bot = { n: 0, hit: 0 };
+  const real = { n: 0, hit: 0 };
+  /** @param {string} p */
+  const cell = (p) => (byPersona[p] ??= { bot: { n: 0, hit: 0 }, real: { n: 0, hit: 0 } });
+  /**
+   * @param {TurnRec[]} arr @param {number} before  index of the first turn after the message (prev = before − 1 …)
+   * @param {number} from  index to look forward from @param {string} self  author key to skip
+   */
+  const inside = (arr, before, from, self) => {
+    let i = before - 1;
+    while (i >= 0 && arr[i].a === self) i--;
+    let j = from;
+    while (j < arr.length && arr[j].a === self) j++;
+    return i >= 0 && j < arr.length && arr[i].a === arr[j].a && arr[j].ts - arr[i].ts <= BURST_GAP_MS;
+  };
+  for (const [ch, arr] of idx) {
+    for (let k = 0; k < arr.length; k++) {
+      const t = arr[k];
+      if (!t.a.startsWith('tf:') || !judged(t.ts)) continue;
+      const hit = inside(arr, k, k + 1, t.a) ? 1 : 0;
+      real.n++;
+      real.hit += hit;
+      const c = cell(t.a.slice(3)).real;
+      c.n++;
+      c.hit += hit;
+    }
+    for (const s of sends.get(ch) ?? []) {
+      if (!judged(s.ts)) continue;
+      const j = after(arr, s.ts);
+      const hit = inside(arr, j, j, `tf:${s.p}`) ? 1 : 0;
+      bot.n++;
+      bot.hit += hit;
+      const c = cell(s.p).bot;
+      c.n++;
+      c.hit += hit;
+    }
+  }
+  const rate = (/** @type {SignalCount} */ c) => ({ n: c.n, inside: c.hit, rate: ratio(c.hit, c.n) });
+  return {
+    bot: rate(bot),
+    real: rate(real),
+    byPersona: Object.fromEntries(Object.entries(byPersona).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([p, c]) => [p, { bot: rate(c.bot), real: rate(c.real) }])),
+  };
+}
 
 /**
  * @typedef {{ id: string, ch: string, ts: number, a: string, sp: number, rt: string|null }} TurnRec
@@ -647,8 +776,8 @@ function shadowMetrics(run, turns, ticks, claims, reference = null) {
   const personas = (run.personas ?? []).map((/** @type {any} */ p) => String(p.id));
   const idx = speechIndex(turns);
   const inWindow = (/** @type {number} */ ts) => ts >= run.fromTs && ts < run.toTs;
-  /** @type {Record<string, { h: number[], h0: number[], y: (0|1)[], gates: Record<string, number> }>} */
-  const per = Object.fromEntries(personas.map((p) => [p, { h: [], h0: [], y: [], gates: {} }]));
+  /** @type {Record<string, { h: number[], h0: number[], y: (0|1)[], m: string[], gates: Record<string, number> }>} */
+  const per = Object.fromEntries(personas.map((p) => [p, { h: [], h0: [], y: [], m: [], gates: {} }]));
   /** @type {Record<string, number[]>} */
   const simL = { addressed: [], engaged: [], cold: [] };
   /** @type {Record<string, number[]>} */
@@ -697,6 +826,7 @@ function shadowMetrics(run, turns, ticks, claims, reference = null) {
       acc.h.push(Number(c.h));
       acc.h0.push(Number(c.h0));
       acc.y.push(posted !== undefined ? 1 : 0);
+      acc.m.push(monthOf(end));
       const cond = c.w >= 0.7 ? 'addressed' : c.e ? 'engaged' : 'cold';
       if (posted !== undefined) realL[cond].push(posted - end);
       if (c.f && typeof c.L === 'number' && c.c) simL[c.c]?.push(c.L);
@@ -789,19 +919,75 @@ function shadowMetrics(run, turns, ticks, claims, reference = null) {
   // §22.3 gates (personas with enough positives)
   const big = personas.filter((p) => byPersona[p].nPos >= TURN_GATES.minPositives);
   const g = TURN_GATES;
-  const gates = {
-    calibration: {
-      personas: big,
-      ok: big.length ? big.every((p) => (byPersona[p].auc ?? 0) >= g.auc && (byPersona[p].ece ?? 1) <= g.ece) : null,
-    },
+  const G = TURN_GATES_A95;
+  const calOk = big.length ? big.every((p) => (byPersona[p].auc ?? 0) >= g.auc && (byPersona[p].ece ?? 1) <= g.ece) : null;
+  const multiOk = multiResponder.sim.multiRate === null || multiResponder.real.multiRate === null ? null
+    : multiResponder.sim.multiRate <= multiResponder.real.multiRate + g.multiResponderSlack;
+  const latencyUncondOk = latencyUncond === null ? null : Object.values(latencyUncond).every((l) => l.ks === null || l.ks <= g.ks);
+  const gatesOriginal = {
+    calibration: { personas: big, ok: calOk },
     volume: volume.ratio === null ? null : volume.ratio >= g.volume[0] && volume.ratio <= g.volume[1],
     latency: Object.values(latency).every((l) => l.ks === null || l.ks <= g.ks),
-    latencyUncond: latencyUncond === null ? null : Object.values(latencyUncond).every((l) => l.ks === null || l.ks <= g.ks),
-    multiResponder: multiResponder.sim.multiRate === null || multiResponder.real.multiRate === null ? null
-      : multiResponder.sim.multiRate <= multiResponder.real.multiRate + g.multiResponderSlack,
+    multiResponder: multiOk,
     settle: settle.accuracy === null ? null : settle.accuracy >= g.settle,
   };
-  return { hours: round(hours, 2), pooled, byPersona, volume, latency, ...(latencyUncond ? { latencyUncond } : {}), multiResponder, settle, gates };
+
+  // A9.5 volume: Σh / Σy per active persona (calibration in the large of the live decision)
+  /** @type {Record<string, { sumH: number|null, sumY: number, ratio: number|null, active: boolean }>} */
+  const volByPersona = {};
+  for (const p of personas) {
+    const acc = per[p];
+    const sumH = acc.h.reduce((s, x) => s + x, 0);
+    const sumY = byPersona[p].nPos;
+    volByPersona[p] = { sumH: round(sumH), sumY, ratio: sumY ? round(sumH / sumY) : null, active: sumY >= G.activeMinPositives };
+  }
+  const active = personas.filter((p) => volByPersona[p].active);
+  const volumeA95 = {
+    activeMinPositives: G.activeMinPositives, band: G.volume, active, byPersona: volByPersona,
+    ok: active.length ? active.every((p) => { const r = volByPersona[p].ratio; return r !== null && r >= G.volume[0] && r <= G.volume[1]; }) : null,
+  };
+
+  // calibration month by month (same personas)
+  const months = [...new Set(personas.flatMap((p) => per[p].m))].sort();
+  /** @type {Record<string, Record<string, { n: number, nPos: number, auc: number|null, ece: number|null, meanH: number|null, rate: number|null, ok: boolean|null }>>} */
+  const monthly = {};
+  for (const p of big) {
+    const acc = per[p];
+    monthly[p] = {};
+    for (const mo of months) {
+      const ix = acc.m.map((x, i) => (x === mo ? i : -1)).filter((i) => i >= 0);
+      const h = ix.map((i) => acc.h[i]);
+      const y = ix.map((i) => acc.y[i]);
+      const nPos = y.filter((v) => v).length;
+      const a = round(auc(h, y) ?? NaN);
+      const e = round(ece(h, y) ?? NaN);
+      monthly[p][mo] = {
+        n: ix.length, nPos, auc: a, ece: e, meanH: ix.length ? round(h.reduce((s, x) => s + x, 0) / ix.length) : null,
+        rate: ratio(nPos, ix.length),
+        ok: nPos < G.monthMinPositives ? null : (a ?? 0) >= g.auc && (e ?? 1) <= g.ece,
+      };
+    }
+  }
+  const judgedMonths = Object.values(monthly).flatMap((m) => Object.values(m)).filter((c) => c.ok !== null);
+  const calibrationMonthly = {
+    personas: big, months, monthMinPositives: G.monthMinPositives, byPersona: monthly,
+    ok: judgedMonths.length ? judgedMonths.every((c) => c.ok) : null,
+  };
+
+  // A9.5 settle: interruption rates (bots' sends vs real persona humans), messages with their whole 60 s look-ahead
+  const interruption = interruptions(idx, sends, (ts) => inWindow(ts) && ts + BURST_GAP_MS <= run.toTs);
+  const gates = {
+    calibration: { personas: big, ok: calOk },
+    calibrationMonthly: calibrationMonthly.ok,
+    volume: volumeA95.ok,
+    latency: latencyUncondOk,
+    multiResponder: multiOk,
+    settle: interruption.bot.rate === null || interruption.real.rate === null ? null : interruption.bot.rate <= interruption.real.rate,
+  };
+  return {
+    hours: round(hours, 2), pooled, byPersona, volume, volumeA95, latency, ...(latencyUncond ? { latencyUncond } : {}), multiResponder,
+    settle, interruption, calibrationMonthly, gates, gatesOriginal,
+  };
 }
 
 /** Bot author key of a recorded turn (sim/corpus.js authorKey). @param {string} a */
@@ -844,9 +1030,12 @@ function depthIndex(ticks, claims) {
  *   than maxBotMsgsWithoutHuman bot messages without a human turn whatever planned them (C6 hard cap, outcome level:
  *   `botMsgsSent`, e.g. a claim planned below the cap whose parts carry the episode over it), more messages per rolling
  *   hour than the persona or channel cap (§8.6).
+ * - `volume` (A9.5, with a reference): the bot messages of the run vs the real persona humans' messages of the same
+ *   conversation over the same hours (after the prefix).
  * @param {any} run @param {TurnRec[]} turns @param {TickRec[]} ticks @param {ClaimRec[]} claims
+ * @param {{ realPersonaMsgs: number }|null} [reference]  loadClosedReferences
  */
-function closedMetrics(run, turns, ticks, claims) {
+function closedMetrics(run, turns, ticks, claims, reference = null) {
   const start = run.startTs ?? -Infinity;
   const all = [...turns].sort((x, y) => x.ts - y.ts);
   const speech = all.filter((t) => t.sp && t.ts > start);
@@ -943,7 +1132,10 @@ function closedMetrics(run, turns, ticks, claims) {
   }
   const reasons = {};
   for (const t of ticks) /** @type {any} */ (reasons)[t.reason.startsWith('winner') ? 'winner' : t.reason] = (/** @type {any} */ (reasons)[t.reason.startsWith('winner') ? 'winner' : t.reason] ?? 0) + 1;
+  const end = run.endTs ?? Infinity;
+  const volume = reference ? { bot: botTs.filter((t) => t.ts <= end).length, real: reference.realPersonaMsgs, hours: run.hours ?? null } : null;
   return {
+    ...(volume ? { volume } : {}),
     chains, consecutive, botMsgs: botTs.length, speech: speech.length, botShare: ratio(botTs.length, speech.length),
     maxBotMsgsWithoutHuman: maxBotMsgs, maxPersonaPerHour: personaHour, maxChannelPerHour: channelHour, violations,
     capHits: { chainCap: /** @type {any} */ (reasons)['chain-cap'] ?? 0, humanIdle: /** @type {any} */ (reasons)['human-idle'] ?? 0,
@@ -978,22 +1170,68 @@ function aggregateClosed(list) {
   };
   const violations = sumMap((m) => m.violations);
   const runsWithViolation = list.filter((m) => Object.values(m.violations).some((v) => v > 0)).length;
+  // A9.5 caps on the messages actually posted; the plan-time checks (WP11's first definition) stay reported
+  const runsWithPostedViolation = list.filter((m) => m.violations.botMsgsSent + m.violations.personaPerHour + m.violations.channelPerHour > 0).length;
+  const runsWithPlanViolation = list.filter((m) => m.violations.chain + m.violations.botMsgs + m.violations.personaPerHour + m.violations.channelPerHour > 0).length;
   const bot = list.reduce((s, m) => s + m.botMsgs, 0);
   const speech = list.reduce((s, m) => s + m.speech, 0);
   const composed = list.reduce((s, m) => s + m.composed, 0);
   const p95 = quantile(chains, 0.95);
+  // A9.5 closed volume: bot messages vs the real persona humans of the same conversations, same hours
+  const withRef = list.filter((m) => m.volume);
+  const volBot = withRef.reduce((s, m) => s + /** @type {{ bot: number }} */ (m.volume).bot, 0);
+  const volReal = withRef.reduce((s, m) => s + /** @type {{ real: number }} */ (m.volume).real, 0);
+  const hours = withRef.reduce((s, m) => s + (/** @type {{ hours: number|null }} */ (m.volume).hours ?? 0), 0);
+  const volRatio = volReal ? round(volBot / volReal) : null;
+  const volume = withRef.length ? {
+    runs: withRef.length, bot: volBot, real: volReal, hours,
+    botPerHour: hours ? round(volBot / hours) : null, realPerHour: hours ? round(volReal / hours) : null, ratio: volRatio,
+    runsWithoutRealPersona: withRef.filter((m) => /** @type {{ real: number }} */ (m.volume).real === 0).length,
+  } : null;
+  const B = TURN_GATES_A95.closedVolume;
+  const chainP95 = p95 === null ? null : p95 <= TURN_GATES.chainP95;
   return {
     runs: list.length,
     chainLength: { n: chains.length, distribution: dist, p95, max: max(chains) },
     consecutiveBotBursts: { n: consecutive.length, distribution: distribution(consecutive), p95: quantile(consecutive, 0.95), max: max(consecutive) },
     capHits: sumMap((m) => m.capHits),
-    violations, runsWithViolation,
+    violations, runsWithViolation, runsWithPostedViolation, runsWithPlanViolation,
     botShare: ratio(bot, speech),
     maxBotMsgsWithoutHuman: max(list.map((m) => m.maxBotMsgsWithoutHuman)),
     cancels: sumMap((m) => m.cancels), failures: sumMap((m) => m.failures),
     rienRate: ratio(list.reduce((s, m) => s + m.rien, 0), composed),
-    gates: { capViolations: runsWithViolation === 0, chainP95: p95 === null ? null : p95 <= TURN_GATES.chainP95 },
+    ...(volume ? { volume } : {}),
+    gates: {
+      capViolations: runsWithPostedViolation === 0,
+      chainP95,
+      volume: volRatio === null ? null : volRatio >= B[0] && volRatio <= B[1],
+    },
+    gatesOriginal: { capViolations: runsWithPlanViolation === 0, chainP95 },
   };
+}
+
+/**
+ * A9.5 closed-run volume reference: per run, the real persona humans' speech messages of the run's conversation after
+ * the prefix (startTs, endTs], from the corpus of `dataDir` (null without a corpus). Counts only.
+ * @param {string} dataDir @param {any[]} runs  run.json contents
+ * @returns {({ realPersonaMsgs: number }|null)[]|null}
+ */
+function loadClosedReferences(dataDir, runs) {
+  const file = path.join(dataDir, 'corpus', 'corpus.sqlite');
+  if (!fs.existsSync(file)) return null;
+  const db = openCorpus(file, { readOnly: true });
+  try {
+    return runs.map((run) => {
+      const persons = /** @type {string[]} */ ((run.personas ?? []).map((/** @type {any} */ p) => String(p.personId ?? '')).filter(Boolean));
+      if (run.convId === undefined || run.startTs === undefined || run.endTs === undefined || !persons.length) return null;
+      const r = db.get(`SELECT count(*) AS n FROM messages WHERE conv_id = ? AND author_kind = 'human' AND is_command = 0
+          AND burst_id IS NOT NULL AND person_id IN (${persons.map(() => '?').join(', ')}) AND ts > ? AND ts <= ?`,
+      Number(run.convId), ...persons, Number(run.startTs), Number(run.endTs));
+      return { realPersonaMsgs: Number(r?.n ?? 0) };
+    });
+  } finally {
+    db.close();
+  }
 }
 
 /** @param {string} dir */
@@ -1018,10 +1256,9 @@ function runMetrics(dir, { dataDir = null } = {}) {
   const multi = path.join(dir, 'runs.json');
   if (fs.existsSync(multi)) {
     const { runs } = JSON.parse(fs.readFileSync(multi, 'utf8'));
-    const list = runs.map((/** @type {any} */ r) => {
-      const x = readRun(path.join(dir, r.dir));
-      return closedMetrics(x.run, x.turns, x.ticks, x.claims);
-    });
+    const all = runs.map((/** @type {any} */ r) => readRun(path.join(dir, r.dir)));
+    const refs = dataDir ? loadClosedReferences(dataDir, all.map((/** @type {any} */ x) => x.run)) : null;
+    const list = all.map((/** @type {any} */ x, /** @type {number} */ i) => closedMetrics(x.run, x.turns, x.ticks, x.claims, refs?.[i] ?? null));
     return { version: 1, mode: 'closed', closed: aggregateClosed(list) };
   }
   const x = readRun(dir);
@@ -1029,7 +1266,8 @@ function runMetrics(dir, { dataDir = null } = {}) {
     const reference = dataDir ? loadLatencyReference(dataDir, x.run) : null;
     return { version: 1, mode: 'shadow', from: x.run.from, to: x.run.to, model: x.run.model, shadow: shadowMetrics(x.run, x.turns, x.ticks, x.claims, reference) };
   }
-  return { version: 1, mode: 'closed', closed: aggregateClosed([closedMetrics(x.run, x.turns, x.ticks, x.claims)]) };
+  const refs = dataDir ? loadClosedReferences(dataDir, [x.run]) : null;
+  return { version: 1, mode: 'closed', closed: aggregateClosed([closedMetrics(x.run, x.turns, x.ticks, x.claims, refs?.[0] ?? null)]) };
 }
 
 /** @param {any} r */
@@ -1051,11 +1289,22 @@ function formatRunMetrics(r) {
       for (const [c, l] of Object.entries(s.latencyUncond)) {
         lines.push(`  latence réalisée vs référence (étape 05) ${c.padEnd(9)} : KS ${f(l.ks)} (n sim ${l.nSim}, réel ${l.nReal}; médianes ${f(l.medianSimMs)} / ${f(l.medianRealMs)} ms; p10 ${f(l.p10SimMs)} / ${f(l.p10RealMs)} ms)`);
       }
-      lines.push(`  latence réalisée vs référence KS ≤ ${TURN_GATES.ks} → ${g(s.gates.latencyUncond)}`);
+      lines.push(`  latence réalisée vs référence KS ≤ ${TURN_GATES.ks} → ${g(s.gates.latency)}`);
     }
     lines.push(`  multi-répondants (≥ 2 en 30 s) : sim ${f(s.multiResponder.sim.multiRate)} vs réel ${f(s.multiResponder.real.multiRate)} → ${g(s.gates.multiResponder)}`);
-    lines.push(`  settle : ${f(s.settle.accuracy)} (${s.settle.insideRealBurst}/${s.settle.ticks} ticks dans une vraie rafale) → ${g(s.gates.settle)}`);
-    lines.push(`  calibration (personas ≥ ${TURN_GATES.minPositives} positifs : ${s.gates.calibration.personas.length}) → ${g(s.gates.calibration.ok)} ; latence KS ≤ ${TURN_GATES.ks} → ${g(s.gates.latency)}`);
+    lines.push(`  settle (d'origine) : ${f(s.settle.accuracy)} (${s.settle.insideRealBurst}/${s.settle.ticks} ticks dans une vraie rafale) → ${g(s.gatesOriginal.settle)}`);
+    lines.push(`  interruptions (A9.5) : bots ${f(s.interruption.bot.rate)} (${s.interruption.bot.inside}/${s.interruption.bot.n}) vs vrais humains des personas ${f(s.interruption.real.rate)} (${s.interruption.real.inside}/${s.interruption.real.n}) → ${g(s.gates.settle)}`);
+    for (const [p, v] of Object.entries(s.volumeA95.byPersona)) {
+      lines.push(`  Σh/Σy ${p.padEnd(12)} ${f(v.sumH)} / ${v.sumY} = ${f(v.ratio)}${v.active ? '' : ' (inactive)'}`);
+    }
+    lines.push(`  volume A9.5 (Σh/Σy dans [${TURN_GATES_A95.volume.join(', ')}] pour les personas actives : ${s.volumeA95.active.join(', ') || '-'}) → ${g(s.gates.volume)} ; volume d'origine → ${g(s.gatesOriginal.volume)}`);
+    lines.push(`  calibration (personas ≥ ${TURN_GATES.minPositives} positifs : ${s.gates.calibration.personas.join(', ') || '-'}) → ${g(s.gates.calibration.ok)} ; mois par mois → ${g(s.gates.calibrationMonthly)}`);
+    for (const [p, ms] of Object.entries(s.calibrationMonthly.byPersona)) {
+      for (const [mo, c] of Object.entries(/** @type {Record<string, any>} */ (ms))) {
+        lines.push(`    ${p} ${mo} : n=${c.n} pos=${c.nPos} AUC ${f(c.auc)} ECE ${f(c.ece)} (h moyen ${f(c.meanH)}, taux ${f(c.rate)}) → ${g(c.ok)}`);
+      }
+    }
+    lines.push(`  latence A9.5 (réalisée vs référence étape 05) → ${g(s.gates.latency)} ; latence par tick (d'origine) → ${g(s.gatesOriginal.latency)}`);
     return lines.join('\n');
   }
   const c = r.closed;
@@ -1063,8 +1312,9 @@ function formatRunMetrics(r) {
     `closed : ${c.runs} run(s)`,
     `  chaînes (profondeur bot→bot) : n=${c.chainLength.n}, p95 ${f(c.chainLength.p95)}, max ${c.chainLength.max}, distribution ${JSON.stringify(c.chainLength.distribution)} → p95 ≤ ${TURN_GATES.chainP95} ${g(c.gates.chainP95)}`,
     `  rafales de bots d'affilée : p95 ${f(c.consecutiveBotBursts?.p95)}, max ${c.consecutiveBotBursts?.max ?? '-'}, distribution ${JSON.stringify(c.consecutiveBotBursts?.distribution ?? {})}`,
-    `  violations de plafond : ${JSON.stringify(c.violations)} (${c.runsWithViolation} run(s)) → ${g(c.gates.capViolations)}`,
+    `  violations de plafond : ${JSON.stringify(c.violations)} ; messages postés (A9.5) : ${c.runsWithPostedViolation} run(s) → ${g(c.gates.capViolations)} ; au moment du plan (d'origine) : ${c.runsWithPlanViolation} run(s) → ${g(c.gatesOriginal.capViolations)}`,
     `  plafonds atteints : ${JSON.stringify(c.capHits)} ; bots sans humain max ${c.maxBotMsgsWithoutHuman}`,
+    c.volume ? `  volume A9.5 : ${c.volume.bot} messages de bots vs ${c.volume.real} des vrais humains des personas (mêmes conversations, ${f(c.volume.hours)} h) = ×${f(c.volume.ratio)} → ${g(c.gates.volume)}` : '  volume A9.5 : pas de référence (--data sans corpus)',
     `  part des bots ${f(c.botShare)} ; [rien] ${f(c.rienRate)}`,
     `  annulations : ${JSON.stringify(c.cancels)} ; échecs : ${JSON.stringify(c.failures)}`,
   ].join('\n');
@@ -1116,18 +1366,21 @@ function formatAddressing(r) {
     const lines = [`${title} : ${g.items} cas`];
     lines.push(`  règles w ≥ ${g.gate.minW} : précision ${p(g.gate)}, couverture ${g.gate.coverage ?? '-'}`);
     lines.push(`  règles w ≥ 0.6 : précision ${p(g.any06)} ; top-1 rappel ${g.top1.recall ?? '-'}`);
+    lines.push(`  signaux déduits (nom 0.7 + continuité) : précision ${p(g.inferred)}, couverture ${g.inferred.coverage ?? '-'} ; explicites (mention, réponse) : ${p(g.explicit)}`);
     for (const [s, c] of Object.entries(g.signals)) lines.push(`  signal ${s.padEnd(10)} : précision ${p(c)}`);
     lines.push(`  base « locuteur précédent » : précision ${p(g.previousSpeaker)}, couverture ${g.previousSpeaker.coverage ?? '-'}`);
     lines.push(`  alias de bot détectés : ${g.botAliasHits}`);
     return lines.join('\n');
   };
   const gate = r.g1.gate.precision;
+  const a = r.gateA95 ?? addressingGateA95(r);
   return [
-    `adressage (A8.2), split ${r.split}, ${r.conversations} conversations`,
+    `adressage (A8.2 / A9.5), split ${r.split}, ${r.conversations} conversations`,
     block(r.g1, 'G1 réponse explicite masquée'),
     block(r.g2, 'G2 qui répond (H = 300 s)'),
     block(r.g2p, `G2p qui répond, cibles présentes (≤ ${r.presentMin} min)`),
-    `porte A8.2 : précision G1 à w ≥ ${r.gate.minW} = ${gate ?? '-'} (seuil ${r.gate.precision}, n=${r.g1.gate.n}) → ${gate !== null && gate >= r.gate.precision ? 'OK' : 'NON'}`,
+    `porte A9.5 (${a.gold}) : signaux déduits ${p(a.inferred)} ≥ locuteur précédent ${a.baseline.precision ?? '-'} + ${ADDRESSING_GATE_A95.margin} = ${a.threshold ?? '-'} → ${a.ok === null ? 'n/a' : a.ok ? 'OK' : 'NON'} ; explicites : mention ${p(a.explicit.mention)}, réponse ${p(a.explicit.reply)}`,
+    `porte A8.2 (pour information) : précision G1 à w ≥ ${r.gate.minW} = ${gate ?? '-'} (seuil ${r.gate.precision}, n=${r.g1.gate.n}) → ${gate !== null && gate >= r.gate.precision ? 'OK' : 'NON'}`,
   ].join('\n');
 }
 
@@ -1150,8 +1403,8 @@ module.exports = {
   auc, brier, ece, ks, quantile, round, wilson,
   corpusPeople, listView, burstsOf, replyGold, previousSpeaker, responders, presentBefore, evalConversation, addressingEval,
   formatAddressing, shadowMetrics, closedMetrics, aggregateClosed, runMetrics, formatRunMetrics, parseArgs,
-  referenceLatencies, loadLatencyReference, realizedLatencies,
-  ADDRESSING_GATE, TURN_GATES, SIGNALS, H_MS, PRESENT_MS,
+  referenceLatencies, loadLatencyReference, realizedLatencies, interruptions, loadClosedReferences, addressingGateA95, monthOf,
+  ADDRESSING_GATE, ADDRESSING_GATE_A95, TURN_GATES, TURN_GATES_A95, SIGNALS, H_MS, PRESENT_MS,
 };
 
 if (require.main === module) {

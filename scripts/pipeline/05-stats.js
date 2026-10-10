@@ -4,7 +4,9 @@
  * and a numbers-only data/stats/_report.md. Train split and mined channels only.
  *
  * - recency: weight 0.5^(age / 540 d) before the end of the train window, or all-time (weight 1, halfLifeDays null)
- *   for a person with fewer than 500 messages in those 540 days;
+ *   for a person with fewer than 500 messages in those 540 days; the addressed / engaged / cold latency distributions
+ *   use their own half-life of 180 d (AMENDMENTS A9.2: answer speeds drift faster than style), validated on the last
+ *   train quarter (the report compares half-lives by KS against that quarter's real latencies; test is never read);
  * - shrinkage toward the server (all persons pooled): rates (k + 50μ)/(n + 50), distributions per component,
  *   quantile curves blended with weight n/(n + 30);
  * - latency rows: a burst by someone else → P's first message in that channel within H = 300 s; condition
@@ -46,8 +48,94 @@ const LATE_MAX_MS = 8 * 3_600_000;
 const LATE_MIN_MS = 5 * 60_000;
 const OVERLAP_MS = 10_000;
 const HALF_LIFE_DAYS = 540;
+/** A9.2: half-life of the latency distributions (persons with a recency window only). */
+const LATENCY_HALF_LIFE_DAYS = 180;
+/** A9.2 validation: half-lives compared on the last train quarter (null = all-time). */
+const LATENCY_HL_CANDIDATES = Object.freeze([null, 540, 365, 180, 90]);
+/** First day of the last train quarter (TRAIN_END = 2026-06-30). */
+const LAST_QUARTER_FROM = '2026-04-01';
+/** A (person, condition) cell enters the validation with at least this many latencies in the quarter. */
+const VALIDATION_MIN_ROWS = 30;
 const RECENT_MIN = 500;
 const SETTLE_MIN_BURSTS = 20;
+const LATENCY_CONDS = /** @type {const} */ (['addressed', 'engaged', 'cold']);
+
+/**
+ * Two-sample KS statistic between a weighted reference sample and an unweighted one (sup |F_ref − F_val|).
+ * @param {readonly number[]} ref @param {readonly number[]} refW @param {readonly number[]} val
+ * @returns {number|null}
+ */
+function weightedKs(ref, refW, val) {
+  if (!ref.length || !val.length) return null;
+  const order = ref.map((_, i) => i).sort((a, b) => ref[a] - ref[b]);
+  const W = refW.reduce((s, w) => s + w, 0);
+  if (!(W > 0)) return null;
+  const v = [...val].sort((a, b) => a - b);
+  let i = 0;
+  let j = 0;
+  let cw = 0;
+  let d = 0;
+  while (i < order.length || j < v.length) {
+    const x = Math.min(i < order.length ? ref[order[i]] : Infinity, j < v.length ? v[j] : Infinity);
+    while (i < order.length && ref[order[i]] <= x) cw += refW[order[i++]];
+    while (j < v.length && v[j] <= x) j++;
+    d = Math.max(d, Math.abs(cw / W - j / v.length));
+  }
+  return d;
+}
+
+/**
+ * A9.2 validation of the latency half-life: per person (with a recency window) and condition, the latencies before
+ * the last train quarter weighted 0.5^(age / HL) at the quarter's start, against the real latencies of the quarter
+ * (KS); pooled = mean KS weighted by the quarter's rows. Train rows only.
+ * @param {{ p: string, cond: string, end: number, L: number }[]} rows
+ * @param {number} qFrom  quarter start (UTC ms)
+ * @param {number} qTo  quarter end (exclusive)
+ * @returns {{ candidates: { halfLifeDays: number|null, pooledKs: number|null, cells: number, rows: number }[],
+ *   cells: { personId: string, cond: string, n: number, ks: Record<string, number|null> }[] }}
+ */
+function validateLatencyHalfLife(rows, qFrom, qTo) {
+  /** @type {Map<string, { ref: number[], refTs: number[], val: number[] }>} */
+  const cells = new Map();
+  for (const r of rows) {
+    if (r.end >= qTo) continue;
+    const k = `${r.p}|${r.cond}`;
+    let c = cells.get(k);
+    if (!c) cells.set(k, (c = { ref: [], refTs: [], val: [] }));
+    if (r.end < qFrom) {
+      c.ref.push(r.L);
+      c.refTs.push(r.end);
+    } else {
+      c.val.push(r.L);
+    }
+  }
+  /** @type {{ personId: string, cond: string, n: number, ks: Record<string, number|null> }[]} */
+  const out = [];
+  for (const [k, c] of [...cells.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    if (c.val.length < VALIDATION_MIN_ROWS || c.ref.length < VALIDATION_MIN_ROWS) continue;
+    const [personId, cond] = k.split('|');
+    /** @type {Record<string, number|null>} */
+    const ks = {};
+    for (const hl of LATENCY_HL_CANDIDATES) {
+      const w = c.refTs.map((ts) => (hl === null ? 1 : Math.pow(0.5, (qFrom - ts) / (hl * DAY_MS))));
+      const v = weightedKs(c.ref, w, c.val);
+      ks[String(hl ?? 'tout')] = v === null ? null : round(v, 4);
+    }
+    out.push({ personId, cond, n: c.val.length, ks });
+  }
+  const candidates = LATENCY_HL_CANDIDATES.map((hl) => {
+    let s = 0;
+    let n = 0;
+    for (const c of out) {
+      const v = c.ks[String(hl ?? 'tout')];
+      if (v === null || v === undefined) continue;
+      s += v * c.n;
+      n += c.n;
+    }
+    return { halfLifeDays: hl, pooledKs: n ? round(s / n, 4) : null, cells: out.length, rows: n };
+  });
+  return { candidates, cells: out };
+}
 
 /** @param {StepContext} ctx @returns {Fingerprint} */
 function fingerprint(ctx) {
@@ -132,6 +220,10 @@ async function run(ctx, fp) {
       const hl = halfLife.get(p);
       return hl ? Math.pow(0.5, Math.max(0, refTs - ts) / (hl * DAY_MS)) : 1;
     };
+    /** A9.2: the latency distributions' own half-life (persons with a recency window). @param {string} p @param {number} ts */
+    const latencyWeight = (p, ts) => (halfLife.get(p) ? Math.pow(0.5, Math.max(0, refTs - ts) / (LATENCY_HALF_LIFE_DAYS * DAY_MS)) : 1);
+    /** @type {{ p: string, cond: string, end: number, L: number }[]} latency rows of the A9.2 validation */
+    const latencyRows = [];
     /** @param {string} p @returns {(week: number) => number} */
     const weekWeight = (p) => (week) => weight(p, (week * 7 - 3 + 3.5) * DAY_MS);
 
@@ -370,8 +462,9 @@ async function run(ctx, fp) {
           const cond = aw >= 0.7 ? 'addressed' : engaged ? 'engaged' : 'cold';
           if (responded) {
             const L = /** @type {number} */ (next) - end;
-            acc.latency[cond].add(L, w);
+            acc.latency[cond].add(L, latencyWeight(p, end));
             server.latency[cond].add(L, 1);
+            if (halfLife.get(p)) latencyRows.push({ p, cond, end, L });
             if (seq) {
               // the first answer to this burst came from someone else, < 10 s before P's: P was typing too
               const k = upperBound(seq.ts, end);
@@ -410,6 +503,13 @@ async function run(ctx, fp) {
     }
     edges.clear();
     answers.clear();
+    // A9.2: the latency half-life checked on the last train quarter (train rows only, numbers only)
+    const latencyValidation = validateLatencyHalfLife(latencyRows, parisMidnight(LAST_QUARTER_FROM), refTs);
+    latencyRows.length = 0;
+    log.info('demi-vie des latences : validation sur le dernier trimestre train', {
+      cells: latencyValidation.cells.length,
+      pooledKs: Object.fromEntries(latencyValidation.candidates.map((c) => [String(c.halfLifeDays ?? 'tout'), c.pooledKs])),
+    });
 
     // ── pass C: conversation openers (§16)
     for (const r of db.all(`SELECT v.gap_before_ms, v.opener_person, m.paris_how, m.paris_date, m.ts, m.mentions_json
@@ -567,13 +667,15 @@ async function run(ctx, fp) {
       inlineEmojiMap: Object.fromEntries(db.all('SELECT code, emoji FROM emoji_codes ORDER BY code').map((r) => [`:${r.code}:`, String(r.emoji)])),
     }, 'stats/_global.json');
     writeJson(ctx.paths.globalStats, global);
-    writeFileAtomic(ctx.paths.statsReport, renderReport(persons, written, accs));
+    writeFileAtomic(ctx.paths.statsReport, renderReport(persons, written, accs, latencyValidation));
 
     const summary = {
       persons: persons.length,
       thin: persons.filter((p) => (written[p.personId]?.counts.messages ?? 0) < 200).map((p) => p.personId),
       settleAuthors: Object.keys(settleByUserId).length,
       heldOutRows,
+      latencyHalfLifeDays: LATENCY_HALF_LIFE_DAYS,
+      latencyHalfLifeValidation: latencyValidation.candidates,
       headline: Object.fromEntries(persons.map((p) => [p.personId, headline(written[p.personId])])),
     };
     return {
@@ -606,8 +708,9 @@ function headline(s) {
  * @param {{ personId: string, personaId: string|null }[]} persons
  * @param {Record<string, PersonStats>} written
  * @param {Map<string, PersonAcc>} accs
+ * @param {ReturnType<typeof validateLatencyHalfLife>|null} [validation]
  */
-function renderReport(persons, written, accs) {
+function renderReport(persons, written, accs, validation = null) {
   const L = ['# Statistiques par personne (étape 05)', '', 'Split train, salons minés. Chiffres seulement.', ''];
   L.push('| personne | persona | messages | tours | mots p50 | minuscule initiale | rires | 3 rires | latence p50 adressé / engagé / froid (s) | répond si pingé | cps | demi-vie |');
   L.push('|---|---|---|---|---|---|---|---|---|---|---|---|');
@@ -622,11 +725,24 @@ function renderReport(persons, written, accs) {
     const a = /** @type {PersonAcc} */ (accs.get(p.personId));
     L.push(`- ${p.personId} : adressé ${a.latency.addressed.count}, engagé ${a.latency.engaged.count}, froid ${a.latency.cold.count}, réponses tardives ${a.lateDelay.count}`);
   }
+  if (validation) {
+    const hls = LATENCY_HL_CANDIDATES.map((h) => String(h ?? 'tout'));
+    L.push('', `## Demi-vie des latences (A9.2 : ${LATENCY_HALF_LIFE_DAYS} j, validée sur le dernier trimestre train)`, '');
+    L.push(`Latences avant le ${LAST_QUARTER_FROM} pondérées 0,5^(âge / demi-vie) au début du trimestre, comparées (KS) aux vraies `
+      + `latences du trimestre ${LAST_QUARTER_FROM} → fin du train ; cellules personne × condition avec ≥ ${VALIDATION_MIN_ROWS} latences de chaque côté. `
+      + 'Le split test n\'est jamais lu.', '');
+    L.push(`| demi-vie (j) | ${hls.join(' | ')} |`, `|---|${hls.map(() => '---').join('|')}|`);
+    L.push(`| KS moyen (pondéré par n) | ${validation.candidates.map((c) => (c.pooledKs === null ? '—' : String(c.pooledKs))).join(' | ')} |`, '');
+    L.push(`| personne | condition | n trimestre | ${hls.map((h) => `KS ${h}`).join(' | ')} |`, `|---|---|---|${hls.map(() => '---').join('|')}|`);
+    for (const c of validation.cells) L.push(`| ${c.personId} | ${c.cond} | ${c.n} | ${hls.map((h) => (c.ks[h] === null ? '—' : String(c.ks[h]))).join(' | ')} |`);
+  }
   return `${L.join('\n')}\n`;
 }
 
 /** @type {import('./lib/runner').Step} */
 const step = { id: '05', title: 'stats', fingerprint, run };
-module.exports = { ...step, headline, weekOf, findLateAnswer };
+module.exports = {
+  ...step, headline, weekOf, findLateAnswer, weightedKs, validateLatencyHalfLife, LATENCY_HALF_LIFE_DAYS, LATENCY_HL_CANDIDATES,
+};
 
 if (require.main === module) cli(step);

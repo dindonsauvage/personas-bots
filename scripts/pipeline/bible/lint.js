@@ -12,7 +12,7 @@
  * age, school…); established facts (data/bibles/_facts.json: required and refused phrases, pronoun); À éviter items
  * usable as denylist terms (and their frequency on real messages, measured by the step).
  */
-const { parseBible } = require('../../../src/persona/bible');
+const { parseBible, sectionKeyOf: bibleSectionKeyOf } = require('../../../src/persona/bible');
 const { foldText } = require('../../../src/core/normalize');
 const { localFlags, foldVariants } = require('../../../src/safety/safety');
 const { STOPWORDS } = require('../persona/lexicon');
@@ -52,10 +52,13 @@ const EXPECTED = Object.freeze(['humour', 'neFaitJamais', 'relations', 'meta', '
 const TERM_FREQ = Object.freeze({ warn: 0.003, error: 0.02 });
 const TERM_MAX_WORDS = 5;
 
-/** @param {string} heading text after "## " @returns {string|null} */
+/**
+ * The heading matcher of src/persona/bible.js itself (exported there since G3, WP16 review), so lint and runtime read
+ * the same sections; SECTION_KEYS above lists the same table for the report.
+ * @param {string} heading text after "## " @returns {string|null}
+ */
 function sectionKeyOf(heading) {
-  const k = foldText(heading.replace(/\(.*\)\s*$/u, '')).replace(/[^a-z ]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return SECTION_KEYS[k] ?? null;
+  return bibleSectionKeyOf(heading);
 }
 
 const FRONT_RE = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;

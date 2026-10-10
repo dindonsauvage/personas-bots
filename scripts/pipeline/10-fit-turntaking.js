@@ -24,6 +24,13 @@
  * defaultPerson.b), IRLS. The written file is validated by TurnTakingModelSchema and re-read by core/turnTaking
  * loadModel; every metric is computed with the live scorer (turnTaking.hazardOf) on that re-read model.
  *
+ * AMENDMENTS A9.3 (fit/recency.js): the train rows are weighted × 0.5^(age / half-life) before the end of train, and a
+ * per-person recalibration (logit h = a + s · logit h_model, penalty toward the identity) is fitted on the last 8 weeks
+ * of train; both go into the model file and the live scorer applies the recalibration. The half-life is chosen on the
+ * last train quarter only (never dev or test): for each candidate, the same procedure (recency fit + recalibration on
+ * the 8 weeks before the quarter) runs on the train rows before the quarter and is scored by weighted log-loss on the
+ * quarter's train rows; the lowest wins.
+ *
  * Report: per person AUC, Brier, ECE (10 equal-width bins; equal-count ECE as a diagnostic), nPos on test and dev
  * (train in-sample too), coefficients, calibration table, per-feature distributions and univariate AUCs (leakage /
  * drift check). Logs and report carry ids and numbers only, never message text.
@@ -34,14 +41,15 @@ const { analyze } = require('../../src/core/addressing');
 const { FEATURE_NAMES, FEATURE_PARAMS, compute } = require('../../src/core/features');
 const { hash32 } = require('../../src/core/rng');
 const { buildScene, compileLexicons, isSpeech } = require('../../src/core/scene');
-const { loadModel, hazardOf } = require('../../src/core/turnTaking');
+const { loadModel, hazardOf, rawLogitOf } = require('../../src/core/turnTaking');
 const {
   GlobalConfigSchema, GlobalStatsSchema, LexiconSchema, PersonStatsSchema, TurnTakingModelSchema, parseOrThrow,
 } = require('../../src/data/schemas');
 const {
   baseSources, codeHash, hashFile, hashJson, readJsonIfExists, requireManifest, writeJson, writeFileAtomic, progress,
-  parisDate, round, DAY_MS,
+  parisDate, parisMidnight, addDays, round, DAY_MS,
 } = require('./lib/common');
+const { TRAIN_END } = require('./04-split');
 const { openCorpus, getMeta, rowToTurn, TURN_COLUMNS } = require('./lib/corpus');
 const { cli } = require('./lib/runner');
 const { WindowView, loadPeople } = require('./03-segment');
@@ -50,6 +58,7 @@ const { ActivityIndex } = require('./fit/activity');
 const { RowStore, SPLITS, featureNorm } = require('./fit/rows');
 const { fitHazardModel } = require('./fit/irls');
 const { auc, calibration, evaluate } = require('./fit/metrics');
+const { recencyWeights, fitRecalibration, probabilities, logLoss } = require('./fit/recency');
 
 /** @typedef {import('./lib/runner').StepContext} StepContext */
 /** @typedef {import('./lib/runner').Fingerprint} Fingerprint */
@@ -72,12 +81,19 @@ const PARAMS = Object.freeze({
   lambdaP: 10,
   deltaFeatures: /** @type {readonly string[]} */ (Object.freeze(['addr', 'aff', 'engaged'])),
   maxIter: 50,
+  /** A9.3: half-life candidates (days, null = none), chosen on the train rows from `validFrom` to the end of train. */
+  recency: Object.freeze({ candidates: Object.freeze([null, 720, 540, 365, 270, 180, 120, 90]), validFrom: '2026-04-01' }),
+  /**
+   * A9.3: per-person recalibration on the last `weeks` of train, penalty λ toward the identity, λ chosen with the
+   * half-life on the last train quarter (1e5 ≈ no recalibration).
+   */
+  recal: Object.freeze({ weeks: 8, lambdas: Object.freeze([10, 100, 1000, 10_000, 100_000]) }),
 });
 /** Go-live gate of §22.3 (shown in the report, not enforced here). */
 const GATE = Object.freeze({ minPositives: 300, auc: 0.75, ece: 0.05 });
 const SEP = '\u001f';
 
-const FIT_FILES = ['settle.js', 'activity.js', 'rows.js', 'irls.js', 'metrics.js'].map((f) => path.join(__dirname, 'fit', f));
+const FIT_FILES = ['settle.js', 'activity.js', 'rows.js', 'irls.js', 'metrics.js', 'recency.js'].map((f) => path.join(__dirname, 'fit', f));
 const ENGINE_EXTRA = ['core/timing.js', 'core/turnTaking.js'].map((f) => path.join(__dirname, '..', '..', 'src', ...f.split('/')));
 
 /** @param {string} dataDir */
@@ -336,6 +352,139 @@ function buildRows(ctx, db, modeled, allPersons, globalStats, hooks = {}) {
 }
 
 /**
+ * The model file's shape (metrics empty) from a fit.
+ * @param {import('./fit/irls').FitResult} fit
+ * @param {{ mean: number[], sd: number[] }} norm
+ * @param {PersonInfo[]} modeled
+ * @param {TurnTakingModel['trainedOn']} trainedOn
+ * @returns {TurnTakingModel}
+ */
+function modelFromFit(fit, norm, modeled, trainedOn) {
+  const r6 = (/** @type {number} */ x) => round(x, 6);
+  const D = PARAMS.deltaFeatures.length;
+  /** @type {TurnTakingModel['persons']} */
+  const persons = {};
+  modeled.forEach((p, j) => {
+    persons[p.personId] = {
+      b: r6(fit.b0 + fit.bP[j]),
+      delta: { addr: r6(fit.delta[j * D]), aff: r6(fit.delta[j * D + 1]), engaged: r6(fit.delta[j * D + 2]) },
+    };
+  });
+  return {
+    version: 1,
+    horizonSec: PARAMS.horizonSec,
+    features: [...FEATURE_NAMES],
+    norm: { mean: norm.mean.map(r6), sd: norm.sd.map(r6) },
+    w: Array.from(fit.w, r6),
+    persons,
+    defaultPerson: { b: r6(fit.b0) },
+    metrics: {},
+    trainedOn,
+  };
+}
+
+/**
+ * The model's raw logit (rawLogitOf: before any recalibration) for the given rows, in a row-indexed array (NaN
+ * elsewhere).
+ * @param {ReturnType<typeof loadModel>} hm @param {RowStore} rows @param {PersonInfo[]} modeled
+ * @param {...ArrayLike<number>} lists
+ */
+function rawLogits(hm, rows, modeled, ...lists) {
+  const k = rows.k;
+  const z = new Float64Array(rows.n).fill(NaN);
+  const x = new Float64Array(k);
+  for (const idx of lists) {
+    for (let r = 0; r < idx.length; r++) {
+      const i = idx[r];
+      for (let j = 0; j < k; j++) x[j] = rows.X[i * k + j];
+      z[i] = rawLogitOf(hm, rows.person[i] >= 0 ? modeled[rows.person[i]].personId : null, x);
+    }
+  }
+  return z;
+}
+
+/**
+ * @typedef {object} HalfLifeTrial  one half-life candidate, scored on the last train quarter
+ * @property {number|null} halfLifeDays
+ * @property {number} logLossRaw  weighted log-loss on the quarter, model alone
+ * @property {number[]} logLossByLambda  with the recalibration fitted at each PARAMS.recal.lambdas penalty
+ * @property {number} logLoss  the best of logLossByLambda (the criterion)
+ * @property {number} lambda  its penalty
+ * @property {number} iterations
+ * @property {({ personId: string, nPos: number, auc: number, ece: number, rate: number, meanP: number }|null)[]} persons
+ *   persona persons, quarter metrics with that recalibration
+ */
+
+/**
+ * A9.3: chooses the recency half-life, and the strength of the per-person recalibration (its penalty toward the
+ * identity), on the last train quarter. For each half-life: fit on the train rows before `validFrom` (weights ×
+ * 0.5^(age / HL) at `validFrom`), recalibrate on the `weeks` before `validFrom` with each penalty, score the quarter's
+ * train rows (weighted log-loss); the lowest (half-life, penalty) wins. Dev and test rows are never read.
+ * @param {{ rows: RowStore, train: Int32Array, modeled: PersonInfo[], deltaIdx: number[], log: StepContext['log'] }} o
+ * @returns {{ chosen: number|null, lambda: number, trials: HalfLifeTrial[], fitRows: number, quarterRows: number,
+ *   quarterPositives: number, from: string, to: string }}
+ */
+function chooseHalfLife({ rows, train, modeled, deltaIdx, log }) {
+  const qFrom = parisMidnight(PARAMS.recency.validFrom);
+  const fitIdx = train.filter((i) => rows.ts[i] < qFrom);
+  const valIdx = train.filter((i) => rows.ts[i] >= qFrom);
+  const recIdx = fitIdx.filter((i) => rows.ts[i] >= qFrom - PARAMS.recal.weeks * 7 * DAY_MS);
+  const quarterPositives = valIdx.reduce((s, i) => s + rows.y[i], 0);
+  const lambdas = PARAMS.recal.lambdas;
+  /** @type {HalfLifeTrial[]} */
+  const trials = [];
+  if (!fitIdx.length || !valIdx.length || !quarterPositives) {
+    return {
+      chosen: null, lambda: lambdas[lambdas.length - 1], trials, fitRows: fitIdx.length, quarterRows: valIdx.length, quarterPositives,
+      from: PARAMS.recency.validFrom, to: TRAIN_END,
+    };
+  }
+  const norm = featureNorm(rows, fitIdx);
+  const valBy = byPerson(rows, valIdx, modeled.length);
+  for (const hl of PARAMS.recency.candidates) {
+    const fit = fitHazardModel({
+      X: rows.X, y: rows.y, wt: recencyWeights(rows, fitIdx, qFrom, hl), person: rows.person, idx: fitIdx, k: rows.k,
+      mean: norm.mean, sd: norm.sd, nPersons: modeled.length, deltaIdx,
+    }, { lambdaW: PARAMS.lambdaW, lambdaP: PARAMS.lambdaP, maxIter: PARAMS.maxIter });
+    const hm = loadModel(modelFromFit(fit, norm, modeled, { from: '', to: '', rows: fitIdx.length, inputHash: 'choix-demi-vie' }));
+    const z = rawLogits(hm, rows, modeled, recIdx, valIdx);
+    const pRaw = probabilities(z, rows, valIdx, null);
+    const byLambda = lambdas.map((lambda) => {
+      const recal = fitRecalibration(z, rows, recIdx, modeled.length, lambda);
+      const p = probabilities(z, rows, valIdx, recal);
+      return { lambda, p, logLoss: logLoss(p, rows, valIdx) };
+    });
+    const bestL = byLambda.reduce((b, t) => (t.logLoss < b.logLoss ? t : b), byLambda[0]);
+    const full = new Float64Array(rows.n);
+    valIdx.forEach((i, r) => { full[i] = bestL.p[r]; });
+    /** @type {HalfLifeTrial} */
+    const trial = {
+      halfLifeDays: hl,
+      logLossRaw: logLoss(pRaw, rows, valIdx),
+      logLossByLambda: byLambda.map((t) => t.logLoss),
+      logLoss: bestL.logLoss,
+      lambda: bestL.lambda,
+      iterations: fit.iterations,
+      persons: modeled.map((p, j) => {
+        if (!p.personaId || !valBy[j].length) return null;
+        const m = metricsOf(full, rows, valBy[j], true);
+        return { personId: p.personId, nPos: m.nPos, auc: m.auc, ece: m.ece, rate: m.rate, meanP: m.meanP };
+      }),
+    };
+    trials.push(trial);
+    log.info('demi-vie candidate (dernier trimestre train)', {
+      halfLifeDays: hl ?? 'aucune', logLossRaw: round(trial.logLossRaw, 5),
+      logLossByLambda: Object.fromEntries(byLambda.map((t) => [String(t.lambda), round(t.logLoss, 5)])), iterations: fit.iterations,
+    });
+  }
+  const best = trials.reduce((b, t) => (t.logLoss < b.logLoss ? t : b), trials[0]);
+  return {
+    chosen: best.halfLifeDays, lambda: best.lambda, trials, fitRows: fitIdx.length, quarterRows: valIdx.length, quarterPositives,
+    from: PARAMS.recency.validFrom, to: TRAIN_END,
+  };
+}
+
+/**
  * Predictions of the live scorer (core/turnTaking hazardOf) for every row.
  * @param {ReturnType<typeof loadModel>} hm @param {RowStore} rows @param {PersonInfo[]} modeled
  */
@@ -470,6 +619,7 @@ const fmt = (x, d = 3) => (Number.isFinite(x) ? x.toFixed(d) : '—');
  * @param {number[]} o.trainRowsPerPerson
  * @param {number[]} o.trainPosPerPerson
  * @param {number} o.durationS
+ * @param {ReturnType<typeof chooseHalfLife>} [o.selection]
  */
 function renderReport(o) {
   const { model, modeled, counts } = o;
@@ -498,12 +648,40 @@ function renderReport(o) {
   L.push(`- λ = ${PARAMS.lambdaW} sur w, λ = ${PARAMS.lambdaP} sur b_P − b0 et δ ; b0 (defaultPerson.b) = ${fmt(model.defaultPerson.b, 4)} ; durée ${fmt(o.durationS, 0)} s.`, '');
   L.push('| feature | moyenne | écart-type | w (x̃) |', '|---|---|---|---|');
   model.features.forEach((f, j) => L.push(`| ${f} | ${fmt(model.norm.mean[j], 4)} | ${fmt(model.norm.sd[j], 4)} | ${fmt(model.w[j], 4)} |`));
-  L.push('', '| personne | b_P | δ addr | δ aff | δ engaged | lignes train | positifs train |', '|---|---|---|---|---|---|---|');
+  L.push('', '| personne | b_P | δ addr | δ aff | δ engaged | lignes train | positifs train | recal. a | recal. s | lignes recal. | positifs recal. |',
+    '|---|---|---|---|---|---|---|---|---|---|---|');
   modeled.forEach((p, j) => {
     const e = model.persons[p.personId];
-    L.push(`| ${p.personId} | ${fmt(e.b, 4)} | ${fmt(e.delta.addr, 4)} | ${fmt(e.delta.aff, 4)} | ${fmt(e.delta.engaged, 4)} | ${o.trainRowsPerPerson[j]} | ${o.trainPosPerPerson[j]} |`);
+    const r = model.recalibration?.persons[p.personId];
+    L.push(`| ${p.personId} | ${fmt(e.b, 4)} | ${fmt(e.delta.addr, 4)} | ${fmt(e.delta.aff, 4)} | ${fmt(e.delta.engaged, 4)} | ${o.trainRowsPerPerson[j]} | ${o.trainPosPerPerson[j]} | `
+      + `${r ? fmt(r.a, 3) : '—'} | ${r ? fmt(r.s, 3) : '—'} | ${r ? r.n : '—'} | ${r ? r.nPos : '—'} |`);
   });
   L.push('');
+
+  const sel = o.selection;
+  if (sel) {
+    L.push('## Pondération par récence et recalibration (A9.3)', '');
+    L.push(`- Demi-vie retenue : **${model.recency?.halfLifeDays ?? 'aucune'}${model.recency?.halfLifeDays ? ' j' : ''}** (poids des lignes train × 0,5^(âge / demi-vie) avant le ${TRAIN_END}).`);
+    L.push(`- Choisie sur le dernier trimestre train (${sel.from} → ${sel.to}, ${sel.quarterRows} lignes, ${sel.quarterPositives} positifs) : `
+      + `ajustement sur les ${sel.fitRows} lignes train antérieures pondérées à la date de début du trimestre, recalibration sur les `
+      + `${PARAMS.recal.weeks} semaines qui le précèdent (pénalités λ ${PARAMS.recal.lambdas.join(', ')} ; 1e5 ≈ sans recalibration), `
+      + 'log-loss pondérée sur le trimestre ; le couple (demi-vie, λ) le plus bas gagne. Dev et test jamais lus.');
+    L.push(`- Recalibration par personne (logit h = a + s · logit h_modèle, pénalité λ = ${model.recalibration?.lambda ?? '—'} vers l'identité) ajustée sur les `
+      + `${PARAMS.recal.weeks} dernières semaines train (${model.recalibration?.from ?? '—'} → ${model.recalibration?.to ?? '—'}) ; le moteur l'applique (turnTaking.hazardOf).`, '');
+    const pp = modeled.filter((p) => p.personaId);
+    L.push(`| demi-vie (j) | log-loss (modèle seul) | ${PARAMS.recal.lambdas.map((l) => `log-loss λ ${l}`).join(' | ')} | itérations | ${pp.map((p) => `${p.personId} AUC / ECE`).join(' | ')} |`);
+    L.push(`|---|---|${PARAMS.recal.lambdas.map(() => '---').join('|')}|---|${pp.map(() => '---').join('|')}|`);
+    for (const t of sel.trials) {
+      const cells = pp.map((p) => {
+        const r = t.persons[modeled.indexOf(p)];
+        return r && r.nPos > 0 ? `${fmt(r.auc)} / ${fmt(r.ece, 4)}` : '—';
+      });
+      const chosen = t.halfLifeDays === model.recency?.halfLifeDays;
+      const ll = t.logLossByLambda.map((v, i) => `${fmt(v, 5)}${chosen && PARAMS.recal.lambdas[i] === model.recalibration?.lambda ? ' ✓' : ''}`);
+      L.push(`| ${t.halfLifeDays ?? 'aucune'}${chosen ? ' ✓' : ''} | ${fmt(t.logLossRaw, 5)} | ${ll.join(' | ')} | ${t.iterations} | ${cells.join(' | ')} |`);
+    }
+    L.push('', 'Métriques par persona du tableau : trimestre de validation, avec la meilleure pénalité de la ligne.', '');
+  }
 
   /** @param {SplitName} split @param {string} title */
   const table = (split, title) => {
@@ -589,45 +767,46 @@ async function run(ctx, fp) {
     const train = rows.indices('train');
     if (train.length === 0 || counts.positives.train === 0) throw new Error('aucune ligne d\'entraînement (ou aucun positif) : corpus trop petit');
 
-    // ── fit
-    const norm = featureNorm(rows, train);
+    // ── A9.3 half-life, chosen on the last train quarter
     const deltaIdx = PARAMS.deltaFeatures.map((f) => FEATURE_NAMES.indexOf(f));
+    const selection = chooseHalfLife({ rows, train, modeled, deltaIdx, log });
+    const halfLife = selection.chosen;
+    log.info('demi-vie et pénalité de recalibration retenues', { halfLifeDays: halfLife ?? 'aucune', recalLambda: selection.lambda });
+
+    // ── fit (recency-weighted at the end of train)
+    const refTs = parisMidnight(addDays(TRAIN_END, 1));
+    const norm = featureNorm(rows, train);
     const fit = fitHazardModel({
-      X: rows.X, y: rows.y, wt: rows.wt, person: rows.person, idx: train, k: rows.k, mean: norm.mean, sd: norm.sd,
-      nPersons: modeled.length, deltaIdx,
+      X: rows.X, y: rows.y, wt: recencyWeights(rows, train, refTs, halfLife), person: rows.person, idx: train, k: rows.k,
+      mean: norm.mean, sd: norm.sd, nPersons: modeled.length, deltaIdx,
     }, {
       lambdaW: PARAMS.lambdaW, lambdaP: PARAMS.lambdaP, maxIter: PARAMS.maxIter,
       onIter: (it) => log.info('IRLS', { iter: it.iter, objective: round(it.objective, 2), step: it.step, maxDelta: round(it.maxDelta, 8) }),
     });
-    const r6 = (/** @type {number} */ x) => round(x, 6);
-    const D = deltaIdx.length;
-    /** @type {TurnTakingModel['persons']} */
-    const personsOut = {};
-    modeled.forEach((p, j) => {
-      personsOut[p.personId] = {
-        b: r6(fit.b0 + fit.bP[j]),
-        delta: { addr: r6(fit.delta[j * D]), aff: r6(fit.delta[j * D + 1]), engaged: r6(fit.delta[j * D + 2]) },
-      };
-    });
     /** @type {TurnTakingModel} */
-    const draft = {
-      version: 1,
-      horizonSec: PARAMS.horizonSec,
-      features: [...FEATURE_NAMES],
-      norm: { mean: norm.mean.map(r6), sd: norm.sd.map(r6) },
-      w: Array.from(fit.w, r6),
-      persons: personsOut,
-      defaultPerson: { b: r6(fit.b0) },
-      metrics: {},
-      trainedOn: {
-        from: counts.trainFrom === null ? '' : parisDate(counts.trainFrom),
-        to: counts.trainTo === null ? '' : parisDate(counts.trainTo),
-        rows: train.length,
-        inputHash: fp.hash,
-      },
+    const draft = modelFromFit(fit, norm, modeled, {
+      from: counts.trainFrom === null ? '' : parisDate(counts.trainFrom),
+      to: counts.trainTo === null ? '' : parisDate(counts.trainTo),
+      rows: train.length,
+      inputHash: fp.hash,
+    });
+
+    // ── A9.3 per-person recalibration on the last weeks of train (the model's raw logit, rows' own weights)
+    const recalFromTs = refTs - PARAMS.recal.weeks * 7 * DAY_MS;
+    const recalIdx = train.filter((i) => rows.ts[i] >= recalFromTs);
+    const zRecal = rawLogits(loadModel(parseOrThrow(TurnTakingModelSchema, draft, 'models/turntaking.json')), rows, modeled, recalIdx);
+    const recal = fitRecalibration(zRecal, rows, recalIdx, modeled.length, selection.lambda);
+    draft.recency = { halfLifeDays: halfLife, refDate: TRAIN_END, chosenOn: { from: selection.from, to: selection.to } };
+    draft.recalibration = {
+      from: parisDate(recalFromTs),
+      to: TRAIN_END,
+      lambda: selection.lambda,
+      persons: Object.fromEntries(modeled.map((p, j) => [p.personId, {
+        a: round(recal[j].a, 6), s: round(recal[j].s, 6), n: recal[j].n, nPos: recal[j].nPos,
+      }])),
     };
 
-    // ── evaluation with the live scorer on the model as the engine will read it
+    // ── evaluation with the live scorer on the model as the engine will read it (recalibration included)
     const hm = loadModel(parseOrThrow(TurnTakingModelSchema, draft, 'models/turntaking.json'));
     const p = predictAll(hm, rows, modeled);
     /** @type {Record<SplitName, { all: Metrics, persons: (Metrics|null)[] }>} */
@@ -662,7 +841,7 @@ async function run(ctx, fp) {
     fs.mkdirSync(out.dir, { recursive: true });
     writeJson(out.model, model);
     writeFileAtomic(out.report, renderReport({
-      model, modeled, dropped, counts, fit, norm, metrics, calTest, diag, drift: driftTable(p, rows, modeled.length),
+      model, modeled, dropped, counts, fit, norm, metrics, calTest, diag, drift: driftTable(p, rows, modeled.length), selection,
       trainRowsPerPerson: trainBy.map((l) => l.length),
       trainPosPerPerson: trainBy.map((l) => l.reduce((s, i) => s + rows.y[i], 0)),
       durationS: (Date.now() - t0) / 1000,
@@ -683,6 +862,11 @@ async function run(ctx, fp) {
         bursts: counts.bursts,
         iterations: fit.iterations,
         converged: fit.converged,
+        halfLifeDays: halfLife,
+        recalLambda: selection.lambda,
+        halfLifeTrials: selection.trials.map((t) => ({
+          halfLifeDays: t.halfLifeDays, logLossRaw: round(t.logLossRaw, 6), logLossByLambda: t.logLossByLambda.map((v) => round(v, 6)), lambda: t.lambda,
+        })),
         test: { auc: round(metrics.test.all.auc, 4), ece: round(metrics.test.all.ece, 5), brier: round(metrics.test.all.brier, 5) },
         dev: { auc: round(metrics.dev.all.auc, 4), ece: round(metrics.dev.all.ece, 5), brier: round(metrics.dev.all.brier, 5) },
         headline,
@@ -695,6 +879,6 @@ async function run(ctx, fp) {
 
 /** @type {import('./lib/runner').Step} */
 const step = { id: '10', title: 'fit-turntaking', fingerprint, run };
-module.exports = { ...step, PARAMS, modelPaths, modeledPersons, buildRows, predictAll };
+module.exports = { ...step, PARAMS, modelPaths, modeledPersons, buildRows, predictAll, chooseHalfLife, modelFromFit, rawLogits };
 
 if (require.main === module) cli(step);

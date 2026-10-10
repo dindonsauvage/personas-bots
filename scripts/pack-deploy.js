@@ -33,7 +33,8 @@ const RULES = Object.freeze([
   { group: 'index', test: (r) => /^index\/[^/]+\.sqlite$/.test(r) },
   { group: 'models', test: (r) => /^models\/.+/.test(r) },
   { group: 'gifs', test: (r) => /^gifs\/[^/]+\.json$/.test(r) },
-  { group: 'bibles', test: (r) => /^bibles\/[^/]+\.md$/.test(r) },
+  // bibles/_*.md (lint report, global avoid-list source) are pipeline files, not runtime ones (WP16 review)
+  { group: 'bibles', test: (r) => /^bibles\/[^/_][^/]*\.md$/.test(r) },
   { group: 'safety', test: (r) => /^safety\/.+/.test(r) },
 ]);
 /** Never packed, whatever the rules say. */

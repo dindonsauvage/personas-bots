@@ -15,11 +15,19 @@
  *   nonce `<claimId>.<partIdx>`. Failure always means silence: nothing is ever sent as a fallback. A claim makes at
  *   most MAX_PERSONA_CALLS persona LLM calls in total (A8.4): the composer's own regeneration and an S1 regeneration
  *   share that budget (compose gets what is left; S1 regenerates only while something is left).
- * - Modes (A8.1): a `pb mode` override > `modes.byChannel` > the persona's `mode` > `modes.default` (resolveModeA8).
+ * - Modes (A8.1): a `pb mode` override > `modes.byChannel` > the persona's `mode` > `modes.default` (modes/index.js
+ *   resolveMode).
+ * - C6 hard cap at the send (A9.1, §9.3 rule 0b): S0, S1 and S2 cancel (the remaining parts of) a claim once the
+ *   channel has maxBotMsgsWithoutHuman bot messages since the last human turn, whatever planned it.
  * - Retrieval gets the kind of the claim's channel (A8.6, core/channelKinds.js, config `channelKinds`).
  * - Boot (C16): every claim that was not sent is cancelled (store.cancelUnsentClaims) and its unused caps released.
  * - Activity in channels the engine does not process (`onActivity`, ids and time only): presence, nothing else
  *   (the twin's ELSEWHERE and "a human posted on the server" are guild-wide).
+ * - Initiative (§16, core/initiative.js): the 60 s loop asks initiativeTick which persona opens a conversation where,
+ *   and plans each opener through submit (the tick's gates and caps hold). The opener's hint (memory hook or seed) and
+ *   its only allowed ping go to the composer with the claim (`ComposeContext.initiative`); a sent opener counts in the
+ *   rolling 24 h store counters (persona, server, channel cooldown). A channel the engine has not watched since its
+ *   start (no history merged, no live message) is never older-quiet than the start itself.
  *
  * Everything time-related goes through the injected clock, every draw through `rng.fork(...)`; the composer, the
  * transport, the LLM gateway and the store are injected, so the simulator and the CI scenarios run this same code on a
@@ -36,13 +44,14 @@ const { analyze } = require('./addressing');
 const { createChannelPolicy } = require('./channelPolicy');
 const { foldText } = require('./normalize');
 const { frDuration } = require('./render');
-const { resolveMode, resolveModeId, assertModeConfig, DEFAULT_REGISTRY, timingMult } = require('../modes');
+const { resolveMode, assertModeConfig, DEFAULT_REGISTRY, timingMult } = require('../modes');
 const { channelKindOf, compileChannelKinds, DEFAULT_CHANNEL_KINDS } = require('./channelKinds');
 const { createTracer } = require('../obs/trace');
 const { nullLogger } = require('../obs/log');
-const { isDistress, confirmDistress } = require('../safety/safety');
+const { isDistress, confirmDistress, factAllowed } = require('../safety/safety');
 const { muteScope } = require('../store/repos');
 const { PersonaConfigSchema } = require('../data/schemas');
+const initiative = require('./initiative');
 
 /** @typedef {import('../types').Turn} Turn */
 /** @typedef {import('../types').TurnAuthor} TurnAuthor */
@@ -81,6 +90,9 @@ const { PersonaConfigSchema } = require('../data/schemas');
 /** @typedef {import('./turnTaking').PlanRequest} PlanRequest */
 /** @typedef {import('./claims').ClaimInput} ClaimInput */
 /** @typedef {import('./channelPolicy').ChannelInfo} ChannelInfo */
+/** @typedef {import('./initiative').InitiativeExtras} InitiativeExtras */
+/** @typedef {import('./initiative').InitiativeFire} InitiativeFire */
+/** @typedef {import('./initiative').InitiativeChannel} InitiativeChannel */
 /** @typedef {import('../modes').ModeOverride} ModeOverride */
 /** @typedef {import('../modes').ModeRegistry} ModeRegistry */
 
@@ -116,8 +128,11 @@ const LOOP_MS = 60_000;
 const MAX_OWN_IDS = 2000;
 /** A8.4: persona LLM calls per claim, all compositions and regenerations included. */
 const MAX_PERSONA_CALLS = 2;
-/** resolveModeA8: the default given to modes/index.js resolveModeId to learn whether an admin override applies. */
-const NO_OVERRIDE = '\u0000aucun';
+/** The neutral scene of an opener's plan (§16: no burst to read; nothing real-world, so no noCommit). */
+const OPENER_SCENE = /** @type {import('../types').Scene} */ (Object.freeze({
+  question: false, group: false, laughOnly: false, mediaOnly: false, linkOnly: false, realWorld: false, distressCue: false,
+  reactClass: 'other', ctxTypeFor: () => 'opener', words: 0,
+}));
 
 /**
  * What the Director reads from a PersonaRuntime (persona/persona.js, WP12). The whole object is handed to compose.
@@ -160,6 +175,7 @@ const NO_OVERRIDE = '\u0000aucun';
  * @property {LlmLike|null} llm
  * @property {Map<string, { id: string, animated: boolean }>} guildEmojis
  * @property {Logger} log
+ * @property {InitiativeExtras|null} initiative  an initiative claim's hint cue and only allowed ping (§16), else null
  */
 
 /** @typedef {(claim: Claim, ctx: ComposeContext) => Promise<ComposeResult>} ComposeFn */
@@ -220,6 +236,7 @@ const NO_OVERRIDE = '\u0000aucun';
  * @property {import('../types').ReactClass|undefined} reactClass  of the burst that planned it
  * @property {string|null} stopReason  a stop requested while a part was being posted: applied once the send returns
  * @property {number} llmCalls  persona LLM calls made so far by its compositions (A8.4)
+ * @property {InitiativeExtras|null} initiative  an initiative claim's opener material (§16)
  */
 
 /**
@@ -267,30 +284,6 @@ function jaccard3(a, b) {
 function boundedSet(map, key, value, max) {
   map.set(key, value);
   if (map.size > max) map.delete(/** @type {K} */ (map.keys().next().value));
-}
-
-/**
- * The mode of a persona in a channel with the A8.1 precedence: a live `pb mode` admin override (the most specific
- * one, modes/index.js) > `modes.byChannel` > the persona's `mode` > `modes.default`. (modes/index.js resolveMode
- * still ranks the override after byChannel and the persona's mode, as §18 was first written.) An override naming a
- * mode that is not registered is ignored.
- * @param {string|null} channelName
- * @param {PersonaId} personaId
- * @param {import('../modes').ModeConfig} cfg
- * @param {readonly ModeOverride[]} [overrides]
- * @param {{ now?: number, channelId?: string|null, registry?: ModeRegistry, log?: Logger }} [o]
- * @returns {Mode}
- */
-function resolveModeA8(channelName, personaId, cfg, overrides = [], o = {}) {
-  const registry = o.registry ?? DEFAULT_REGISTRY;
-  if (overrides.length) {
-    const forced = resolveModeId(channelName, personaId, { modes: { default: NO_OVERRIDE, byChannel: {} }, personas: [] }, overrides, {
-      now: o.now, channelId: o.channelId ?? null,
-    });
-    const mode = forced !== NO_OVERRIDE ? registry.get(forced) : null;
-    if (mode) return mode;
-  }
-  return resolveMode(channelName, personaId, cfg, [], o);
 }
 
 class Director {
@@ -384,6 +377,10 @@ class Director {
     this.interval = null;
     this.started = false;
     this.stopped = false;
+    /** @type {number|null} when start() ran (initiative: a channel not watched since is not older-quiet than this) */
+    this.startedAt = null;
+    /** @type {Set<string>} channels whose history was merged or that got a live message since the start */
+    this.watched = new Set();
   }
 
   // ───────────────────────────── lifecycle ─────────────────────────────
@@ -392,6 +389,7 @@ class Director {
   async start() {
     if (this.started) return;
     this.started = true;
+    this.startedAt = this.clock.now();
     try {
       const dropped = this.store.cancelUnsentClaims('restart');
       if (dropped.length) this.log.info('claims non envoyées abandonnées au démarrage', { n: dropped.length });
@@ -444,11 +442,17 @@ class Director {
   }
 
   /**
-   * §5.6 background loop: the memory summary pass (also in dryRun), then Discord status mirroring.
+   * §5.6 background loop: the memory summary pass and the initiative tick (both also in dryRun), then Discord status
+   * mirroring.
    */
   loop() {
     if (this.stopped) return;
     this.summarizeChannels();
+    try {
+      this.initiativeLoop();
+    } catch (e) {
+      this.log.error('initiative en échec', { error: e instanceof Error ? e.name : 'erreur', msg: e instanceof Error ? e.message.slice(0, 120) : '' });
+    }
     if (this.dryRun || !this.cfg.presence.mirrorStatus) return;
     const now = this.clock.now();
     for (const p of this.personas.keys()) {
@@ -563,6 +567,7 @@ class Director {
     const { turn: t, change } = tr.upsert(turn);
     if (change !== 'new') return;
     this.presence.onTurn(t);
+    this.watched.add(t.channelId);
     const ch = this.ch(t.channelId);
     const now = this.clock.now();
     if (bootstrap) {
@@ -589,6 +594,11 @@ class Director {
   onEdit(turn) {
     const tr = this.transcripts.get(turn.channelId);
     const { turn: t, change } = tr.upsert(turn, { update: true });
+    if (change === 'embedOnly') {
+      // §5.2: an embed resolved later is not an edit; §9.3 rule 1 must compare against the refreshed text
+      for (const rt of this.runtimes.values()) if (rt.claim.anchorId === t.id) rt.anchorText = t.text;
+      return;
+    }
     if (change !== 'edit') return;
     for (const rt of [...this.runtimes.values()]) {
       if (rt.claim.anchorId === t.id && rt.anchorText && jaccard3(rt.anchorText, t.text) < ANCHOR_EDIT_JACCARD) this.stopClaim(rt, 'anchor-edited');
@@ -666,6 +676,7 @@ class Director {
    */
   async bootstrap(channelId, turns) {
     const res = await this.transcripts.bootstrap(channelId, turns);
+    this.watched.add(channelId);
     for (const t of res.added) this.presence.onTurn(t);
     const now = this.clock.now();
     const ping = res.added.filter((t) => humanLike(t) && isSpeech(t) && now - t.ts < BOOTSTRAP_PING_MS && this.explicitTargets(t).length).at(-1);
@@ -967,7 +978,7 @@ class Director {
 
   /** @param {PersonaId} p @param {string} channelId @param {number} now @returns {Mode} */
   modeFor(p, channelId, now) {
-    return resolveModeA8(this.channelInfo(channelId)?.name ?? null, p, this.modeCfg, this.modeOverrides(), {
+    return resolveMode(this.channelInfo(channelId)?.name ?? null, p, this.modeCfg, this.modeOverrides(), {
       now, channelId, registry: this.modeRegistry, log: this.log,
     });
   }
@@ -976,14 +987,15 @@ class Director {
    * The plan of a claim: persona/planner.js samplePlan when injected, else turnTaking.fallbackPlan.
    * @param {PersonaId} personaId
    * @param {{ ctxType: import('../types').CtxType, scene: import('../types').Scene, twin: TwinState, mode: Mode, anchor: Turn|null,
-   *   lateMs?: number }} o
+   *   lateMs?: number, quietMs?: number }} o  quietMs: an opener's quiet time of the channel ({durée} of its reason)
    * @param {Rng} rng
    * @returns {Plan}
    */
   planFor(personaId, o, rng) {
     const info = /** @type {PersonaInfo} */ (this.personas.get(personaId));
     const anchorLabel = o.anchor ? this.reasonLabel(o.anchor.author, personaId) : undefined;
-    const durationText = o.lateMs !== undefined ? frDuration(o.lateMs) : undefined;
+    const durationText = o.lateMs !== undefined ? frDuration(o.lateMs)
+      : o.quietMs !== undefined && Number.isFinite(o.quietMs) && o.quietMs > 0 ? frDuration(o.quietMs) : undefined;
     const whoIsTwin = Boolean(o.anchor && o.anchor.author.kind === 'human' && info.personId && o.anchor.author.personId === info.personId);
     const input = {
       ctxType: o.ctxType, scene: o.scene, twin: o.twin, mode: o.mode, scales: info.cfg.scales, anchorLabel, durationText, whoIsTwin,
@@ -1018,7 +1030,7 @@ class Director {
    * @param {ClaimInput} d
    * @param {string} traceId
    * @param {number} now
-   * @param {{ crossed: boolean, addrW: number, reactClass?: import('../types').ReactClass }} meta
+   * @param {{ crossed: boolean, addrW: number, reactClass?: import('../types').ReactClass, initiative?: InitiativeExtras|null }} meta
    * @returns {Claim|null}
    */
   createClaim(d, traceId, now, meta) {
@@ -1033,6 +1045,7 @@ class Director {
     const rt = {
       claim, ended: false, wake: null, abort: new AbortController(), anchorText: anchor?.text ?? '', addrW: meta.addrW,
       crossed: meta.crossed, candidateScore: 0, reactClass: meta.reactClass, stopReason: null, llmCalls: 0,
+      initiative: meta.initiative ?? null,
     };
     this.runtimes.set(claim.id, rt);
     this.runClaim(rt).catch((e) => {
@@ -1043,9 +1056,11 @@ class Director {
   }
 
   /**
-   * Plans a claim decided elsewhere (initiative §16, WP17): same caps, pipeline and trace.
+   * Plans a claim decided elsewhere (initiative §16, late answers §8.5): same caps, pipeline and trace.
    * @param {ClaimInput} draft
-   * @param {{ addrW?: number, reason?: string }} [o]
+   * @param {{ addrW?: number, reason?: string, initiative?: InitiativeExtras|null,
+   *   cand?: import('../types').CandTrace }} [o]  initiative: the opener material handed to compose; cand: the trace's
+   *   numbers for this persona (initiative: the per-minute probability and its draw)
    * @returns {Claim|null}
    */
   submit(draft, o = {}) {
@@ -1053,9 +1068,10 @@ class Director {
     const traceId = this.tracer.newId('t');
     // the persona gates of a tick also hold here (§17.2: no initiative in a distressed channel; mutes; busy; caps)
     const gate = this.channelSilenced(draft.channelId, now) ? 'silenced' : this.gateFor(draft.personaId, draft.channelId, now);
-    const claim = gate ? null : this.createClaim(draft, traceId, now, { crossed: false, addrW: o.addrW ?? 0 });
+    const claim = gate ? null : this.createClaim(draft, traceId, now, { crossed: false, addrW: o.addrW ?? 0, initiative: o.initiative ?? null });
     this.tracer.record({
       traceId, ts: now, ch: draft.channelId, burst: draft.anchorId ? [draft.anchorId] : [], author: draft.personaId,
+      ...(o.cand ? { cands: { [draft.personaId]: { ...o.cand, claim: claim ? claim.id : null } } } : {}),
       claims: claim ? [claim.id] : [], reason: claim ? o.reason ?? `${draft.kind} ${draft.personaId}` : gate ?? 'caps',
     }, draft.kind);
     return claim;
@@ -1070,6 +1086,12 @@ class Director {
     const s0 = this.staleness(rt, 'S0');
     if (s0.action === 'cancel') {
       this.endClaim(rt, 'cancelled', s0.reason ?? 'stale');
+      return;
+    }
+    if (s0.action === 'tick') {
+      // an opener overtaken by a turn that addressed p (rule 0c): dropped, p draws again on that turn
+      this.endClaim(rt, 'cancelled', s0.reason ?? 'stale');
+      void this.tick(c.channelId, 'fresh', s0.turns ?? null, c.personaId);
       return;
     }
     if (s0.action === 'reanchor' && s0.turn) this.reanchor(rt, s0.turn, true);
@@ -1181,6 +1203,7 @@ class Director {
       llm: this.llm,
       guildEmojis: this.guildEmojis(),
       log: this.log,
+      initiative: rt.initiative ?? null,
     };
     const r = await this.composeFn(c, ctx);
     if (!r || (r.kind !== 'speak' && r.kind !== 'react' && r.kind !== 'silence')) throw new Error('résultat de composition invalide');
@@ -1255,6 +1278,7 @@ class Director {
         return;
       }
       lastSent = res.ts;
+      if (k === 0 && c.kind === 'initiative') this.noteInitiativeSent(c, res);
       // stopped while this part was being posted: it is out (cap unit and sentIds kept), the rest is dropped
       if (rt.stopReason !== null) {
         this.endClaim(rt, 'sent', rt.stopReason);
@@ -1475,6 +1499,24 @@ class Director {
     //    by other modules, which cannot reach the live claims) wins over everything
     if (this.store.mutes.until(distressScope(c.channelId), now) !== null) return cancel('distress');
     if (this.store.mutes.isMuted({ personaId: c.personaId, channelId: c.channelId }, now)) return cancel('muted');
+    // 0b. C6 hard cap (A9.1): never more than maxBotMsgsWithoutHuman bot messages since the last human turn, whatever
+    //     planned them (a claim planned below the cap may carry 2–4 parts, or land after other bots' messages).
+    //     An opener (§16) starts a new episode in a channel quiet for ≥ 45 min: its first part is not held to the
+    //     previous episode's count, which its sending resets (noteInitiativeSent); its next parts are counted again.
+    const freshOpener = c.kind === 'initiative' && c.sentIds.length === 0;
+    if (!freshOpener && this.ch(c.channelId).botMsgs >= this.cfg.turnTaking.botChain.maxBotMsgsWithoutHuman) return cancel('chain-cap');
+    // 0c. an opener (§16) is made for a quiet channel (its cue says so, its hint ignores what came after): once anyone
+    //     else spoke there since it was planned, it is dropped before its first part. A turn that addressed p and was
+    //     already decided while p was busy with the opener gets p a fresh tick on it (rule 2's path); a turn still
+    //     settling gets its own tick, where p is free again.
+    if (freshOpener && all.length) {
+      const pending = new Set(tr.undecided().map((t) => t.id));
+      const readdress = all.find((t) => !pending.has(t.id) && this.addrWeight(t, c.personaId) >= ADDRESSED_W);
+      if (readdress) {
+        return { action: 'tick', reason: 'readdressed', turns: all.filter((t) => !pending.has(t.id) && t.seq >= readdress.seq) };
+      }
+      return cancel('not-quiet');
+    }
     // 1. anchor deleted or significantly edited
     if (anchor?.deleted) return cancel('anchor-deleted');
     if (anchor && rt.anchorText && jaccard3(rt.anchorText, anchor.text) < ANCHOR_EDIT_JACCARD) return cancel('anchor-edited');
@@ -1715,6 +1757,204 @@ class Director {
     }
   }
 
+  // ───────────────────────────── initiative (§16) ─────────────────────────────
+
+  /** Channels the initiative may consider: every registered channel and every channel with a transcript. */
+  initiativeChannelIds() {
+    return [...new Set([...this.channelInfos.keys(), ...this.transcripts.channelIds()])].sort();
+  }
+
+  /**
+   * The §16 view of one channel.
+   * @param {string} id @param {number} now @param {readonly Claim[]} live  live initiative claims
+   * @returns {InitiativeChannel}
+   */
+  initiativeChannel(id, now, live) {
+    // a channel without a transcript yet keeps none (no RAM ring, no summary pass for it): its stored turns are read
+    const turns = this.transcripts.has(id)
+      ? this.transcripts.get(id).turns()
+      : this.store.turns.recent(id, { limit: 50, sinceTs: now - this.cfg.transcript.keepDays * initiative.DAY_MS });
+    /** @type {number|null} */
+    let last = null;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (isSpeech(turns[i])) {
+        last = turns[i].ts;
+        break;
+      }
+    }
+    // not watched since the start (no history merged, no live message): what happened while the engine was down is
+    // unknown, so the channel is not older-quiet than the start
+    if (!this.watched.has(id) && this.startedAt !== null) last = Math.max(last ?? -Infinity, this.startedAt);
+    const cooldownMs = this.cfg.initiative.channelCooldownMin * MIN_MS;
+    const lastInit = this.channels.get(id)?.lastInitiativeTs ?? null;
+    const cooldown = this.store.counters.count(initiative.COUNTERS.channel(id), cooldownMs, now) > 0
+      || (lastInit !== null && now - lastInit < cooldownMs);
+    return {
+      id,
+      lastSpeechTs: last,
+      silenced: this.channelSilenced(id, now),
+      lastTypingTs: this.presence.lastHumanTypingTs(id),
+      cooldown,
+      initiativeLive: live.some((c) => c.channelId === id),
+    };
+  }
+
+  /**
+   * §5.6 / §16 initiative tick of the 60 s loop (also in dryRun): core/initiative.js decides, each opener is planned
+   * through submit.
+   * @returns {Claim[]} the claims planned
+   */
+  initiativeLoop() {
+    const cfg = this.cfg.initiative;
+    if (!cfg.enabled || this.stopped || !this.personas.size) return [];
+    const now = this.clock.now();
+    const DAY = initiative.DAY_MS;
+    const live = [...this.runtimes.values()].filter((rt) => !rt.ended && rt.claim.kind === 'initiative').map((rt) => rt.claim);
+    const channels = this.initiativeChannelIds().filter((id) => this.channelInfo(id) !== null).map((id) => this.initiativeChannel(id, now, live));
+    if (!channels.length) return [];
+    const decision = initiative.initiativeTick({
+      now,
+      timeZone: this.cfg.timeZone,
+      personas: [...this.personas.values()].map((p) => ({
+        id: p.id, stats: p.stats, scale: p.cfg.scales.initiative, enabled: p.cfg.enabled && p.cfg.initiative.enabled,
+      })),
+      channels,
+      presence: { status: (p) => this.presence.status(p, now), lastHumanPostTs: () => this.presence.lastHumanPostTs() },
+      counters: {
+        persona: (p) => this.store.counters.count(initiative.COUNTERS.persona(p), DAY, now) + live.filter((c) => c.personaId === p).length,
+        server: () => this.store.counters.count(initiative.COUNTERS.server, DAY, now) + live.length,
+      },
+      allowed: (p, ch) => {
+        const info = this.channelInfo(ch);
+        return info !== null && this.policy.initiativeAllowed(p, info);
+      },
+      gate: (p, ch) => this.gateFor(p, ch, now),
+      rng: this.rng,
+      cfg,
+      budgetLevel: this.budgetLevel(),
+      breakerOpen: this.breakerOpen(),
+    });
+    /** @type {Claim[]} */
+    const out = [];
+    for (const f of decision.fired) {
+      const c = this.planInitiative(f, now);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+
+  /**
+   * An opener that fired → a claim of kind `initiative` (plan `opener`, no anchor), through submit.
+   * @param {InitiativeFire} f @param {number} now
+   * @returns {Claim|null}
+   */
+  planInitiative(f, now) {
+    const info = this.personas.get(f.personaId);
+    if (!info) return null;
+    const tr = this.transcripts.get(f.channelId);
+    const minute = Math.floor(now / MIN_MS);
+    const twin = this.presence.twinState(f.personaId, f.channelId, now);
+    const mode = this.modeFor(f.personaId, f.channelId, now);
+    const plan = this.planFor(f.personaId, { ctxType: 'opener', scene: OPENER_SCENE, twin, mode, anchor: null, quietMs: f.quietMs },
+      this.rng.fork('plan-initiative', f.personaId, f.channelId, minute));
+    const extras = this.openerExtras(info, f.channelId, now, mode, this.rng.fork('opener', f.personaId, f.channelId, minute));
+    const typing = Math.round(timing.typingMs(info.stats, plan.estChars, null, { timing: this.cfg.timing }));
+    /** @type {import('../types').ClaimCond} */
+    const cond = this.presence.engaged(f.personaId, now) ? 'engaged' : 'cold';
+    return this.submit({
+      personaId: f.personaId, channelId: f.channelId, kind: 'initiative', anchorId: null, createdSeq: tr.version, cond,
+      L: typing, sendAt: now + typing, plan, forceReply: false,
+    }, {
+      reason: `initiative ${f.personaId}${extras.hook ? ` ${extras.hook}` : ''}${extras.pingUserId ? ' ping' : ''}`,
+      initiative: extras,
+      cand: { gate: null, h: Number(f.p.toPrecision(4)), u: Number(f.u.toFixed(6)), fired: true, twin, cond, L: typing },
+    });
+  }
+
+  /**
+   * §16 opener material: the hint (a plan fact due today, an open question of the channel's last summary, else a seed
+   * in its window or a mode seed) and the only ping allowed. Read failures leave the hint out.
+   * @param {PersonaInfo} info @param {string} channelId @param {number} now @param {Mode} mode @param {Rng} rng
+   * @returns {InitiativeExtras}
+   */
+  openerExtras(info, channelId, now, mode, rng) {
+    const tz = this.cfg.timeZone;
+    const twin = info.personId;
+    /** @type {import('./initiative').HookFact[]} */
+    let facts = [];
+    /** @type {import('./initiative').HookSummary|null} */
+    let summary = null;
+    /** @type {string[]} */
+    let modeSeeds = [];
+    try {
+      facts = this.usableFacts(this.store.facts.active({ now, origin: 'chat', limit: 500 }));
+    } catch (e) {
+      this.log.debug('faits indisponibles pour une initiative', { error: e instanceof Error ? e.name : 'erreur' });
+    }
+    try {
+      summary = this.store.summaries.list(channelId, 20).find((r) => !r.stale) ?? null;
+    } catch (e) {
+      this.log.debug('résumé indisponible pour une initiative', { error: e instanceof Error ? e.name : 'erreur' });
+    }
+    try {
+      const s = mode.initiativeSeeds?.(info.runtime, { channelId, now, personaId: info.id });
+      if (Array.isArray(s)) modeSeeds = s;
+    } catch {
+      modeSeeds = [];
+    }
+    const seeds = initiative.activeSeeds(info.cfg.initiative.seeds, modeSeeds, now, tz);
+    const hook = initiative.pickHook({
+      facts, summary, seeds, twinPersonId: twin, isPerson: (p) => this.people.person(p) !== null, now, timeZone: tz, rng,
+    });
+    const candidates = [...this.people.persons.values()].filter((p) => p.userIds.length > 0).map((p) => ({
+      personId: p.personId, userId: p.userIds[0], name: this.people.displayName(p.personId), lastPostTs: this.presence.lastAnywhere(`h:${p.personId}`),
+    }));
+    const pingRate = info.stats?.initiative?.pingRate ?? 0;
+    const ping = initiative.pickPing({ pingRate, candidates, twinPersonId: twin, affinity: info.stats?.affinity, now, rng });
+    const cue = initiative.openerCue({ hook, subjectName: hook?.kind === 'plan' ? this.people.displayName(hook.subject) : null, ping });
+    return { cue, pingUserId: ping?.userId ?? null, pingRate, hook: hook?.kind ?? null };
+  }
+
+  /**
+   * The facts an opener's hint may read, through the same read-time gate as the prompt's MÉMOIRE section: the injected
+   * Memory's (persona/memory.js: the privacy gate with its denylist, nothing derived from a summary gone stale, A7.9),
+   * else the privacy gate alone. The hint must not be a weaker path to the prompt than the memory block.
+   * @param {readonly import('../store/repos').Fact[]} facts
+   * @returns {import('../store/repos').Fact[]}
+   */
+  usableFacts(facts) {
+    const m = this.memory;
+    if (m && typeof m._usable === 'function' && typeof m._staleCache === 'function') {
+      const staleOf = m._staleCache();
+      return facts.filter((f) => m._usable(f, staleOf));
+    }
+    return facts.filter((f) => factAllowed({ category: f.category, text: f.text }));
+  }
+
+  /**
+   * A sent opener (its first part) counts in the rolling 24 h windows (persona, server) and starts the channel's
+   * cooldown (store counters: they survive a restart). It also starts a new episode for the chain caps (§16 "replies to
+   * openers follow normal turn-taking, so the chain caps apply"): the channel was quiet for ≥ 45 min, so the bot
+   * chain counters restart from the opener itself (k = 0 until its own tick counts it; one bot message, counted here
+   * when the gateway echoed it before the send returned, else by the echo). Without it, a channel that once reached
+   * maxBotMsgsWithoutHuman without a human would never hear an opener (S0 rule 0b) nor any reply to one.
+   * @param {Claim} c @param {{ id: string, ts: number }} sent
+   */
+  noteInitiativeSent(c, sent) {
+    const ts = sent.ts;
+    const ch = this.ch(c.channelId);
+    ch.lastInitiativeTs = ts;
+    ch.k = 0;
+    ch.botMsgs = this.transcripts.get(c.channelId).get(sent.id) ? 1 : 0;
+    try {
+      this.store.counters.add(initiative.COUNTERS.persona(c.personaId), 1, ts);
+      this.store.counters.add(initiative.COUNTERS.server, 1, ts);
+      this.store.counters.add(initiative.COUNTERS.channel(c.channelId), 1, ts);
+    } catch (e) {
+      this.log.warn('compteurs d’initiative non mis à jour', { claim: c.id, error: e instanceof Error ? e.name : 'erreur' });
+    }
+  }
+
   // ───────────────────────────── late answers (§8.5) ─────────────────────────────
 
   /** @param {LateDraft} d @param {number} now */
@@ -1754,4 +1994,4 @@ class Director {
   }
 }
 
-module.exports = { Director, jaccard3, distressScope, resolveModeA8, STOP_EMOJIS, MAX_PERSONA_CALLS };
+module.exports = { Director, jaccard3, distressScope, STOP_EMOJIS, MAX_PERSONA_CALLS };

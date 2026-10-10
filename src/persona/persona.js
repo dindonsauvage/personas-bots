@@ -122,7 +122,7 @@ class PersonaRuntime {
     this.styleCard = renderStyleCard(this.stats, this.lexicon);
   }
 
-  /** threshold_P (§14 selection): from the index meta, null = none. */
+  /** Index meta `threshold` (unused: threshold_P is stats.scoreThreshold, A8.5). */
   get threshold() {
     return this.retriever?.threshold ?? null;
   }

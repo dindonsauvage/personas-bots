@@ -18,7 +18,11 @@
     "schemas": "node scripts/emit-schemas.js",
     "smoke:llm": "node --disable-warning=ExperimentalWarning scripts/smoke-llm.js",
     "pipeline": "node --disable-warning=ExperimentalWarning scripts/pipeline/run.js",
-    "data:pack": "node scripts/pack-deploy.js"
+    "sim": "node --disable-warning=ExperimentalWarning sim/run.js",
+    "sim:scenarios": "node --disable-warning=ExperimentalWarning sim/run.js --mode scenario",
+    "eval:turns": "node --disable-warning=ExperimentalWarning eval/turns.js",
+    "eval:smoke": "node --disable-warning=ExperimentalWarning --max-old-space-size=4096 eval/smoke.js",
+    "data:pack": "node --disable-warning=ExperimentalWarning scripts/pack-deploy.js"
   },
   "author": "Ambi",
   "license": "ISC",

@@ -12,6 +12,8 @@
  * `vocativeOnly` alias counts only at a vocative position, names joined by "et" share one position (so "camille et
  * sam vous venez ?" addresses both, even when "sam" is vocativeOnly), and `m:'case'` aliases are enforced ("JO" ≠
  * "jo") whatever People does with case.
+ * A vocative name is an address (0.7) only with a 2nd person, a question or an imperative in its message; bare, it is
+ * 0.5 (AMENDMENTS A9.4).
  * The vocative/reference rules were tuned on the dev split only (AMENDMENTS A8.2): third-person clauses, object verbs,
  * quotes, enumerations, "et X ?" and bare-name answers are references (namePositionDetail names the deciding rule;
  * `node eval/turns.js --addressing` measures the precision per signal).
@@ -76,8 +78,12 @@ const {
 /** @typedef {{ w: number, why: BotAddressWhy, msgId: string }} Entry */
 /** @typedef {{ userId: string, personId: PersonId|null, personaId: PersonaId|null, key: string }} Self */
 
-/** Signal weights (§7.1). */
-const W = Object.freeze({ mention: 1, reply: 1, botAlias: 0.9, vocative: 0.7, reference: 0.3, continuity: 0.6 });
+/**
+ * Signal weights (§7.1). A9.4: a vocative name counts 0.7 only when its message also speaks to someone (2nd person),
+ * asks (question) or tells (imperative); a bare vocative ("alex trop drôle", "merci alex") is 0.5, below the 0.7 of
+ * an address (it was answered no more often than the previous speaker).
+ */
+const W = Object.freeze({ mention: 1, reply: 1, botAlias: 0.9, vocative: 0.7, bareVocative: 0.5, reference: 0.3, continuity: 0.6 });
 /** A target is explicit from this weight (§7.2 explicitOtherTarget). */
 const EXPLICIT_MIN = 0.7;
 /** Name resolved to an AWAY twin's bot in a real-life scene (§7.2). */
@@ -141,6 +147,40 @@ const THIRD_SUBJECT_RE = /(?<![\p{L}\p{N}-])(?:il|elle)(?![\p{L}\p{N}'-])/u;
 const IMPERSONAL_RE = /(?<![\p{L}\p{N}'-])il (?:faut|fallait|y a|y'a|ya|parait|pleut|reste|manque)(?![\p{L}\p{N}-])/gu;
 const NEXT_WORD_RE = /^\s*([\p{L}\p{N}]+(?:['-][\p{L}\p{N}]+)*'?)/u;
 const PREV_WORD_RE = /([\p{L}\p{N}]+(?:['-][\p{L}\p{N}]+)*'?)\s*$/u;
+/**
+ * A9.4 imperative cue (folded text): a request word anywhere ("stp", "svp"), a pronominal imperative ("dis-moi",
+ * "calme-toi", "vas-y"), or a clause opening (interjections and the names skipped) on a verb used as an imperative
+ * ("regarde alex", "alex, viens voir"). Verbs whose 3rd person reads as often as their imperative in a statement
+ * about someone ("alex joue ce soir") are left out.
+ */
+const REQUEST_RE = /(?<![\p{L}\p{N}'-])(?:stp|svp|pls|plz|steuplait|stoplait|s'il (?:te|vous) pla[iî]t)(?![\p{L}\p{N}'-])/u;
+const PRONOMINAL_IMPERATIVE_RE = /(?<![\p{L}\p{N}'-])(?!rendez-vous)\p{L}{2,}-(?:moi|toi|nous|vous|le|la|les|lui|leur|en|y)(?![\p{L}\p{N}'-])/u;
+const IMPERATIVE_VERBS = new Set(['viens', 'venez', 'va', 'vas', 'vazy', 'vasy', 'allez', 'regarde', 'regardez', 'ecoute', 'ecoutez',
+  'attends', 'attend', 'attendez', 'arrete', 'arretez', 'dis', 'dites', 'fais', 'faites', 'envoie', 'envoyez', 'montre', 'montrez',
+  'donne', 'donnez', 'prends', 'prenez', 'mets', 'mettez', 'laisse', 'laissez', 'lache', 'calme', 'tiens', 'tenez', 'reponds',
+  'repondez', 'rejoins', 'rejoignez', 'ramene', 'raconte', 'racontez', 'explique', 'expliquez', 'ouvre', 'essaie', 'essaye', 'lis',
+  'lisez', 'ecris', 'appelle', 'bouge', 'bougez', 'sors', 'oublie', 'avoue', 'imagine', 'tais', 'taisez', 'ferme', 'check', 'go',
+  'rentre', 'reveille', 'cherche', 'aide', 'aidez', 'invite', 'lance', 'clique', 'mp', 'dm']);
+const CLAUSE_WORD_RE = /[\p{L}\p{N}]+(?:['-][\p{L}\p{N}]+)*'?/gu;
+
+/**
+ * A9.4: the message tells someone to do something (see REQUEST_RE, PRONOMINAL_IMPERATIVE_RE, IMPERATIVE_VERBS).
+ * @param {string} folded  the message's folded name text
+ * @param {readonly { start: number, end: number }[]} names  name spans in `folded`, blanked before reading clauses
+ * @param {CompiledLexicons} lex
+ */
+function imperativeCue(folded, names, lex) {
+  if (REQUEST_RE.test(folded) || PRONOMINAL_IMPERATIVE_RE.test(folded)) return true;
+  let text = folded;
+  for (const s of names) text = `${text.slice(0, s.start)}${' '.repeat(s.end - s.start)}${text.slice(s.end)}`;
+  for (const clause of text.split(/[.!?,;:\n]/u)) {
+    for (const [word] of clause.matchAll(CLAUSE_WORD_RE)) {
+      if (IMPERATIVE_VERBS.has(word)) return true;
+      if (!lex.filler(word) && !lex.laughToken(word)) break;
+    }
+  }
+  return false;
+}
 
 /** @param {number} x */
 const r6 = (x) => Math.round(x * 1e6) / 1e6;
@@ -281,6 +321,7 @@ function dislocated(before, secondPerson) {
  * @typedef {object} NameContext
  * @property {boolean} [answer]  the previous turn of another speaker (≤ 3 min) asked a question: a message that is only
  *   a name answers it ("c'est qui ?" → "camille")
+ * @property {boolean} [question]  the message asks something (A9.4: a vocative with a question is an address)
  */
 
 /**
@@ -416,7 +457,8 @@ function nameTextOf(m, info, people) {
 }
 
 /**
- * Name weights of one message: 0.7 vocative, 0.3 reference; `vocativeOnly` aliases only count as vocatives.
+ * Name weights of one message: 0.7 vocative with a 2nd person, a question or an imperative in the message, 0.5 bare
+ * vocative (A9.4), 0.3 reference; `vocativeOnly` aliases only count at a vocative position.
  * Spans inside a bot alias ("faux camille") and the author's own name are skipped.
  * @param {string} text  nameTextOf(…)
  * @param {boolean} secondPerson
@@ -443,13 +485,17 @@ function nameWeights(text, secondPerson, people, botSpans, lex, self, ctx = {}) 
 
   /** @type {Map<PersonId, number>} */
   const out = new Map();
+  /** @type {boolean|null} A9.4 cue, computed once when a vocative is found */
+  let cue = null;
   for (let i = 0; i < spans.length;) {
     let j = i;
     while (j + 1 < spans.length && spans[j + 1].start >= spans[j].end && COORD_RE.test(F.slice(spans[j].end, spans[j + 1].start))) j++;
     const pos = namePosition(F, spans[i].start, spans[j].end, secondPerson, lex, ctx);
+    if (pos === 'vocative' && cue === null) cue = secondPerson || ctx.question === true || imperativeCue(F, spans, lex);
+    const w = pos === 'vocative' ? (cue ? W.vocative : W.bareVocative) : W.reference;
     for (const m of spans.slice(i, j + 1)) {
       if (m.personId === self.personId || (pos === 'reference' && m.mode === 'vocativeOnly')) continue;
-      out.set(m.personId, Math.max(out.get(m.personId) ?? 0, pos === 'vocative' ? W.vocative : W.reference));
+      out.set(m.personId, Math.max(out.get(m.personId) ?? 0, w));
     }
     i = j + 1;
   }
@@ -476,7 +522,8 @@ function entriesOut(map) {
  * so that scene.ctxTypeFor(p) sees it.
  *
  * - `bots` / `humans`: max over the burst's messages of mention 1.0, reply 1.0, bot alias 0.9 ("le bot" when a
- *   single persona spoke in the last 10 turns), name 0.7 vocative / 0.3 reference (twin-aware), continuity 0.6.
+ *   single persona spoke in the last 10 turns), name 0.7 vocative with a 2nd person, question or imperative / 0.5
+ *   bare vocative (A9.4) / 0.3 reference (twin-aware), continuity 0.6.
  *   Each message is read from its own author's point of view (§7.1 "per message m, author a"), so a burst that
  *   mixes authors is handled too.
  * - `explicitOtherTarget`: some target has w ≥ 0.7 (per candidate, use explicitOtherTargetFor).
@@ -533,7 +580,7 @@ function analyze(burst, transcript, people, twinState, scene, opts = {}) {
       if (p) signal({ kind: 'bot', id: p }, W.botAlias, 'botAlias');
     }
     const answer = answersQuestion(self, history, m.ts, lex);
-    for (const [personId, w] of nameWeights(text, info.secondPerson, people, botSpans, lex, self, { answer })) {
+    for (const [personId, w] of nameWeights(text, info.secondPerson, people, botSpans, lex, self, { answer, question: info.question })) {
       put({ kind: 'human', id: personId }, w, 'name', m.id);
       // twin-aware (§7.2): the name also reaches the bot while its human is AWAY, never the author's own bot
       const p = people.personaOfPerson(personId);
@@ -602,6 +649,7 @@ module.exports = {
   anchorOf,
   namePosition,
   namePositionDetail,
+  imperativeCue,
   W,
   EXPLICIT_MIN,
   ANY_PERSONA,

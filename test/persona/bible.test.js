@@ -63,7 +63,7 @@ test('selectBible: opinions by keyword hits (≤ 4), relations of the people pre
   assert.equal(selectBible(b, { peopleInWindow: [], windowFolded: 'Le RAID' }).lore.length, 1);
 });
 
-test('selectBible: limits (4 opinions, 6 relations, 4 lore, 50 tokens per relation)', () => {
+test('selectBible: limits (4 opinions, 6 relations, 4 lore, 90 tokens per relation, A9.6)', () => {
   const b = parseBible(BIBLE);
   const many = {
     ...b,
@@ -75,7 +75,8 @@ test('selectBible: limits (4 opinions, 6 relations, 4 lore, 50 tokens per relati
   assert.equal(sel.opinions.length, 4);
   assert.equal(sel.relations.length, 6);
   assert.equal(sel.lore.length, 4);
-  for (const r of sel.relations) assert.ok(estimateTokens(r.text) <= 50, 'relation clipped to 50 tokens');
+  for (const r of sel.relations) assert.ok(estimateTokens(r.text) <= 90, 'relation clipped to 90 tokens');
+  assert.ok(sel.relations.every((r) => estimateTokens(r.text) > 50), 'longer than the old 50-token clip');
   assert.ok(sel.relations[0].text.endsWith('…'));
 });
 

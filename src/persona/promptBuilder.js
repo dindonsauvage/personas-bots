@@ -114,14 +114,14 @@ const MIN_SHOTS = 4;
 
 /**
  * @typedef {object} PromptBudgets  tokens (chars / 3.6)
- * @property {number} system  §10.1 ≈ 1.3–1.6k
+ * @property {number} system  ≈ 1.5–2.1k (measured on the real bibles, A9.6; §10.1 said 1.3–1.6k)
  * @property {number} shots  §10.1 ≤ 960
  * @property {number} live  §10.1 ≤ 1.5k
  * @property {number} total
  */
 
-/** @type {Readonly<PromptBudgets>} */
-const DEFAULT_BUDGETS = Object.freeze({ system: 1700, shots: 960, live: 1500, total: 4160 });
+/** A9.6 budgets. @type {Readonly<PromptBudgets>} */
+const DEFAULT_BUDGETS = Object.freeze({ system: 2100, shots: 960, live: 1500, total: 4400 });
 
 /** §18: a mode's prompt section is at most this long. */
 const MODE_SECTION_TOKENS = 200;

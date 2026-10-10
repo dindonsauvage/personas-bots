@@ -80,8 +80,17 @@ test('shadow metrics: calibration of h against "speaks within H", volume, latenc
   assert.equal(m.settle.ticks, 3);
   assert.equal(m.settle.insideRealBurst, 1);
   assert.equal(m.settle.accuracy, 0.6667);
-  assert.equal(m.gates.settle, false);
+  assert.equal(m.gatesOriginal.settle, false);
   assert.equal(m.gates.calibration.ok, null, 'no persona with 300 positives');
+  assert.equal(m.gates.calibrationMonthly, null);
+  // A9.5 volume: Σh / Σy (autre: 0.8 + 0.05 over 1 positive), no persona with 50 positives → no verdict
+  assert.deepEqual(m.volumeA95.byPersona.autre, { sumH: 0.85, sumY: 1, ratio: 0.85, active: false });
+  assert.equal(m.gates.volume, null);
+  // A9.5 settle: the bot's send at +16 s lands between m1 (Léa) and m2 (Alex): not inside a burst; Alex's m2 neither
+  assert.equal(m.interruption.bot.n, 1);
+  assert.equal(m.interruption.bot.inside, 0);
+  assert.equal(m.interruption.real.n, 2);
+  assert.equal(m.gates.settle, true);
   assert.equal(H, 300_000);
 });
 
@@ -107,7 +116,10 @@ test('closed metrics: chains, cap violations, bot share, cancels and [rien]', ()
   const agg = E.aggregateClosed([m, { ...m, chains: [1], violations: { chain: 0, botMsgs: 0, botMsgsSent: 0, personaPerHour: 0, channelPerHour: 0 } }]);
   assert.equal(agg.runs, 2);
   assert.equal(agg.runsWithViolation, 1);
-  assert.equal(agg.gates.capViolations, false);
+  assert.equal(agg.gates.capViolations, true, 'A9.5: nothing posted over a cap (6 bot messages in a row is the cap itself)');
+  assert.equal(agg.gatesOriginal.capViolations, false, 'plan time: a claim planned at k = maxChain');
+  assert.equal(agg.runsWithPlanViolation, 1);
+  assert.equal(agg.runsWithPostedViolation, 0);
   assert.deepEqual(agg.chainLength.distribution, { 1: 1, 3: 1, 6: 1 });
   assert.equal(agg.chainLength.max, 6);
   assert.equal(agg.rienRate, 0.5);
@@ -214,6 +226,53 @@ test('closed metrics: a claim planned below the bot-message cap whose parts carr
   assert.equal(m.violations.botMsgs, 0, 'every claim was planned below the cap');
   assert.equal(m.violations.botMsgsSent, 1, '9 bot messages without a human (cap 6)');
   assert.equal(E.aggregateClosed([m]).gates.capViolations, false);
+  assert.equal(E.aggregateClosed([m]).gatesOriginal.capViolations, true, 'the plan-time check sees nothing');
+});
+
+test('closed metrics (A9.5): bot messages vs the real persona humans of the same conversation, same hours', () => {
+  const run = { mode: 'closed', startTs: T, endTs: T + 3 * 3_600_000, hours: 3, maxChain: 4, maxBotMsgsWithoutHuman: 6 };
+  const turns = [
+    { id: 'h1', ch: 'c', ts: T + 1000, a: 'h:lea', sp: 1, rt: null },
+    { id: 'b1', ch: 'c', ts: T + 20_000, a: 'p:exemple', sp: 1, rt: null },
+    { id: 'b2', ch: 'c', ts: T + 40_000, a: 'p:autre', sp: 1, rt: null },
+    { id: 'h2', ch: 'c', ts: T + 60_000, a: 'h:lea', sp: 1, rt: null },
+    { id: 'b3', ch: 'c', ts: T + 80_000, a: 'p:exemple', sp: 1, rt: null },
+    { id: 'b4', ch: 'c', ts: T + 4 * 3_600_000, a: 'p:exemple', sp: 1, rt: null }, // after the run's hours
+  ];
+  const a = E.closedMetrics(run, turns, [], [], { realPersonaMsgs: 4 });
+  assert.deepEqual(a.volume, { bot: 3, real: 4, hours: 3 });
+  const b = E.closedMetrics(run, turns.slice(0, 3), [], [], { realPersonaMsgs: 0 });
+  const agg = E.aggregateClosed([a, b]);
+  assert.equal(agg.volume?.bot, 5);
+  assert.equal(agg.volume?.real, 4);
+  assert.equal(agg.volume?.ratio, 1.25);
+  assert.equal(agg.volume?.runsWithoutRealPersona, 1);
+  assert.equal(agg.gates.volume, true, 'within ±25 %');
+  assert.equal(E.aggregateClosed([a, b, b]).gates.volume, false);
+  assert.equal(E.aggregateClosed([E.closedMetrics(run, turns, [], [])]).gates.volume, null, 'no reference, no verdict');
+});
+
+test('interruptions (A9.5): a message between two turns of one other author ≤ 60 s apart is inside his burst', () => {
+  const idx = new Map([['c', [
+    { id: 'a1', ch: 'c', ts: T, a: 'h:lea', sp: 1, rt: null },
+    { id: 'p1', ch: 'c', ts: T + 10_000, a: 'tf:exemple', sp: 1, rt: null }, // inside Léa's burst (T → T + 30 s)
+    { id: 'a2', ch: 'c', ts: T + 30_000, a: 'h:lea', sp: 1, rt: null },
+    { id: 'a3', ch: 'c', ts: T + 100_000, a: 'h:lea', sp: 1, rt: null },
+    { id: 'a4', ch: 'c', ts: T + 130_000, a: 'h:lea', sp: 1, rt: null },
+    { id: 'p2', ch: 'c', ts: T + 200_000, a: 'tf:exemple', sp: 1, rt: null }, // after Léa: not inside
+    { id: 'p3', ch: 'c', ts: T + 205_000, a: 'tf:autre', sp: 1, rt: null }, // between two of Camille's turns? no: p2 then p4 are hers
+    { id: 'p4', ch: 'c', ts: T + 210_000, a: 'tf:exemple', sp: 1, rt: null },
+  ]]]);
+  const sends = new Map([['c', [
+    { ts: T + 20_000, p: 'autre' }, // between Camille's p1 and Léa's a2: not inside one author's burst
+    { ts: T + 115_000, p: 'autre' }, // inside Léa's burst a3 → a4
+    { ts: T + 207_000, p: 'exemple' }, // between her own twin's turns: skipped, then p3 (Alex) and nothing after → not inside
+  ]]]);
+  const r = E.interruptions(/** @type {any} */ (idx), sends, () => true);
+  assert.deepEqual(r.real, { n: 4, inside: 2, rate: 0.5 }, 'p1 inside Léa, p3 inside Camille (p2 → p4, 10 s)');
+  assert.deepEqual(r.bot, { n: 3, inside: 1, rate: 0.3333 });
+  assert.deepEqual(r.byPersona.autre.bot, { n: 2, inside: 1, rate: 0.5 });
+  assert.equal(E.monthOf(Date.UTC(2026, 6, 31, 23, 30)), '2026-08', 'Paris month');
 });
 
 test('closed metrics: a claim planned deep in a chain that lands after a human turn starts a chain of 1 (review fix)', () => {
@@ -284,7 +343,8 @@ test('runMetrics reads a run directory and writes nothing but numbers', () => {
     assert.equal(r.mode, 'shadow');
     assert.equal(r.shadow.byPersona.autre.nPos, 1);
     const text = E.formatRunMetrics(r);
-    assert.match(text, /settle : 0\.6667/);
+    assert.match(text, /settle \(d'origine\) : 0\.6667/);
+    assert.match(text, /interruptions \(A9\.5\)/);
     assert.match(text, /volume : 1 msg\/h simulés vs 2 réels/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -313,7 +373,7 @@ test('shadow metrics: realized bot latency vs the latency reference (gates revie
   assert.deepEqual(E.realizedLatencies(run, ticks, claims), { addressed: [15_000], engaged: [], cold: [] }, 'first part sent − burst end');
   const without = E.shadowMetrics(run, turns, ticks, claims);
   assert.equal(without.latencyUncond, undefined);
-  assert.equal(without.gates.latencyUncond, null);
+  assert.equal(without.gates.latency, null, 'A9.5 latency gate: the step-05 reference');
   const m = E.shadowMetrics(run, turns, ticks, claims, { addressed: [20_000], engaged: [], cold: [] });
   const lu = m.latencyUncond;
   assert.ok(lu);
@@ -321,8 +381,11 @@ test('shadow metrics: realized bot latency vs the latency reference (gates revie
   assert.equal(lu.addressed.nSim, 1);
   assert.equal(lu.addressed.nReal, 1);
   assert.equal(lu.engaged.ks, null);
-  assert.equal(m.gates.latencyUncond, false);
-  assert.match(E.formatRunMetrics({ mode: 'shadow', from: run.from, to: run.to, model: 'x', shadow: m }), /référence \(étape 05\) addressed : KS 1/);
+  assert.equal(m.gates.latency, false);
+  const text = E.formatRunMetrics({ mode: 'shadow', from: run.from, to: run.to, model: 'x', shadow: m });
+  assert.match(text, /référence \(étape 05\) addressed : KS 1/);
+  assert.match(text, /latence réalisée vs référence KS ≤ 0\.2 → NON/);
+  assert.match(text, /latence A9\.5 \(réalisée vs référence étape 05\) → NON/);
 });
 
 test('loadLatencyReference reads step-03 bursts and the persons\' speech from a corpus (synthetic)', () => {
