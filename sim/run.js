@@ -7,7 +7,9 @@
  *   node sim/run.js --mode shadow --from 2026-07-01 --to 2026-10-09 --channels "general|jeux" --personas all \
  *                   --llm stub|cache|live --index eval --compose none|teacher --seed 42 --out data/sim/runs/<ts>
  *   node sim/run.js --mode closed --seed-from <convId>|random --hours 3 --humans nonpersona|none --personas all \
- *                   --llm stub|cache|live --compose real|placeholder --runs N --out data/sim/runs/<ts>
+ *                   --llm stub|cache|live --compose real|placeholder --runs N [--initiative] [--swap] --out data/sim/runs/<ts>
+ *   (--config <file>|-: the global config the run starts from; default <data>/config.json when present, so the live
+ *   caps and personaScales apply; "-" = the schema defaults)
  *   node sim/run.js --mode scenario --scenarios "sim/scenarios/*.json" --llm stub        # CI, no key
  *
  * Shadow and closed runs read data/ (corpus, people, stats, models) and write their records under --out (default
@@ -40,12 +42,16 @@ const REPO_ROOT = path.resolve(__dirname, '..');
  * @property {number} runs
  * @property {number} prefix  closed: turns of the real prefix
  * @property {string} scenarios
- * @property {string|null} config  a v2 global config file whose settings the run starts from
+ * @property {string|null} config  the global config file the run starts from (v2, or the live v1 file with its v2
+ *   sections); null: `<data>/config.json` when it exists, else the defaults; "-": the defaults
  * @property {'error'|'warn'|'info'|'debug'} logLevel
  * @property {boolean} features  shadow: keep the 18 features of every candidate in ticks.jsonl
  * @property {number} composeLimit  shadow --compose teacher without eval cases: at most this many compositions
  * @property {number} warmupH  shadow: hours of history loaded before --from (presence, transcript)
  * @property {boolean} oraclePlan  shadow --compose teacher: the plan's length bucket and parts come from the real reply
+ * @property {boolean} initiative  closed: §16 on (WP17), the other channels' humans replayed as presence
+ * @property {boolean} swap  closed: "no twin present" runs (A11.7): each conversation once per persona, only that
+ *   persona's human replaced by its bot, every other human (other personas' humans included) replayed verbatim
  */
 
 /**
@@ -58,7 +64,7 @@ function parseArgs(argv) {
     mode: 'scenario', data: path.join(REPO_ROOT, 'data'), from: null, to: null, channels: null, personas: 'all', llm: 'stub',
     index: 'eval', compose: 'none', seed: '42', out: null, seedFrom: null, split: 'dev', hours: 3, humans: 'nonpersona', runs: 1,
     prefix: 20, scenarios: path.join(REPO_ROOT, 'sim', 'scenarios', '*.json'), config: null, logLevel: 'warn', features: false,
-    composeLimit: 50, warmupH: 24, oraclePlan: false,
+    composeLimit: 50, warmupH: 24, oraclePlan: false, initiative: false, swap: false,
   };
   let composeSet = false;
   /** @param {number} i @param {string} name */
@@ -100,12 +106,18 @@ function parseArgs(argv) {
       case '--runs': a.runs = Math.max(1, Math.floor(num(i++, arg))); break;
       case '--prefix': a.prefix = Math.max(1, Math.floor(num(i++, arg))); break;
       case '--scenarios': a.scenarios = value(i++, arg); break;
-      case '--config': a.config = path.resolve(value(i++, arg)); break;
+      case '--config': {
+        const v = value(i++, arg);
+        a.config = v === '-' ? '-' : path.resolve(v);
+        break;
+      }
       case '--log-level': a.logLevel = oneOf(value(i++, arg), /** @type {const} */ (['error', 'warn', 'info', 'debug']), arg); break;
       case '--features': a.features = true; break;
       case '--compose-limit': a.composeLimit = Math.max(0, Math.floor(num(i++, arg))); break;
       case '--warmup-h': a.warmupH = Math.max(0, num(i++, arg)); break;
       case '--oracle-plan': a.oraclePlan = true; break;
+      case '--initiative': a.initiative = true; break;
+      case '--swap': a.swap = true; break;
       default: throw new Error(`option inconnue : ${arg}`);
     }
   }
@@ -113,6 +125,7 @@ function parseArgs(argv) {
   if (a.mode === 'shadow' && !['none', 'teacher'].includes(a.compose)) throw new Error('--mode shadow : --compose none|teacher');
   if (a.mode === 'closed' && !['real', 'placeholder'].includes(a.compose)) throw new Error('--mode closed : --compose real|placeholder');
   if (a.mode === 'scenario' && a.llm !== 'stub') throw new Error('--mode scenario : --llm stub uniquement (CI, sans clé)');
+  if ((a.initiative || a.swap) && a.mode !== 'closed') throw new Error('--initiative et --swap : --mode closed uniquement');
   if (!Number.isFinite(a.hours) || a.hours <= 0) throw new Error('--hours : nombre d’heures positif attendu');
   return a;
 }

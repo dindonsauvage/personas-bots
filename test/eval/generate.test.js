@@ -79,12 +79,14 @@ test('generate: one triple per case, from the real prefix, the persona\'s human 
   /** @param {Triple} t */
   const promptsOf = (t) => prompts.filter((p) => p.seed === hash32(`42|${t.caseId}`) % 2_147_483_647);
   for (const t of triples) assert.ok(promptsOf(t).length >= 1, 'each case made its call');
-  const uniq = /** @type {Triple} */ (triples.find((t) => t.real.join('\n') === MARKS.unique));
-  const banter = /** @type {Triple} */ (triples.find((t) => t.real.join('\n') === MARKS.banter));
-  assert.ok(promptsOf(uniq).every((p) => p.user.includes(MARKS.question) && !p.user.includes(MARKS.unique)));
-  assert.ok(promptsOf(banter).every((p) => p.user.includes(MARKS.unique) && !p.user.includes(MARKS.banter)), 'the earlier answer is context, the answer is not');
-  const camPrompt = prompts.find((p) => p.persona === 'exemple' && p.user.includes(MARKS.question) && !p.user.includes(MARKS.unique));
-  assert.ok(camPrompt, 'the case answering the question is composed from the prefix that stops before the answer');
+  // one of Camille's answers of the marked exchange is a case (A11.6: not both, the later one shows the earlier one)
+  /** @type {string[]} */
+  const answers = [MARKS.unique, MARKS.banter];
+  const marked = /** @type {Triple} */ (triples.find((t) => answers.includes(t.real.join('\n'))));
+  const asked = marked.real.join('\n') === MARKS.unique ? MARKS.question : MARKS.followUp;
+  assert.ok(promptsOf(marked).every((p) => p.user.includes(asked) && !p.user.includes(marked.real.join('\n'))),
+    'the case is composed from the prefix that stops before the answer');
+  assert.ok(promptsOf(marked).every((p) => p.persona === 'exemple'));
   assert.ok(prompts.filter((p) => p.persona === 'exemple').some((p) => p.user.includes('Camille (toi)')));
   assert.ok(!all.includes('(bot)'), 'no human of the prefix is shown as a bot');
   assert.ok(!all.includes('(le vrai)'), 'the twin is away: his past lines are the persona\'s own');
@@ -156,4 +158,26 @@ test('generate: an LLM failure is a silence, never a crash; --llm live refuses t
   const { triples } = readRun(r.dir);
   assert.ok(triples.every((t) => t.generated.kind === 'silence' && /^llm:/.test(String(t.generated.reason))));
   await assert.rejects(generate(args({ name: 'gen-d', llm: 'live', perPersona: 1 })), /pas d'accès réseau/);
+});
+
+test('A11.1: each case sees the persona\'s lines generated for its earlier cases as ownOutputs (case order)', async () => {
+  const line = 'ce boss abuse';
+  const r = await generate(args({ name: 'gen-own' }), { stub: { responder: () => ({ choices: [line] }) } });
+  const { triples } = readRun(r.dir);
+  for (const p of ['exemple', 'autre']) {
+    const mine = triples.filter((t) => t.personaId === p);
+    assert.ok(mine.length > 1);
+    // the first case says it; every later case of the same persona would repeat it → rejected, silence
+    assert.equal(mine.filter((t) => t.generated.kind === 'speak').length, 1, p);
+  }
+  const { ownOutputsBefore } = require('../../eval/generate');
+  /** @type {any[]} */
+  const cases = [{ caseId: 'a', personaId: 'x' }, { caseId: 'b', personaId: 'y' }, { caseId: 'c', personaId: 'x' }, { caseId: 'd', personaId: 'x' }];
+  /** @type {Map<string, any>} */
+  const done = new Map([
+    ['a', { generated: { kind: 'speak', lines: ['l1', 'l2'] } }], ['b', { generated: { kind: 'speak', lines: ['autre'] } }],
+    ['c', { generated: { kind: 'silence', reason: 'rien' } }],
+  ]);
+  assert.deepEqual(ownOutputsBefore(cases, done, cases[3]), ['l1', 'l2'], 'same persona, earlier cases only, oldest first');
+  assert.deepEqual(ownOutputsBefore(cases, done, cases[0]), []);
 });

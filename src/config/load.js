@@ -6,7 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const util = require('node:util');
-const { GlobalConfigSchema, PersonaConfigSchema, PeopleFileSchema, parseOrThrow } = require('../data/schemas');
+const { GlobalConfigSchema, PersonaConfigSchema, PeopleFileSchema, parseOrThrow, withPersonaScales } = require('../data/schemas');
 const { migrateV1Global, migrateV1Persona, isV2, tokenEnvFor } = require('./migrate');
 const { nullLogger } = require('../obs/log');
 
@@ -125,6 +125,39 @@ function loadPeople(dataDir, rel, log) {
 }
 
 /**
+ * v2 top-level sections a v1 global file may carry (A11.7): the live data/config.json is still a v1 file (its
+ * `mistralApiKey` and `realNames` are read elsewhere), and the settings chosen since (`personaScales`, caps…) live
+ * next to them. Every v2 key except those the v1 migration maps itself.
+ */
+const V1_OVERLAY_KEYS = Object.freeze(Object.keys(GlobalConfigSchema.shape).filter((k) => !['version', 'ignoreChannels', 'timeZone'].includes(k)));
+
+/**
+ * The global config of a parsed file: a v2 file is validated; a v1 file is migrated (SPEC §19.3) and the v2 sections
+ * it also holds (V1_OVERLAY_KEYS, validated as v2) are applied on top. `notes`: key names and counts, never values.
+ * @param {unknown} raw parsed JSON
+ * @param {string} label file name, for errors
+ * @param {string[]} [notes]
+ * @returns {{ global: GlobalConfig, migrated: boolean }}
+ */
+function globalFromRaw(raw, label, notes = []) {
+  if (isV2(raw)) return { global: parseOrThrow(GlobalConfigSchema, raw, label), migrated: false };
+  const isObj = raw !== null && typeof raw === 'object' && !Array.isArray(raw);
+  /** @type {Record<string, unknown>} */
+  const v1 = isObj ? { .../** @type {Record<string, unknown>} */ (raw) } : {};
+  /** @type {Record<string, unknown>} */
+  const overlay = {};
+  for (const k of V1_OVERLAY_KEYS) {
+    if (!Object.hasOwn(v1, k)) continue;
+    overlay[k] = v1[k];
+    delete v1[k];
+  }
+  const migrated = migrateV1Global(isObj ? v1 : raw, notes);
+  if (!Object.keys(overlay).length) return { global: migrated, migrated: true };
+  notes.push(`sections v2 appliquées : ${Object.keys(overlay).sort().join(', ')}`);
+  return { global: parseOrThrow(GlobalConfigSchema, { ...migrated, ...overlay }, `${label} (sections v2)`), migrated: true };
+}
+
+/**
  * @param {string|null|undefined} [profile] `node . <profile>` → data/config-<profile>.json
  * @param {string} [dataDir]
  * @param {{ env?: NodeJS.ProcessEnv, log?: Logger }} [o]
@@ -142,17 +175,13 @@ function loadConfig(profile, dataDir = 'data', { env = process.env, log = nullLo
   /** @type {string[]} */
   const migrated = [];
   const rawGlobal = readJson(globalFile, globalRel);
-  /** @type {GlobalConfig} */
-  let global;
-  if (isV2(rawGlobal)) {
-    global = parseOrThrow(GlobalConfigSchema, rawGlobal, globalRel);
-  } else {
-    /** @type {string[]} */
-    const notes = [];
-    global = migrateV1Global(rawGlobal, notes);
+  /** @type {string[]} */
+  const globalNotes = [];
+  const { global, migrated: globalMigrated } = globalFromRaw(rawGlobal, globalRel, globalNotes);
+  if (globalMigrated) {
     migrated.push(globalRel);
-    log.info('config globale v1 migrée en v2', { file: globalRel, notes: notes.length });
-    for (const note of notes) log.info(`migration : ${note}`, { file: globalRel });
+    log.info('config globale v1 migrée en v2', { file: globalRel, notes: globalNotes.length });
+    for (const note of globalNotes) log.info(`migration : ${note}`, { file: globalRel });
   }
   if (env.PB_DRY_RUN === '1') global.dryRun = true;
 
@@ -208,12 +237,17 @@ function loadConfig(profile, dataDir = 'data', { env = process.env, log = nullLo
     } else if (persona.enabled) {
       log.warn('persona activée sans token Discord', { persona: id, env: tokenEnv });
     }
-    personas.push({
+    // A11.7: the global personaScales entry of this persona over its own scales (the persona file is never rewritten)
+    personas.push(withPersonaScales(global, {
       ...persona,
       discord: { ...persona.discord, tokenEnv, token: null },
       files: resolvePersonaFiles(persona),
-    });
+    }));
   }
+  const scaled = Object.keys(global.personaScales);
+  const unknownScaled = scaled.filter((id) => !personas.some((p) => p.id === id));
+  if (scaled.length) log.info('échelles d’activité par persona appliquées', { personas: scaled.length - unknownScaled.length });
+  if (unknownScaled.length) log.warn('personaScales : persona inconnue', { personas: unknownScaled });
 
   /** @type {Map<string, string>} */
   const llmKeys = new Map();
@@ -241,4 +275,6 @@ function loadConfig(profile, dataDir = 'data', { env = process.env, log = nullLo
   };
 }
 
-module.exports = { loadConfig, readJson, stripBom, resolvePersonaFiles, ignorePatternsFor, makeSecrets, identityProblem };
+module.exports = {
+  loadConfig, readJson, stripBom, resolvePersonaFiles, ignorePatternsFor, makeSecrets, identityProblem, globalFromRaw, V1_OVERLAY_KEYS,
+};

@@ -3,15 +3,20 @@
  * Step 7 (SPEC §14): anti-copy. Real messages must never resurface verbatim.
  * - reject a line (or the joined candidate) whose normalized form has ≥ 25 chars and is in the persona's copyset
  *   (`copy`); the copyset holds `copyKey(msg)` = sha1(normalized msg)[0:16] for every real message of ≥ 25 chars;
- * - reject a longest common substring > 40 chars with any shot's real reply (`copy-shot`).
+ * - reject a longest common substring > 40 chars with any shot's real reply (`copy-shot`);
+ * - AMENDMENTS A11.1: reject an exact copy (normalized) of ≥ 3 words of a shot's real reply, one of its lines or the
+ *   whole reply, by one candidate line or the whole candidate (`copy-shot`): short copies of the prompt's anchors and
+ *   shots went through the two rules above (11 replies of the smoke-1 eval were a real message of the persona).
  * The pipeline (index step 07) must build the copyset with `copyKey` so both sides normalize the same way.
  */
 
 const crypto = require('node:crypto');
-const { normalizeForCompare, isGifSlot } = require('./text');
+const { normalizeForCompare, isGifSlot, countWords } = require('./text');
 
 const COPY_MIN_CHARS = 25;
 const LCS_MAX = 40;
+/** A11.1: an exact copy of a shot is rejected from this many words. */
+const EXACT_MIN_WORDS = 3;
 
 /**
  * @typedef {object} AnticopyContext
@@ -48,7 +53,11 @@ function anticopy(lines, ctx) {
     }
   }
   const cand = normalizeForCopy(texts.join(' '));
+  // A11.1: exact copies of ≥ 3 words (lines and whole candidate vs lines and whole reply of every shot)
+  const mine = new Set([...texts, texts.join(' ')].filter((t) => countWords(t) >= EXACT_MIN_WORDS).map(normalizeForCopy).filter(Boolean));
   for (const shot of ctx.shots ?? []) {
+    const real = shot.target.filter((l) => !isGifSlot(l));
+    if (mine.size && [...real, real.join(' ')].some((t) => mine.has(normalizeForCopy(t)))) return 'copy-shot';
     if (longestCommonSubstring(cand, normalizeForCopy(shot.target.join(' '))) > LCS_MAX) return 'copy-shot';
   }
   return undefined;

@@ -443,6 +443,15 @@ const LlmSchema = z.strictObject({
   }
 });
 
+/** The activity scales a global `personaScales` entry may set (A11.7); absent keys keep the persona file's value. */
+const PERSONA_SCALE_KEYS = /** @type {const} */ (['speak', 'initiative', 'reactions']);
+
+const PersonaScalesSchema = z.strictObject({
+  speak: NonNeg.optional(),
+  initiative: NonNeg.optional(),
+  reactions: NonNeg.optional(),
+});
+
 const GlobalConfigSchema = z.strictObject({
   version: z.literal(2),
   enabled: z.boolean().default(true),
@@ -547,7 +556,8 @@ const GlobalConfigSchema = z.strictObject({
     lowDataSituational: NonNegInt.default(8),
     lowDataUnits: NonNegInt.default(3000),
     candidates: PosInt.default(150),
-    mmrLambda: Prob.default(0.7),
+    // A11.4: more diversity (0.7 before); the config default must match retrieval.js, or it overrides it live
+    mmrLambda: Prob.default(0.6),
     minAgeDays: NonNeg.default(7),
   }),
   memory: section({
@@ -570,6 +580,12 @@ const GlobalConfigSchema = z.strictObject({
     serverPerDay: NonNegInt.default(6),
     requireHumanActiveMin: PosInt.default(120),
     channels: z.array(RegexPattern).default(() => []),
+    /**
+     * Bot statuses (presence.status: the twin's measured onlineProb at this hour) that may open (§16: `online`). WP17:
+     * with `online` only, 8 of the 11 personas never reach it, so they never open (against A10.5); widen to
+     * ["online", "idle", "invisible"] to let the opener rate alone (it already depends on the hour) decide.
+     */
+    statuses: z.array(z.enum(['online', 'idle', 'invisible'])).min(1).default(() => [/** @type {const} */ ('online')]),
   }),
   presence: section({ mirrorStatus: z.boolean().default(true) }),
   vision: section({ enabled: z.boolean().default(false), perDay: NonNegInt.default(100) }),
@@ -616,6 +632,13 @@ const GlobalConfigSchema = z.strictObject({
     /** channel-name regexes never mined (§11.1) */
     excludeChannels: z.array(RegexPattern).default(() => []),
   }),
+  /**
+   * AMENDMENTS A10.5 / A11.7: per-persona activity scales kept in the global config (the persona files, which hold the
+   * Discord tokens, are never rewritten). Merged at load over the persona's own `scales` (withPersonaScales: a value
+   * given here replaces the persona file's value for that key), and again by the Director: speak multiplies the
+   * turn-taking hazard (§8.4), initiative the opener rate (§16), reactions the reaction probability (§15).
+   */
+  personaScales: z.record(PersonaIdStr, PersonaScalesSchema).default(() => ({})),
 }).superRefine((g, ctx) => {
   if (g.vision.enabled && g.llm.routes.vision === null) {
     ctx.addIssue({ code: 'custom', message: 'vision.enabled demande une route llm.routes.vision', path: ['llm', 'routes', 'vision'] });
@@ -720,6 +743,28 @@ function parseOrThrow(schema, value, label) {
   throw err;
 }
 
+/**
+ * A persona config with the global `personaScales` entry of its id merged over its `scales` (A11.7): each key given
+ * there replaces the persona's own value; nothing else changes. Idempotent (loadConfig and the Director both apply
+ * it). Returns the same object when there is nothing to merge.
+ * @template {{ id: string, scales: Record<string, number> }} P
+ * @param {{ personaScales?: Record<string, { speak?: number, initiative?: number, reactions?: number }> }} global
+ * @param {P} persona
+ * @returns {P}
+ */
+function withPersonaScales(global, persona) {
+  const entry = global.personaScales && Object.hasOwn(global.personaScales, persona.id) ? global.personaScales[persona.id] : null;
+  if (!entry) return persona;
+  /** @type {Record<string, number>} */
+  const over = {};
+  for (const k of PERSONA_SCALE_KEYS) {
+    const v = entry[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) over[k] = v;
+  }
+  if (!Object.keys(over).length || Object.entries(over).every(([k, v]) => persona.scales[k] === v)) return persona;
+  return { ...persona, scales: { ...persona.scales, ...over } };
+}
+
 /** Schemas emitted by `npm run schemas` (file name → schema, and whether defaults make fields optional). */
 const EMITTED = /** @type {const} */ ({
   'global-config': { schema: GlobalConfigSchema, io: 'input' },
@@ -743,6 +788,9 @@ module.exports = {
   isValidRegex,
   isValidTimeZone,
   parseOrThrow,
+  withPersonaScales,
+  PERSONA_SCALE_KEYS,
+  PersonaScalesSchema,
   DEFAULT_PRICES,
   DEFAULT_MODEL_RPS,
   ROUTE_NAMES,

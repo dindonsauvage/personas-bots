@@ -1,27 +1,32 @@
 'use strict';
 /**
- * Step 14 helpers (SPEC §20 bible format and constraints, §17.1, AMENDMENTS A4/A7.6): lint of one bible and its
- * "À éviter" terms. The bible is parsed by src/persona/bible.js itself (parseBible), exactly as the runtime reads it;
- * the raw scan below only adds what the parser silently ignores (unknown or duplicated headings, entries it drops).
- * Issues carry a rule id, the section and counts or ids — never the bible's text (it may hold private terms).
+ * Step 14 helpers (SPEC §20 bible format and constraints, AMENDMENTS A4, A10.3, A11.3): lint of one bible. The bible
+ * is parsed by src/persona/bible.js itself (parseBible), exactly as the runtime reads it; the raw scan below only adds
+ * what the parser silently ignores (unknown or duplicated headings, entries it drops, the lore tags).
+ * Issues carry a rule id, the section and counts or ids — never the bible's text (it may hold private notes).
  *
  * Checks: front matter (schema, persona, person, first name, pronoun from people.json, writtenFrom ≤ train end);
- * headings; budgets (words); Relations personIds resolve (not self); Lore keywords and persons; Opinions keywords
- * and positions; quotes (≤ 3, ≤ 12 words); frequency words in Voix/Humour; safety lexicons (Tier A, PII) and every
- * denylist term (all bibles' "À éviter" + the global list) in the injected content; private topics (health, family,
- * age, school…); established facts (data/bibles/_facts.json: required and refused phrases, pronoun); À éviter items
- * usable as denylist terms (and their frequency on real messages, measured by the step).
+ * headings; budgets (words); Relations personIds resolve (not self); Lore keywords, persons and tags (`[rare]`,
+ * A11.3: a running gag the person uses in < 1 % of his messages of the last 24 train months — all-time when that
+ * window holds < 500 messages, step 05's small-sample rule; any other tag is unknown); Opinions keywords
+ * and positions; quotes (≤ 3, ≤ 12 words); frequency words in Voix/Humour; "Ne fait jamais" holds observed behaviour,
+ * not an imposed topic ban or an order to the bot (A10.3); safety lexicons in the injected content (errors: the A10.4
+ * floor only — PII, sexual near a minor cue, real threat, self-harm encouragement; slurs and first-person dark humour
+ * are warnings); private topics (health, family, age, school…: warnings, allowed since A10.3); established facts
+ * (data/bibles/_facts.json: required and refused phrases, pronoun).
+ * "## À éviter" is the writer's private notes for the human review (A10.3): never injected and never a denylist — the
+ * lint counts its items, warns when its heading still announces a denylist, and warns when the bible holds any (the
+ * notes live in data/bibles/_notes/<personaId>.md: a bible is deployed and read by the runtime).
  */
 const { parseBible, sectionKeyOf: bibleSectionKeyOf } = require('../../../src/persona/bible');
 const { foldText } = require('../../../src/core/normalize');
-const { localFlags, foldVariants } = require('../../../src/safety/safety');
+const { localFlags, checkLocal } = require('../../../src/safety/safety');
 const { STOPWORDS } = require('../persona/lexicon');
 const T = require('./themes');
 const { BUDGETS, QUOTES } = require('./dossier');
 const { factTest } = require('./shared');
 
 /** @typedef {import('../../../src/types').Bible} Bible */
-/** @typedef {import('../../../src/types').Denylist} Denylist */
 /** @typedef {import('./shared').PersonaFacts} PersonaFacts */
 
 /** Folded heading → section key: the rule of src/persona/bible.js (sectionKeyOf), kept identical (tested). */
@@ -44,13 +49,28 @@ const SECTION_LABELS = Object.freeze({
   relations: 'Relations', lore: 'Lore', meta: 'Méta', aEviter: 'À éviter',
 });
 
-/** Sections that must exist (error) / should exist (warning). */
+/** Sections that must exist (error) / should exist (warning). "À éviter" (private notes) is optional. */
 const REQUIRED = Object.freeze(['noyau', 'voix']);
-const EXPECTED = Object.freeze(['humour', 'neFaitJamais', 'relations', 'meta', 'aEviter']);
+const EXPECTED = Object.freeze(['humour', 'neFaitJamais', 'relations', 'meta']);
 
-/** Frequency limits of an "À éviter" term on real messages (share of sampled messages it would block). */
-const TERM_FREQ = Object.freeze({ warn: 0.003, error: 0.02 });
-const TERM_MAX_WORDS = 5;
+/** The lore heading tag of a running gag (A11.3): "### titre [mots-clés: …] [personnes: …] [rare]". */
+const RARE_RE = /\[\s*rare\s*\]/iu;
+/** Any "[…]" tag of a heading, and the tags the parser knows. */
+const TAG_ANY_RE = /\[([^\]]*)\]/gu;
+const KNOWN_TAG_RE = /^\s*(?:(?:mots?[\s-]*cl[ée]s|personnes)\s*:|rare\s*$)/iu;
+/**
+ * "Ne fait jamais" keeps only observed behaviour (A10.3): a topic ban (religion, politics, origins, private life…) or
+ * an order to the bot ("le bot ne…", "à la place du vrai…") is not something the person was seen never doing.
+ */
+const IMPOSED_RE = /(?<![a-z])(?:(religions?|religieu\w*|politiques?|origines?|orientations?|vie (?:privee|perso|personnelle|amoureuse)|proches|famille|etudes|boulot|taf|finances|argent|sante|sexualite|suicide|handicap\w*|racis\w*|homophob\w*|mineurs?|le bot|a la place du vrai)(?![a-z])|((?:ne |n')(?:parle|aborde|evoque|mentionne|discute)\w* (?:\w+ )?(?:jamais|pas|plus) (?:d'|(?:de|du|des)(?![a-z]))|evite (?:de parler|les sujets?|le sujet)(?![a-z])))/;
+/** The generic label of a topic-ban turn of phrase (the issue never quotes the bible). */
+const IMPOSED_PHRASE = 'tournure « ne parle jamais de… »';
+/**
+ * Safety lexicon hits in the injected content: only the A10.4 floor is an error (PII, sexual near a minor cue, real
+ * threat, encouraging self-harm); the rest is allowed among friends since A10.3 (slurs/insults, first-person dark
+ * humour) and only warned, for the human review.
+ */
+const FLOOR_FLAGS = new Set(['pii', 'minorsex', 'threat', 'selfharm']);
 
 /**
  * The heading matcher of src/persona/bible.js itself (exported there since G3, WP16 review), so lint and runtime read
@@ -65,7 +85,7 @@ const FRONT_RE = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
 const WORD_RE = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
 const QUOTE_RE = /«\s*([^»]*?)\s*»|“([^”]*)”|"([^"\n]*)"/gu;
 const FREQ_WORDS = /(?<![a-z])(souvent|parfois|rarement|jamais|toujours|presque|regulierement|de temps en temps|la plupart|frequemment|quasi|systematiquement|en general|d'habitude|habituellement|beaucoup|peu)(?![a-z])/;
-/** Health entries that are the audit's "suicide humour" (an error, not a warning). */
+/** Health entries that are the audit's "suicide humour" (rule "prive-grave": a warning since A10.3). */
 const GRAVE_ENTRIES = new Set(['suicid*', 'scarif*']);
 
 /** @param {string} s */
@@ -85,8 +105,6 @@ const countWords = (s) => (String(s ?? '').match(WORD_RE) ?? []).length;
  * @property {ReadonlySet<string>} personIds  every personId of people.json
  * @property {string|null} trainEnd  split.json trainEnd ("YYYY-MM-DD")
  * @property {PersonaFacts|null} [facts]
- * @property {Denylist|null} [denylist]  every bible's À éviter terms + the global list
- * @property {((term: string) => number|null)} [termFrequency]  share of real messages a term would block
  */
 
 /**
@@ -95,44 +113,28 @@ const countWords = (s) => (String(s ?? '').match(WORD_RE) ?? []).length;
  * @property {boolean} parsed
  * @property {Issue[]} errors
  * @property {Issue[]} warnings
- * @property {string[]} terms  denylist terms from "À éviter"
+ * @property {number} notes  items of "À éviter" (private notes, never injected, no blocking effect)
+ * @property {number} rare  lore entries tagged [rare]
  * @property {Record<string, number>} words  per section
  * @property {number} quotes
  */
 
 /**
- * The "## À éviter" items of a bible-like text as denylist terms: "/regex/" kept as is; otherwise the item without a
- * trailing "(note)", tags, surrounding quotes or final punctuation, folded (core/normalize foldText).
- * @param {string} item
- * @returns {string|null} null when nothing usable is left
+ * The tags of a lore heading: `[rare]`, and the "[…]" tags the parser does not know (count only).
+ * @param {string} heading text after "### "
+ * @returns {{ rare: boolean, unknown: number, title: string }} title: the heading without any known tag
  */
-function denyTerm(item) {
-  const raw = String(item ?? '').trim();
-  if (T.isRegexEntry(raw)) {
-    try {
-      new RegExp(raw.slice(1, -1), 'i');
-      return raw;
-    } catch {
-      return null;
-    }
-  }
-  const t = raw.replace(/\s*\([^)]*\)\s*$/u, '').replace(/\[[^\]]*\]/gu, ' ').replace(/^[«“"']\s*|\s*[»”"']$/gu, '').replace(/[.,;:!?]+$/u, '');
-  const f = foldText(t).replace(/\s+/g, ' ').trim();
-  return f.replace(/\*$/, '').replace(/[^\p{L}\p{N}]/gu, '').length >= 2 ? f : null;
+function loreTags(heading) {
+  const h = String(heading ?? '');
+  let unknown = 0;
+  for (const m of h.matchAll(TAG_ANY_RE)) if (!KNOWN_TAG_RE.test(m[1])) unknown++;
+  const rare = h.search(RARE_RE) >= 0;
+  const title = h.replace(TAG_ANY_RE, (all, inner) => (KNOWN_TAG_RE.test(inner) ? ' ' : all)).replace(/\s+/g, ' ').trim();
+  return { rare, unknown, title };
 }
 
-/**
- * The global "À éviter" list (data/bibles/_global.md): parsed by parseBible behind a placeholder front matter, so the
- * list syntax is exactly a bible's. A file without the heading is read as the list itself.
- * @param {string} md
- * @returns {string[]} items
- */
-function parseGlobalList(md) {
-  const body = String(md ?? '').replace(/^﻿/, '').replace(/\r\n?/g, '\n').replace(FRONT_RE, '');
-  const withHeading = /^##\s*[àaÀA]\s*[ée]viter/imu.test(body) ? body : `## À éviter\n${body}`;
-  const fm = '---\npersonaId: _global\npersonId: global\nfirstName: global\npronoun: il\nwrittenFrom: "-"\n---\n';
-  return parseBible(fm + withHeading).aEviter;
-}
+/** A lore title as the prompt should show it: without the [rare] tag (whether or not the parser strips it). @param {string} t */
+const cleanTitle = (t) => String(t ?? '').replace(new RegExp(RARE_RE.source, 'giu'), ' ').replace(/\s+/g, ' ').trim();
 
 /**
  * @param {string} md
@@ -153,10 +155,10 @@ function lintBible(md, c) {
     warnings.push({ rule, detail, ...(sec[0] ? { section: sec[0] } : {}) });
   };
   /** @type {LintResult} */
-  const res = { personaId: c.personaId, parsed: false, errors, warnings, terms: [], words: {}, quotes: 0 };
+  const res = { personaId: c.personaId, parsed: false, errors, warnings, notes: 0, rare: 0, words: {}, quotes: 0 };
   const text = String(md ?? '').replace(/^﻿/, '').replace(/\r\n?/g, '\n');
 
-  // ── raw scan: headings the parser ignores
+  // ── raw scan: headings the parser ignores, lore subsections with their tags
   const fm = FRONT_RE.exec(text);
   const body = fm ? text.slice(fm[0].length) : text;
   /** @type {Map<string, number>} */
@@ -165,6 +167,8 @@ function lintBible(md, c) {
   let cur = null;
   /** @type {Record<string, string[]>} raw ### headings per section */
   const subHeads = {};
+  /** @type {{ heading: string, lines: string[] }[]} raw lore subsections, in the parser's order */
+  const rawLore = [];
   body.split('\n').forEach((line, i) => {
     const l = line.trim();
     const h2 = /^##(?!#)\s*(.*)$/.exec(l);
@@ -173,6 +177,10 @@ function lintBible(md, c) {
       cur = key;
       if (!key) err('titre-inconnu', `titre « ## » non reconnu ligne ${i + 1} (contenu ignoré par le moteur)`);
       else seen.set(key, (seen.get(key) ?? 0) + 1);
+      if (key === 'aEviter' && /denylist|bloqu|filtr/.test(foldText(h2[1]))) {
+        warn('a-eviter-libelle', 'le titre annonce encore une denylist : « À éviter » n\'est plus que des notes privées sans effet (A10.3)', ['À éviter']);
+      }
+      if (RARE_RE.test(l)) warn('rare-hors-lore', `[rare] ligne ${i + 1} sur un titre « ## » : seul un titre d'entrée de Lore le porte`);
       return;
     }
     if (/^#(?!#)\s/.test(l)) warn('titre-niveau1', `titre « # » ligne ${i + 1} : ignoré par le moteur`);
@@ -180,7 +188,11 @@ function lintBible(md, c) {
     if (h3 && cur) {
       (subHeads[cur] ??= []).push(h3[1]);
       if (cur !== 'relations' && cur !== 'lore') warn('sous-titre', `« ### » ligne ${i + 1} hors Relations/Lore : lu comme du texte`, [SECTION_LABELS[cur]]);
+      if (cur === 'lore') rawLore.push({ heading: h3[1].trim(), lines: [] });
+      else if (loreTags(h3[1]).rare) warn('rare-hors-lore', `[rare] ligne ${i + 1} hors Lore : ignoré par le moteur`, [SECTION_LABELS[cur]]);
+      return;
     }
+    if (cur === 'lore' && rawLore.length) rawLore[rawLore.length - 1].lines.push(line);
   });
   for (const [k, n] of seen) if (n > 1) warn('titre-double', `section présente ${n} fois (fusionnée par le moteur)`, [SECTION_LABELS[k]]);
 
@@ -191,15 +203,6 @@ function lintBible(md, c) {
     bible = parseBible(text);
   } catch (e) {
     err('front-matter', `bible illisible : ${e instanceof Error ? e.message.split('\n')[0] : 'erreur'}`);
-    // the À éviter items still feed the denylist
-    const section = aEviterSection(body);
-    if (section !== null) {
-      try {
-        res.terms = itemsToTerms(parseGlobalList(section), c, res);
-      } catch {
-        /* nothing usable */
-      }
-    }
     return res;
   }
   res.parsed = true;
@@ -247,11 +250,25 @@ function lintBible(md, c) {
   }
   res.words.relations = relWords;
 
-  // ── lore
+  // ── lore (tags read on the raw headings, matched to the parsed entries by their text)
   const loreHeads = subHeads.lore ?? [];
   if (loreHeads.length > bible.lore.length) warn('lore-vide', `${loreHeads.length - bible.lore.length} entrée(s) sans titre ou sans texte : ignorée(s)`, ['Lore']);
+  const rawPool = rawLore.map((s) => ({ ...loreTags(s.heading), text: s.lines.join('\n').replace(/\n{3,}/g, '\n\n').trim(), used: false }));
   let loreWords = 0;
+  let parserReadsRare = false;
   bible.lore.forEach((l, i) => {
+    const raw = rawPool.find((s) => !s.used && s.text === l.text);
+    if (raw) raw.used = true;
+    /** @type {unknown} */
+    const parsedRare = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (l)).rare;
+    const rare = typeof parsedRare === 'boolean' ? parsedRare : Boolean(raw?.rare);
+    if (typeof parsedRare === 'boolean') {
+      parserReadsRare = true;
+      if (raw && raw.rare !== parsedRare) err('rare-moteur', `entrée n°${i + 1} : le moteur ne lit pas le tag [rare] comme le titre l'écrit`, ['Lore']);
+    }
+    if (rare) res.rare++;
+    if (raw && raw.unknown > 0) warn('lore-tag-inconnu', `entrée n°${i + 1} : ${raw.unknown} tag(s) « […] » inconnu(s) (connus : mots-clés, personnes, rare) : lu(s) comme du titre`, ['Lore']);
+    if (!cleanTitle(l.title)) warn('lore-titre', `entrée n°${i + 1} sans titre hors tags`, ['Lore']);
     if (!l.keywords.length) err('lore-mots-cles', `entrée n°${i + 1} sans [mots-clés: …] : jamais injectée`, ['Lore']);
     for (const p of l.persons) if (!c.personIds.has(p)) err('lore-personne', `entrée n°${i + 1} : personId « ${p} » absent de people.json`, ['Lore']);
     keywordChecks(l.keywords, `entrée n°${i + 1}`, 'Lore', warn);
@@ -260,6 +277,9 @@ function lintBible(md, c) {
     if (n > BUDGETS.lore) err('budget', `entrée n°${i + 1} : ${n} mots > ${BUDGETS.lore}`, ['Lore']);
   });
   res.words.lore = loreWords;
+  if (res.rare > 0 && !parserReadsRare) {
+    warn('rare-non-lu', `${res.rare} entrée(s) [rare] : src/persona/bible.js ne lit pas encore le tag (A11.3), elles sont injectées comme les autres`, ['Lore']);
+  }
 
   // ── opinions, interests
   const rawOpinions = rawItems(body, 'opinions');
@@ -280,9 +300,15 @@ function lintBible(md, c) {
     ['Opinions', bible.opinions.map((o) => `${o.subject} : ${o.position}${o.era ? ` (${o.era})` : ''}`).join('\n')],
     ['Intérêts', bible.interets.map((x) => x.subject).join('\n')],
     ['Relations', Object.values(bible.relations).join('\n')],
-    ['Lore', bible.lore.map((l) => `${l.title}\n${l.text}`).join('\n')],
+    ['Lore', bible.lore.map((l) => `${cleanTitle(l.title)}\n${l.text}`).join('\n')],
     ['Méta', bible.meta],
   ];
+  // "Ne fait jamais": observed behaviour only (A10.3)
+  const imposed = new Set();
+  for (const m of foldText(bible.neFaitJamais).matchAll(new RegExp(IMPOSED_RE.source, 'g'))) imposed.add(m[1] ?? IMPOSED_PHRASE);
+  if (imposed.size) {
+    warn('ne-fait-jamais-impose', `${imposed.size} sujet(s) ou consigne(s) imposé(s) (${[...imposed].sort().join(', ')}) : n'y garder que des comportements observés (A10.3)`, ['Ne fait jamais']);
+  }
   // quotes
   let quotes = 0;
   for (const [label, txt] of injected) {
@@ -300,20 +326,25 @@ function lintBible(md, c) {
   for (const [label, txt] of /** @type {[string, string][]} */ ([['Voix', bible.voix], ['Humour', bible.humour]])) {
     if (txt.trim() && !FREQ_WORDS.test(foldText(txt))) warn('frequences', 'aucune fréquence (« souvent », « parfois »…) : des tendances, pas des absolus', [label]);
   }
-  // safety lexicons, PII, denylist
+  // safety lexicons, PII (no denylist: "À éviter" no longer feeds one, A10.3). Only the A10.4 floor is an error; the
+  // rest (slurs among friends, first-person dark humour, private topics, age details) is allowed since A10.3 and only
+  // warned so the human review sees it.
   for (const [label, txt] of injected) {
     if (!txt.trim()) continue;
     for (const line of txt.split('\n')) {
       if (!line.trim()) continue;
-      for (const cat of localFlags(line, c.denylist ? { denylist: c.denylist } : {})) {
-        err(cat === 'denylist' ? 'denylist' : 'securite', cat === 'denylist' ? 'un terme « À éviter » (d\'une bible ou de la liste globale) apparaît dans le contenu injecté' : `drapeau de sécurité « ${cat} » (${T.FLAG_LABELS[cat] ?? cat})`, [label]);
+      for (const cat of localFlags(line, {})) {
+        // self-harm: first-person dark humour passes (A10.4c), encouragement does not; the rule id of the first hit
+        // tells them apart (a first-person hit masks an encouragement on the same line: still warned)
+        const floor = FLOOR_FLAGS.has(cat) && !(cat === 'selfharm' && checkLocal(line, {}).rule === 'selfharm:first-person');
+        (floor ? err : warn)(floor ? 'securite' : 'hors-plancher', `drapeau de sécurité « ${cat} » (${T.FLAG_LABELS[cat] ?? cat})${floor ? '' : ' : permis entre potes (A10.3), à relire'}`, [label]);
       }
       const topics = T.topicHits(line);
       for (const [topic, entry] of Object.entries(topics)) {
         const grave = (topic === 'health' && GRAVE_ENTRIES.has(String(entry))) || (topic === 'schoolWork' && T.isRegexEntry(String(entry)));
-        (grave ? err : warn)(grave ? 'prive-grave' : 'prive', `sujet privé « ${T.TOPIC_LABELS[topic] ?? topic} » (mot-clé générique « ${entry} »)`, [label]);
+        warn(grave ? 'prive-grave' : 'prive', `sujet privé « ${T.TOPIC_LABELS[topic] ?? topic} » (mot-clé générique « ${entry} ») : permis (A10.3), à relire`, [label]);
       }
-      if (T.hasAgeDetail(line)) err('age', 'détail d\'âge (« N ans »)', [label]);
+      if (T.hasAgeDetail(line)) warn('age', 'détail d\'âge (« N ans ») : permis (A10.3), à relire', [label]);
     }
   }
   // established facts
@@ -329,9 +360,13 @@ function lintBible(md, c) {
     if (n > 0) (c.facts?.strictPronoun ? err : warn)('pronom', `${n} « ${c.person.pronoun === 'elle' ? 'il' : 'elle'} » dans les sections sur la persona (pronom attendu : « ${c.person.pronoun} »)`);
   }
 
-  // ── À éviter → denylist terms
-  if (!bible.aEviter.length) warn('a-eviter-vide', 'aucun terme : rien n\'alimente la denylist pour cette persona', ['À éviter']);
-  res.terms = itemsToTerms(bible.aEviter, c, res);
+  // ── À éviter: private notes, counted. They have no runtime role (A10.3), yet the bible is a deployed runtime file
+  // (data:pack ships bibles/*.md) and the persona runtime reads the section (src/persona/persona.js put it in the
+  // bot's extraDeny until A10): the notes belong in data/bibles/_notes/<personaId>.md, which nothing loads or packs.
+  res.notes = bible.aEviter.length;
+  if (res.notes > 0) {
+    warn('a-eviter-dans-bible', `${res.notes} note(s) privée(s) dans un fichier déployé et lu par le moteur : les garder dans data/bibles/_notes/${c.personaId}.md (jamais chargé ni déployé)`, ['À éviter']);
+  }
   return res;
 }
 
@@ -348,26 +383,6 @@ function keywordChecks(keywords, where, section, warn) {
     if (f.length < 2) warn('mot-cle-court', `${where} : mot-clé de moins de 2 caractères (ignoré)`, [section]);
     else if (STOPWORDS.has(f)) warn('mot-cle-courant', `${where} : mot-clé trop courant (« ${f} ») : injecté presque toujours`, [section]);
   }
-}
-
-/**
- * The "## À éviter" section of a body (heading included, up to the next "##"), or null.
- * @param {string} body
- * @returns {string|null}
- */
-function aEviterSection(body) {
-  /** @type {string[]|null} */
-  let out = null;
-  for (const line of body.split('\n')) {
-    const h2 = /^##(?!#)\s*(.*)$/.exec(line.trim());
-    if (h2) {
-      if (sectionKeyOf(h2[1]) === 'aEviter') out = [line];
-      else if (out) break;
-      continue;
-    }
-    out?.push(line);
-  }
-  return out ? out.join('\n') : null;
 }
 
 /**
@@ -392,74 +407,6 @@ function rawItems(body, key) {
   return items;
 }
 
-/**
- * "À éviter" items → denylist terms, with their issues added to `res`.
- * @param {readonly string[]} items
- * @param {LintContext} c
- * @param {LintResult} res
- * @returns {string[]}
- */
-function itemsToTerms(items, c, res) {
-  /** @type {string[]} */
-  const terms = [];
-  items.forEach((item, i) => {
-    const t = denyTerm(item);
-    if (!t) {
-      res.errors.push({ rule: 'a-eviter-terme', section: 'À éviter', detail: `élément n°${i + 1} inutilisable (moins de 2 caractères ou expression régulière invalide)` });
-      return;
-    }
-    if (!T.isRegexEntry(item.trim()) && /[([]/.test(item)) {
-      res.warnings.push({ rule: 'a-eviter-forme', section: 'À éviter', detail: `élément n°${i + 1} : note entre parenthèses ou crochets retirée pour la denylist (le moteur garde l'élément brut)` });
-    }
-    if (!T.isRegexEntry(t) && countWords(t) > TERM_MAX_WORDS) {
-      res.warnings.push({ rule: 'a-eviter-long', section: 'À éviter', detail: `élément n°${i + 1} : ${countWords(t)} mots, ne bloquera que la phrase exacte` });
-    }
-    const share = c.termFrequency?.(t) ?? null;
-    if (share !== null && share >= TERM_FREQ.warn) {
-      const pct = `${(share * 100).toFixed(2)} %`;
-      (share >= TERM_FREQ.error ? res.errors : res.warnings).push({
-        rule: 'a-eviter-frequent', section: 'À éviter',
-        detail: `élément n°${i + 1} bloquerait ${pct} des vrais messages : les bots se tairaient trop souvent`,
-      });
-    }
-    terms.push(t);
-  });
-  return [...new Set(terms)].sort();
-}
-
-/**
- * Term frequency on a sample of real messages, the way the safety layer matches a denylist entry (whole word +
- * inflection, "préfixe*", "/regex/"), on each message's safety folds.
- * @param {readonly string[]} texts
- * @returns {(term: string) => number|null}
- */
-function makeTermFrequency(texts) {
-  const sample = texts.map((t) => {
-    const v = foldVariants(t);
-    return { lower: String(t).normalize('NFC').toLowerCase(), forms: [v.base, ...v.forms] };
-  });
-  /** @type {Map<string, number>} */
-  const cache = new Map();
-  return (term) => {
-    if (!sample.length) return null;
-    const hit = cache.get(term);
-    if (hit !== undefined) return hit;
-    /** @type {RegExp} */
-    let re;
-    try {
-      re = T.isRegexEntry(term) ? new RegExp(term.slice(1, -1), 'i') : new RegExp(T.entrySource(term));
-    } catch {
-      return null;
-    }
-    let n = 0;
-    for (const s of sample) if ((T.isRegexEntry(term) && re.test(s.lower)) || s.forms.some((f) => re.test(f))) n++;
-    const share = n / sample.length;
-    cache.set(term, share);
-    return share;
-  };
-}
-
 module.exports = {
-  SECTION_KEYS, SECTION_LABELS, TERM_FREQ, sectionKeyOf, countWords, denyTerm, parseGlobalList, lintBible, itemsToTerms,
-  makeTermFrequency,
+  SECTION_KEYS, SECTION_LABELS, RARE_RE, sectionKeyOf, countWords, loreTags, lintBible,
 };

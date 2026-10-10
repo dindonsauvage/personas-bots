@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { repetitionCheck, removePureTic } = require('../../src/post/repetition');
+const { repetitionCheck, removePureTic, realRates } = require('../../src/post/repetition');
 const { fixtures } = require('../fixtures/post');
 
 const lexicon = () => fixtures().lexicon; // tics: zinzin 8 %, frr 10 %
@@ -25,10 +25,40 @@ test('sent Discord tags in the history are mapped back to the candidate form', (
   assert.equal(pinged.reject, 'repeat');
 });
 
-test('a candidate of ≤ 2 words is never a repeat or an echo', () => {
-  const r = repetitionCheck(['mdr'], { ownOutputs: ['mdr', 'mdr'], channelTexts: ['mdr'] });
+test('a candidate of ≤ 2 words is never an echo; repeating it is capped at the real rate (A11.1: no exemption)', () => {
+  const r = repetitionCheck(['mdr'], { ownOutputs: ['ok'], channelTexts: ['mdr'] });
   assert.equal(r.reject, undefined);
   assert.equal(r.rep, 1);
+  // without known rates: the first one in the window is allowed, a second one is a repeat
+  assert.equal(repetitionCheck(['mdr'], { ownOutputs: ['mdr', 'mdr'], channelTexts: ['mdr'] }).reject, 'repeat');
+  assert.equal(repetitionCheck(['MDR !'], { ownOutputs: ['mdr'] }).reject, 'repeat', 'normalized comparison');
+  assert.equal(repetitionCheck(['ah ok'], { ownOutputs: ['mdr'] }).reject, undefined);
+});
+
+test('A11.1: same short reply and emote-only replies capped at the real rate over the last 40 outputs', () => {
+  const rates = realRates([
+    ...Array.from({ length: 8 }, () => ['mdr']), ['MDR'], ['ah bon'], [':ricardo:'], ['un vrai message assez long ici'],
+    ...Array.from({ length: 88 }, (_, i) => [`autre message numero ${i}`]), ['  '],
+  ]);
+  assert.equal(rates.n, 100, 'empty replies are not counted');
+  assert.equal(rates.emoteOnly, 0.01);
+  assert.equal(rates.short.get('mdr'), 0.09);
+  assert.equal(rates.short.get('ah bon'), 0.01);
+  assert.equal(rates.short.has('un vrai message assez long ici'), false, 'only replies of ≤ 2 words');
+  const filler = (/** @type {number} */ k) => Array.from({ length: k }, (_, i) => `phrase de remplissage ${i}`);
+  // "mdr" at 9 %: 0.09 × 41 = 3.69 → 3 in the last 40 outputs + this one is too many, 2 + this one is fine
+  assert.equal(repetitionCheck(['mdr'], { ownOutputs: [...filler(38), 'mdr', 'mdr'], realRates: rates }).reject, undefined);
+  assert.equal(repetitionCheck(['mdr'], { ownOutputs: [...filler(37), 'mdr', 'mdr', 'mdr'], realRates: rates }).reject, 'repeat');
+  // older than the 40-output window: forgotten
+  assert.equal(repetitionCheck(['mdr'], { ownOutputs: ['mdr', 'mdr', 'mdr', ...filler(40)], realRates: rates }).reject, undefined);
+  // emote alone: any emote-only output counts, whatever the emote; at 1 % only one per window
+  assert.equal(repetitionCheck([':OOF:'], { ownOutputs: filler(10), realRates: rates }).reject, undefined);
+  assert.equal(repetitionCheck([':OOF:'], { ownOutputs: [...filler(10), '<:ricardo:123456789012345678>'], realRates: rates }).reject, 'repeat');
+  assert.equal(repetitionCheck(['😂 😂'], { ownOutputs: [':mlp:'], realRates: rates }).reject, 'repeat');
+  // three emotes are "3 words" but still an emote alone: capped too
+  assert.equal(repetitionCheck([':a1: :b2: :c3:'], { ownOutputs: [':mlp:'], realRates: rates }).reject, 'repeat');
+  // a short reply with a word is not an emote alone
+  assert.equal(repetitionCheck(['ouais :ricardo:'], { ownOutputs: [':mlp:'], realRates: rates }).reject, undefined);
 });
 
 test('char-4 Jaccard ≥ 0.5: own outputs → repeat; channel turns or twin → echo; rep is the max', () => {

@@ -137,3 +137,22 @@ test('load: first name and pronoun come from people.json (display name), else fr
   assert.equal(p.pronoun, 'elle');
   p.close();
 });
+
+test('A11.1: the real reply rates are measured on the index units; the emote-only rate reaches stats.rates', async () => {
+  const { realRates } = require('../../src/post/repetition');
+  const { persona } = await loadPersona();
+  try {
+    const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
+    const expected = realRates(r.units.map((u) => r.target(u)));
+    assert.deepEqual(persona.realRates, expected);
+    assert.ok(expected.n > 0 && expected.n <= r.size);
+    assert.ok(expected.short.size > 0, 'the fixture has short replies');
+    assert.equal(/** @type {any} */ (persona.stats.rates).emoteOnly, expected.emoteOnly);
+    assert.equal(persona.stats.personId, 'camille', 'the other stats are untouched');
+  } finally {
+    persona.close();
+  }
+  // without an index: no rates, the stats file as is
+  const bare = new PersonaRuntime({ cfg: personaConfig(), stats: persona.stats, bible: persona.bible, firstName: 'Camille', pronoun: 'elle' });
+  assert.equal(bare.realRates, null);
+});

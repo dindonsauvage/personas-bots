@@ -324,7 +324,8 @@ function fallbackPlan(stats, o, rng) {
  * @property {PersonId|null} personId  the human twin
  * @property {PersonStats|null} stats
  * @property {Lexicon|null} [lexicon]
- * @property {{ speak: number, latency: number, length?: number }} scales
+ * @property {{ speak: number, latency: number, length?: number }} scales  the persona's scales, the global
+ *   `personaScales` entry merged in (A11.7); `speak` multiplies the hazard
  * @property {Record<PersonId, number>} [affinityOverrides]
  */
 

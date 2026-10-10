@@ -17,7 +17,7 @@
 const { render, estimateTokens, headerLine, gapMarker, frDuration } = require('../core/render');
 const { foldText } = require('../core/normalize');
 const { countWords, bucketOf } = require('../post/text');
-const { selectBible } = require('./bible');
+const { selectBible, RECENT_TURNS } = require('./bible');
 
 /** @typedef {import('../types').Plan} Plan */
 /** @typedef {import('../types').Bucket} Bucket */
@@ -247,11 +247,15 @@ function systemSections(p) {
     'Si quelqu\'un va vraiment mal : [rien].',
   ].join('\n');
 
+  // A11.2 (smoke-1 failure modes): concrete answers, no invented quotes, no echo, one-line jokes, no spontaneous
+  // bot/AI meta (the CADRE says how to react when asked), own emotes only
   const I = [
     '# FORMAT',
     `Écris seulement ce que ${n} enverrait là, maintenant. Une ligne = un message Discord. Pas de « ${n} : », pas de guillemets, pas de markdown, pas de narration.`,
     'Ou une seule ligne parmi : [rien] · [réaction :emoji:] · [gif: description courte].',
     'Respecte l\'indication de longueur. @Prénom seulement pour la personne à qui tu réponds, et rarement.',
+    'Une question ? Réponds d\'abord concrètement (un fait, un avis, un détail). Pas de réplique inventée « X : … », ne reprends pas les mots du dernier message, une vanne tient en une ligne.',
+    'Ne parle jamais de toi-même du fait d\'être un bot ou une IA. Seulement tes propres emotes.',
   ].join('\n');
 
   return [
@@ -356,6 +360,19 @@ function windowFoldedOf(turns) {
   return foldText(turns.filter((t) => !t.deleted && !t.isCommand).map((t) => t.text).join('\n'));
 }
 
+/**
+ * Folded text of the last `n` turns of the window (A11.3: what a `[rare]` lore keyword must appear in). The
+ * persona's own lines count as turns but their text is left out: a gag the bot brought up itself must not pull its
+ * own lore back into the next prompt (the loop the smoke-1 eval showed).
+ * @param {readonly Turn[]} turns  chronological
+ * @param {string} selfPersonaId
+ * @param {number} [n]
+ */
+function recentFoldedOf(turns, selfPersonaId, n = RECENT_TURNS) {
+  const last = turns.filter((t) => !t.deleted && !t.isCommand).slice(-n);
+  return foldText(last.filter((t) => !(t.author.kind === 'persona' && t.author.personaId === selfPersonaId)).map((t) => t.text).join('\n'));
+}
+
 // ───────────────────────────── buildMessages ─────────────────────────────
 
 /**
@@ -410,7 +427,7 @@ function buildMessages(input) {
   const liveTurns = [...input.liveTurns];
   const present = peopleInWindow(liveTurns, { addresseeId: input.addresseeId ?? null, selfPersonId: persona.personId });
   const windowFolded = windowFoldedOf(liveTurns);
-  const selection = selectBible(persona.bible, { peopleInWindow: present, windowFolded });
+  const selection = selectBible(persona.bible, { peopleInWindow: present, windowFolded, recentFolded: recentFoldedOf(liveTurns, persona.id) });
 
   // final user message
   const header = headerLine(input.channel.name, now, tz);
@@ -530,6 +547,7 @@ module.exports = {
   shotMessages,
   peopleInWindow,
   windowFoldedOf,
+  recentFoldedOf,
   systemSections,
   monthYear,
   BUCKET_TEXT,

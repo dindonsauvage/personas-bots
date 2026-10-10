@@ -9,7 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { buildMessages, assertAlternation, NO_COMMIT_LINE, twinLine, bucketText, shotMessages } = require('../../src/persona/promptBuilder');
+const { buildMessages, assertAlternation, NO_COMMIT_LINE, twinLine, bucketText, shotMessages, recentFoldedOf } = require('../../src/persona/promptBuilder');
 const { keyText } = require('../../src/persona/retrieval');
 const { estimateTokens } = require('../../src/core/render');
 const { hashEmbedding } = require('../../src/llm/providers/stub');
@@ -97,6 +97,44 @@ test('snapshot: the full prompt of the fixture scene (system, 8 shots, live mess
   assert.deepEqual(meta.dropped, []);
   assert.doesNotMatch(text, /jumelle/, 'facts about the twin are never given to her bot');
   assert.doesNotMatch(text, /terme-prive-test|sujet privé/, 'the bible "À éviter" list is never injected');
+});
+
+test('A11.3 recentFoldedOf: the last 5 turns, the persona\'s own lines left out; a [rare] lore entry follows it', async () => {
+  const { persona, people } = await setup();
+  /** @param {number} i @param {any} by @param {string} text */
+  const t = (i, by, text) => liveTurn({ id: `70000000000000020${i}`, by, text, at: paris(21, 30 + i) }, people);
+  const turns = [t(1, 'alex', 'le Tournoi'), t(2, 'sam', 'un'), t(3, 'botCamille', 'la panne'), t(4, 'lea', 'deux'), t(5, 'alex', 'trois'), t(6, 'sam', 'quatre')];
+  const f = recentFoldedOf(turns, 'exemple');
+  assert.doesNotMatch(f, /tournoi/, 'older than the last 5 turns');
+  assert.doesNotMatch(f, /panne/, "the persona's own line never triggers its rare lore");
+  assert.match(f, /deux[\s\S]*quatre/);
+  assert.match(recentFoldedOf(turns, 'autre'), /panne/, "another persona's bot line counts");
+
+  // wired into buildMessages: the rare entry only when the recent turns name it, the normal one from the whole window
+  const bible = {
+    ...persona.bible,
+    lore: [
+      { title: 'La panne', keywords: ['panne'], persons: [], text: 'Gag rare.', rare: true },
+      { title: 'Le tournoi', keywords: ['tournoi'], persons: [], text: 'Souvenir.' },
+    ],
+  };
+  const base = { persona: { ...persona, bible }, plan: makePlan(), shots: [], channel: { name: SPAM.name }, now: NOW, people };
+  const sys = (/** @type {any[]} */ live) => buildMessages({ ...base, liveTurns: live }).messages[0].content;
+  assert.doesNotMatch(sys(turns), /Gag rare/, 'the bot said it itself, nobody else');
+  assert.match(sys(turns), /Le tournoi : Souvenir/);
+  assert.match(sys([...turns, t(7, 'lea', 'encore la panne')]), /La panne : Gag rare/);
+});
+
+test('A11.2: the FORMAT section carries the realism rules (RÈGLES untouched)', async () => {
+  const { input } = await sceneInput();
+  const sys = buildMessages(input).messages[0].content;
+  const format = sys.slice(sys.indexOf('# FORMAT'));
+  assert.match(format, /Réponds d'abord concrètement/);
+  assert.match(format, /Pas de réplique inventée « X : … »/);
+  assert.match(format, /ne reprends pas les mots du dernier message/);
+  assert.match(format, /une vanne tient en une ligne/);
+  assert.match(format, /bot ou une IA/);
+  assert.match(format, /Seulement tes propres emotes/);
 });
 
 test('invariants: strict alternation ending on user; assistant turns are only real shot replies', async () => {

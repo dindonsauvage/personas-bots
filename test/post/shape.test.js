@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { shape, trimToLastSentence, fitParts, splitSentences } = require('../../src/post/shape');
+const { shape, trimToLastSentence, fitParts, splitSentences, cutToBudget } = require('../../src/post/shape');
 const { countWords } = require('../../src/post/text');
 const { fixtures, makePlan } = require('../fixtures/post');
 
@@ -42,12 +42,31 @@ test('over p95 × 1.3 words: cut at a sentence boundary and flag "long"', () => 
   const out = shape([`${first} ${second}`], makePlan({ parts: 1 }), stats, flags);
   assert.deepEqual(out, [first]);
   assert.ok(flags.has('long'));
-  // a later line that does not fit is dropped
+  // a later line that does not fit is dropped: with no boundary inside the budget it is not cut mid-sentence (A11.1)
   const flags2 = new Set();
   const twenty = Array.from({ length: 20 }, (_, i) => `m${i}`).join(' ');
-  assert.deepEqual(shape([twenty, 'un deux trois quatre cinq six sept huit'], makePlan({ parts: 2 }), stats, flags2), [twenty, 'un deux trois quatre cinq six']);
+  assert.deepEqual(shape([twenty, 'un deux trois quatre cinq six sept huit'], makePlan({ parts: 2 }), stats, flags2), [twenty]);
   assert.ok(flags2.has('long'));
   assert.ok(shape([twenty], makePlan({ parts: 1 }), stats).length === 1);
+});
+
+test('A11.1: cutToBudget never emits a line cut mid-sentence', () => {
+  const { stats } = fixtures();
+  const twenty = Array.from({ length: 20 }, (_, i) => `m${i}`).join(' ');
+  // a single unpunctuated line over the budget (26 words) is dropped whole → empty (the candidate becomes invalid)
+  const flags = new Set();
+  const long = Array.from({ length: 30 }, (_, i) => `mot${i}`).join(' ');
+  assert.deepEqual(shape([long], makePlan({ parts: 1 }), stats, flags), []);
+  assert.ok(flags.has('long'), 'the regeneration still asks for "plus court"');
+  // the overflowing line keeps a cut that ends on a boundary: a sentence, a clause (comma), an emoji
+  assert.deepEqual(cutToBudget([twenty, 'un deux trois. quatre cinq six sept huit neuf'], 26), [twenty, 'un deux trois.']);
+  assert.deepEqual(cutToBudget([twenty, 'un deux trois quatre, cinq six sept huit neuf'], 26), [twenty, 'un deux trois quatre']);
+  assert.deepEqual(cutToBudget([twenty, 'un deux trois quatre cinq 😂 six sept huit'], 26), [twenty, 'un deux trois quatre cinq 😂']);
+  assert.deepEqual(cutToBudget([twenty, 'un deux trois quatre cinq :pepe: six sept'], 26), [twenty, 'un deux trois quatre cinq :pepe:']);
+  // no boundary: dropped, and the lines after it too
+  assert.deepEqual(cutToBudget(['a b c', 'un deux trois quatre cinq six', 'fin'], 5), ['a b c']);
+  // GIF slots are never cut
+  assert.deepEqual(cutToBudget(['[gif: chat]', 'a b c'], 2), ['[gif: chat]']);
 });
 
 test('one line longer than p75 with parts ≥ 2 is split at . ? ! and before "mais", never on commas', () => {

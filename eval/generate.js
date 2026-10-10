@@ -29,6 +29,9 @@
  * The config defaults to data/config-pipeline.json (A1-bis: a higher dailyUsd). The key comes from MISTRAL_API_KEY,
  * else the v1 `mistralApiKey` of data/config.json, read by code and never printed.
  *
+ * Own outputs (AMENDMENTS A11.1): a case is composed with the persona's lines generated for its earlier cases of the
+ * run (case order, ≤ 50) as `ownOutputs`, as live; a persona's cases therefore run one after the other, and
+ * `--concurrency` personas at a time.
  * Resumable: a case already in triples.jsonl with a result other than `error` is kept (`--fresh` starts over), as long
  * as the run parameters are the same (params.json).
  * Console and logs: counts, ids and costs only.
@@ -266,15 +269,41 @@ function toTurn(corpus, r) {
   return rowToTurn(r, { guildId: corpus.guildId, parentId: corpus.channels.get(String(r.channel_id))?.parentId ?? null });
 }
 
+/** Own outputs a case's composer sees (the live composer reads the last 50, persona/composer.js). */
+const OWN_OUTPUTS = 50;
+
+/**
+ * AMENDMENTS A11.1: what the persona "already said" when it composes a case: the lines it generated for its EARLIER
+ * cases of the run (case order), oldest first, ≤ 50 — as live, where the repetition caps, the tic quota and the
+ * retrieval's own-copy filter read the bot's recent outputs. Without them every case was composed as the bot's first
+ * message ever, and the smoke-1 eval measured none of its repetition.
+ * @param {readonly EvalCase[]} cases  every case of the run, in order
+ * @param {ReadonlyMap<string, Triple>} done  results so far
+ * @param {EvalCase} kase
+ * @returns {string[]}
+ */
+function ownOutputsBefore(cases, done, kase) {
+  /** @type {string[]} */
+  const out = [];
+  for (const c of cases) {
+    if (c.caseId === kase.caseId) break;
+    if (c.personaId !== kase.personaId) continue;
+    const g = done.get(c.caseId)?.generated;
+    if (g?.kind === 'speak') out.push(...(g.lines ?? []));
+  }
+  return out.slice(-OWN_OUTPUTS);
+}
+
 /**
  * Composes one case. Never throws: a failure is an `error` triple (its reason is an error name, no text).
  * @param {EvalCase} kase
  * @param {Awaited<ReturnType<typeof personaWorld>>} world
  * @param {{ corpus: SimCorpus, global: GlobalConfig, llm: any, seed: string, oraclePlan: boolean, guildEmojis: Map<string, any>,
  *   kinds: ReturnType<typeof compileChannelKinds>, log: Logger }} env
+ * @param {readonly string[]} [ownOutputs]  the persona's previous generated lines (ownOutputsBefore), oldest first
  * @returns {Promise<Triple>}
  */
-async function composeCase(kase, world, env) {
+async function composeCase(kase, world, env, ownOutputs = []) {
   const { corpus, global, log } = env;
   const { p, people, runtime, relabel } = world;
   const t0 = Date.now();
@@ -351,7 +380,7 @@ async function composeCase(kase, world, env) {
       channel: { id: kase.channelId, name: channel.name, kind: channelKindOf(channel, env.kinds) },
       rng: rng.fork('compose', claim.id, 0), rootRng: rng, maxPersonaCalls: 2, clock: { now: () => now }, mode,
       modeCtx: { channelId: kase.channelId, now, twin: 'AWAY', kind: claim.kind, cond }, memory: null, twinState: 'AWAY',
-      twin: { lastPostTs: null }, reactClass: scene.reactClass, guildEmojis: env.guildEmojis,
+      twin: { lastPostTs: null }, reactClass: scene.reactClass, guildEmojis: env.guildEmojis, ownOutputs: [...ownOutputs],
       seed: hash32(`${env.seed}|${kase.caseId}`) % 2_147_483_647, excludeConvIds: [kase.convId], log,
     });
     /** @type {Triple['generated']} */
@@ -377,7 +406,8 @@ async function composeCase(kase, world, env) {
       scores: {
         candidateScore: r.kind === 'speak' ? round(r.candidateScore) : null, regenerated: m.regenerated,
         post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, candidates: pm.candidates.map((c) => ({ kind: c.kind, reject: c.reject, S: round(c.S) })) })),
-        prompt: m.prompt ? { tokens: m.prompt.tokens, shots: m.prompt.shotIds.length, dropped: m.prompt.dropped } : null,
+        // shotIds (unit ids, anchors included): the judge's references must not show them (A11.6, eval/judge.js)
+        prompt: m.prompt ? { tokens: m.prompt.tokens, shots: m.prompt.shotIds.length, shotIds: [...m.prompt.shotIds], dropped: m.prompt.dropped } : null,
         params: m.params,
       },
       cost: { usd: round(m.usd, 6) ?? 0, calls: m.calls, model: m.model, fallback: m.fallback, cacheHit: m.cacheHit, ms: Date.now() - t0 },
@@ -496,23 +526,26 @@ async function generate(a, o = {}) {
       }
       return w;
     };
-    // personas load one by one (shared files are read once per loader), then the cases run `concurrency` at a time
+    // personas load one by one (shared files are read once per loader); then `concurrency` personas at a time, each
+    // composing its cases one after the other in case order, so that a case sees the persona's earlier outputs (A11.1)
     for (const id of new Set(todo.map((c) => c.personaId))) await worldOf(id);
+    const queues = [...new Set(todo.map((c) => c.personaId))].map((id) => todo.filter((c) => c.personaId === id));
     let next = 0;
     let finished = 0;
     const worker = async () => {
-      while (next < todo.length) {
-        const kase = todo[next++];
-        const t = await composeCase(kase, await worldOf(kase.personaId), env);
-        done.set(kase.caseId, t);
-        appendJsonl(partial, t);
-        finished++;
-        if (finished % 25 === 0 || finished === todo.length) {
-          out(`génération : ${finished}/${todo.length} (${round(usage.usd, 4)} $, ${Math.round((Date.now() - t0) / 1000)} s)`);
+      while (next < queues.length) {
+        for (const kase of queues[next++]) {
+          const t = await composeCase(kase, await worldOf(kase.personaId), env, ownOutputsBefore(cases, done, kase));
+          done.set(kase.caseId, t);
+          appendJsonl(partial, t);
+          finished++;
+          if (finished % 25 === 0 || finished === todo.length) {
+            out(`génération : ${finished}/${todo.length} (${round(usage.usd, 4)} $, ${Math.round((Date.now() - t0) / 1000)} s)`);
+          }
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(a.concurrency, Math.max(1, todo.length)) }, worker));
+    await Promise.all(Array.from({ length: Math.min(a.concurrency, Math.max(1, queues.length)) }, worker));
   } finally {
     for (const w of worlds.values()) w.runtime.close();
     llm.close();
@@ -579,7 +612,8 @@ async function main(argv) {
 }
 
 module.exports = {
-  parseArgs, generate, composeCase, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis, turnsById, main,
+  parseArgs, generate, composeCase, ownOutputsBefore, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis,
+  turnsById, main,
 };
 
 runCli(module, main);

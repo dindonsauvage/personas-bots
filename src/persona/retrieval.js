@@ -5,13 +5,16 @@
  *
  *   q  = embed(neutral render of the last 3 live turns + the last turn again)    1 embed call; failure → BM25 only
  *   C  = top150(cos) ∪ top50(bm25 on ctx_last)
- *   s(u) = 0.55·cos + 0.20·bm25n + 0.10·[interlocutor = anchor author] + 0.05·[ctxType = plan.ctxType]
+ *   s(u) = 0.55·cos + 0.20·bm25n + 0.10·[interlocutor = anchor author] + 0.15·ctxMatch(u, plan.ctxType)
  *        + 0.05·[channelKind = live kind] + 0.05·recency(hl 540 d) − 0.10·[|bucket − plan.bucket| ≥ 2]
  *        − 1·[unit in the live conversation (eval) or < 7 d old] − 1·[char-3 Jaccard(target, own output) ≥ 0.7]
  *        (+ mode.retrieval.boostTags)
- *   MMR (λ 0.7, similarity = char-3 Jaccard of targets), ≤ 1 unit per corpus conversation → 6 situational
+ *        ctxMatch = 1 for the same ctxType, ½ when both are questions (question_to_me / group_q), else 0
+ *        (AMENDMENTS A11.4: situational shots preferably of the same ctxType; the weight was 0.05, exact match only)
+ *   MMR (λ 0.6 since A11.4, similarity = char-3 Jaccard of targets), ≤ 1 unit per corpus conversation → 6 situational
  *   (8 when the persona has < 3k units); 2 anchors (is_anchor) matching bucket and ctxType, drawn with
- *   rng.fork('anchors', persona, channel, liveConvId) so they stay the same within a conversation. The anchors are
+ *   rng.fork('anchors', persona, channel, liveConvId) of the CALL's rng (A11.4: the composer passes the claim's rng,
+ *   so the anchors change from one call to the next instead of staying put during a conversation). The anchors are
  *   drawn first (independent of the query text) and the situational shots are picked among the other units and
  *   conversations.
  * Shots are returned anchors first, then situational by ascending score (best last, §10.1).
@@ -75,7 +78,7 @@ const { charShingles, jaccard } = require('../post/text');
  * @property {number} now
  * @property {readonly (number|string)[]} [excludeConvIds]  corpus conversations of the live case (eval)
  * @property {readonly string[]} [ownOutputs]  the persona's last outputs (≤ 50 used)
- * @property {Rng} rng  root rng: anchors are drawn from rng.fork('anchors', personaId, channelId, liveConvId)
+ * @property {Rng} rng  the call's rng (A11.4): anchors are drawn from rng.fork('anchors', personaId, channelId, liveConvId)
  * @property {string} personaId
  * @property {string} channelId
  * @property {number|string} liveConvId
@@ -85,14 +88,26 @@ const { charShingles, jaccard } = require('../post/text');
 
 /** §19.1 retrieval defaults. */
 const DEFAULT_CFG = Object.freeze({
-  situational: 6, anchors: 2, lowDataSituational: 8, lowDataUnits: 3000, candidates: 150, mmrLambda: 0.7, minAgeDays: 7,
+  situational: 6, anchors: 2, lowDataSituational: 8, lowDataUnits: 3000, candidates: 150, mmrLambda: 0.6, minAgeDays: 7,
 });
 const BM25_TOP = 50;
 const DAY_MS = 86_400_000;
 const HALF_LIFE_DAYS = 540;
 const OWN_COPY_JACCARD = 0.7;
 const OWN_OUTPUTS = 50;
-const W = Object.freeze({ cos: 0.55, bm25: 0.2, interlocutor: 0.1, ctxType: 0.05, channelKind: 0.05, recency: 0.05, bucketFar: 0.1, hard: 1 });
+const W = Object.freeze({ cos: 0.55, bm25: 0.2, interlocutor: 0.1, ctxType: 0.15, channelKind: 0.05, recency: 0.05, bucketFar: 0.1, hard: 1 });
+/** A11.4: the question contexts are close enough for half the ctxType credit. @type {ReadonlySet<string>} */
+const QUESTION_CTX = new Set(['question_to_me', 'group_q']);
+
+/**
+ * ctxType closeness of a unit to the plan (A11.4): 1 same type, ½ both questions, else 0.
+ * @param {CtxType} unit
+ * @param {CtxType} plan
+ */
+function ctxMatch(unit, plan) {
+  if (unit === plan) return 1;
+  return QUESTION_CTX.has(unit) && QUESTION_CTX.has(plan) ? 0.5 : 0;
+}
 /** @type {readonly Bucket[]} */
 const BUCKETS = Object.freeze(['XS', 'S', 'M', 'L', 'XL']);
 /** @type {ReadonlySet<string>} */
@@ -461,7 +476,7 @@ class Retriever {
       let s = W.cos * (cos.get(u.id) ?? 0)
         + W.bm25 * (bm.get(u.id) ?? 0)
         + W.interlocutor * Number(interloc)
-        + W.ctxType * Number(u.ctxType === q.plan.ctxType)
+        + W.ctxType * ctxMatch(u.ctxType, q.plan.ctxType)
         + W.channelKind * Number(Boolean(q.channelKind) && u.channelKind === q.channelKind)
         + W.recency * 0.5 ** (age / HALF_LIFE_DAYS)
         - W.bucketFar * Number(Math.abs(bucketIdx(u.bucket) - bucketIdx(q.plan.bucket)) >= 2)
@@ -590,4 +605,4 @@ function safeFilter(f, u) {
   }
 }
 
-module.exports = { Retriever, keyText, ftsQuery, quantize, DEFAULT_CFG, W, SHINGLE_CACHE_MAX, FTS_STOPWORDS };
+module.exports = { Retriever, keyText, ftsQuery, quantize, ctxMatch, DEFAULT_CFG, W, SHINGLE_CACHE_MAX, FTS_STOPWORDS };

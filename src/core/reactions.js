@@ -35,7 +35,7 @@ const PILE_MIN = 2;
  * @typedef {object} ReactionCandidate
  * @property {PersonaId} id
  * @property {PersonStats|null} stats  the twin's stats
- * @property {number} scale  persona scales.reactions
+ * @property {number} scale  persona scales.reactions (the global `personaScales` entry included, A11.7)
  * @property {boolean} engaged
  * @property {TwinState} twin
  * @property {string[]} twinUserIds  the twin's Discord ids (his own reactions are never duplicated)

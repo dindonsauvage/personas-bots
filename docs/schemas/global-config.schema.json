@@ -1182,7 +1182,7 @@
               "maximum": 9007199254740991
             },
             "mmrLambda": {
-              "default": 0.7,
+              "default": 0.6,
               "type": "number",
               "minimum": 0,
               "maximum": 1
@@ -1297,6 +1297,21 @@
               "type": "array",
               "items": {
                 "type": "string"
+              }
+            },
+            "statuses": {
+              "default": [
+                "online"
+              ],
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "online",
+                  "idle",
+                  "invisible"
+                ]
               }
             }
           },
@@ -1531,6 +1546,32 @@
             }
           },
           "additionalProperties": false
+        },
+        "personaScales": {
+          "default": {},
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "speak": {
+                "type": "number",
+                "minimum": 0
+              },
+              "initiative": {
+                "type": "number",
+                "minimum": 0
+              },
+              "reactions": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "required": [

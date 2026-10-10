@@ -80,6 +80,27 @@ test('selectBible: limits (4 opinions, 6 relations, 4 lore, 90 tokens per relati
   assert.ok(sel.relations[0].text.endsWith('…'));
 });
 
+test('A11.3: a [rare] lore entry is parsed, matched on the recent turns only, one per prompt at most', () => {
+  const md = '---\npersonaId: exemple\npersonId: camille\nfirstName: Camille\npronoun: elle\nwrittenFrom: 2020\n---\n'
+    + '## Lore\n'
+    + '### Le jeudi gras [mots-clés: jeudi] [rare]\nUn gag du groupe.\n'
+    + '### La panne [ Rare ] [mots-clés: panne, jeudi] [personnes: Sam]\nUn autre gag.\n'
+    + '### Le tournoi [mots-clés: tournoi, jeudi]\nUn souvenir normal.\n';
+  const b = parseBible(md);
+  assert.deepEqual(b.lore.map((l) => [l.title, /** @type {any} */ (l).rare]), [['Le jeudi gras', true], ['La panne', true], ['Le tournoi', false]]);
+  assert.deepEqual(b.lore[1].persons, ['sam']);
+  // a keyword only in the older part of the window: the normal entry is in, the rare ones are not
+  assert.deepEqual(selectBible(b, { peopleInWindow: ['sam'], windowFolded: 'jeudi tournoi', recentFolded: 'rien a voir' }).lore.map((l) => l.title), ['Le tournoi']);
+  // no recent text at all (older callers): never a rare entry
+  assert.deepEqual(selectBible(b, { peopleInWindow: [], windowFolded: 'jeudi panne' }).lore.map((l) => l.title), ['Le tournoi']);
+  // keyword in the recent turns: one rare entry at most (people present first), the normal one too
+  const sel = selectBible(b, { peopleInWindow: ['sam'], windowFolded: 'jeudi panne tournoi', recentFolded: 'la panne de jeudi' });
+  assert.deepEqual(sel.lore.map((l) => l.title), ['La panne', 'Le tournoi']);
+  assert.equal(sel.lore.filter((l) => /** @type {any} */ (l).rare).length, 1);
+  // the rare tag never reaches the injected title
+  assert.doesNotMatch(JSON.stringify(sel.lore.map((l) => l.title)), /rare/i);
+});
+
 test('clipTokens keeps short texts and cuts long ones on a word', () => {
   assert.equal(clipTokens('court', 50), 'court');
   const cut = clipTokens('un deux trois quatre cinq six sept huit neuf dix', 5);

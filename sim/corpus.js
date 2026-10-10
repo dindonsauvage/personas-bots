@@ -12,9 +12,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { openCorpus, getMeta, rowToTurn, TURN_COLUMNS } = require('../scripts/pipeline/lib/corpus');
 const { parisMidnight } = require('../scripts/pipeline/lib/common');
-const { readJson, resolvePersonaFiles } = require('../src/config/load');
+const { readJson, resolvePersonaFiles, globalFromRaw } = require('../src/config/load');
 const {
   GlobalConfigSchema, PersonaConfigSchema, PersonStatsSchema, LexiconSchema, GlobalStatsSchema, PeopleFileSchema, parseOrThrow,
+  withPersonaScales,
 } = require('../src/data/schemas');
 
 /** @typedef {import('../src/types').Turn} Turn */
@@ -124,19 +125,22 @@ function selectPersonas(peopleFile, spec) {
 
 /**
  * Persona configs of a sim run (no persona file is read: tokens never come near the simulator). The bot user id of
- * persona p is its human's first user id (teacher forcing, see above).
+ * persona p is its human's first user id (teacher forcing, see above). With the run's global config, its
+ * `personaScales` entries are merged over the default scales (A11.7), as loadConfig does live.
  * @param {{ personaId: string, personId: string, userIds: string[] }[]} personas
  * @param {'prod'|'eval'} index
+ * @param {GlobalConfig|null} [global]
  * @returns {PersonaConfig[]}
  */
-function simPersonaConfigs(personas, index) {
+function simPersonaConfigs(personas, index, global = null) {
   return personas.map((p) => {
     const cfg = PersonaConfigSchema.parse({
       version: 2, id: p.personaId, enabled: true, personId: p.personId, discord: { botUserId: p.userIds[0] ?? null },
     });
     const files = resolvePersonaFiles(cfg);
     if (index === 'eval') files.index = `index/eval/${p.personaId}.sqlite`;
-    return { ...cfg, files };
+    const out = { ...cfg, files };
+    return global ? withPersonaScales(global, out) : out;
   });
 }
 
@@ -203,21 +207,34 @@ function loadRunData(dataDir) {
 }
 
 /**
- * The run's global config: a v2 config file (`--config`) or the defaults, then the simulator's settings: every channel
- * allowed (the run picks its channels), no Discord status, no initiative (WP17), `dryRun` when nothing must be sent.
+ * The config file a run starts from: `--config <file>`, `--config -` for the defaults, else `<data>/config.json` when
+ * it exists (the live settings: caps, personaScales…), else the defaults.
+ * @param {{ config: string|null, data: string }} a
+ * @returns {string|null}
+ */
+function simConfigFile(a) {
+  if (a.config === '-') return null;
+  if (a.config) return a.config;
+  const live = path.join(a.data, 'config.json');
+  return fs.existsSync(live) ? live : null;
+}
+
+/**
+ * The run's global config: a config file (v2, or the live v1 file with its v2 sections: loadConfig's globalFromRaw)
+ * or the defaults, then the simulator's settings: every channel allowed (the run picks its channels), no Discord
+ * status, initiative only when asked (closed `--initiative`, WP17), `dryRun` when nothing must be sent.
  * @param {string|null} configFile
- * @param {{ dryRun: boolean }} o
+ * @param {{ dryRun: boolean, initiative?: boolean }} o
  * @returns {GlobalConfig}
  */
-function simGlobalConfig(configFile, { dryRun }) {
-  /** @type {any} */
-  const base = configFile ? readJson(configFile, path.basename(configFile)) : { version: 2 };
-  if (base?.version !== 2) throw new Error(`${configFile} : config v2 attendue`);
-  /** @type {any} */
-  const raw = { ...base, dryRun, ignoreChannels: [] };
-  raw.presence = { ...(base.presence ?? {}), mirrorStatus: false };
-  raw.initiative = { ...(base.initiative ?? {}), enabled: false };
-  return GlobalConfigSchema.parse(raw);
+function simGlobalConfig(configFile, { dryRun, initiative = false }) {
+  const base = configFile ? globalFromRaw(readJson(configFile, path.basename(configFile)), path.basename(configFile)).global
+    : GlobalConfigSchema.parse({ version: 2 });
+  return GlobalConfigSchema.parse({
+    ...base, dryRun, ignoreChannels: [],
+    presence: { ...base.presence, mirrorStatus: false },
+    initiative: { ...base.initiative, enabled: initiative && base.initiative.enabled },
+  });
 }
 
 /**
@@ -242,5 +259,5 @@ function authorKey(t) {
 }
 
 module.exports = {
-  openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig, parisRange, authorKey,
+  openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig, simConfigFile, parisRange, authorKey,
 };

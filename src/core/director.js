@@ -19,6 +19,10 @@
  *   resolveMode).
  * - C6 hard cap at the send (A9.1, §9.3 rule 0b): S0, S1 and S2 cancel (the remaining parts of) a claim once the
  *   channel has maxBotMsgsWithoutHuman bot messages since the last human turn, whatever planned it.
+ * - §8.6 caps hold on POSTED messages too (rule 0d at S2): the units are reserved at planning time, so a part is
+ *   dropped when the rolling hour of posts (store outputs) of its persona, channel or server is already full.
+ * - Activity scales (A10.5, A11.7): the global `personaScales` entry of each persona is merged over its scales
+ *   (withPersonaScales; speak → turnTaking.decide, initiative → initiativeTick, reactions → decideReactions).
  * - Retrieval gets the kind of the claim's channel (A8.6, core/channelKinds.js, config `channelKinds`).
  * - Boot (C16): every claim that was not sent is cancelled (store.cancelUnsentClaims) and its unused caps released.
  * - Activity in channels the engine does not process (`onActivity`, ids and time only): presence, nothing else
@@ -50,7 +54,7 @@ const { createTracer } = require('../obs/trace');
 const { nullLogger } = require('../obs/log');
 const { isDistress, confirmDistress, factAllowed } = require('../safety/safety');
 const { muteScope } = require('../store/repos');
-const { PersonaConfigSchema } = require('../data/schemas');
+const { PersonaConfigSchema, withPersonaScales } = require('../data/schemas');
 const initiative = require('./initiative');
 
 /** @typedef {import('../types').Turn} Turn */
@@ -314,7 +318,9 @@ class Director {
     /** @type {Map<PersonaId, PersonaInfo>} */
     this.personas = new Map();
     for (const rt of deps.personas) {
-      const cfg = rt.cfg ?? config.personas.find((p) => p.id === rt.id) ?? PersonaConfigSchema.parse({ version: 2, id: rt.id });
+      const base = rt.cfg ?? config.personas.find((p) => p.id === rt.id) ?? PersonaConfigSchema.parse({ version: 2, id: rt.id });
+      // A11.7: the global personaScales entry over the persona's scales (loadConfig merged it already: idempotent)
+      const cfg = withPersonaScales(this.cfg, base);
       this.personas.set(rt.id, { id: rt.id, personId: rt.personId ?? cfg.personId, stats: rt.stats ?? null, lexicon: rt.lexicon ?? null, cfg, runtime: rt });
     }
     const personaCfgs = [...this.personas.values()].map((p) => p.cfg);
@@ -1505,6 +1511,11 @@ class Director {
     //     previous episode's count, which its sending resets (noteInitiativeSent); its next parts are counted again.
     const freshOpener = c.kind === 'initiative' && c.sentIds.length === 0;
     if (!freshOpener && this.ch(c.channelId).botMsgs >= this.cfg.turnTaking.botChain.maxBotMsgsWithoutHuman) return cancel('chain-cap');
+    // 0d. §8.6 caps on the messages actually POSTED (A9.5 gate): the units are reserved when the claim is planned, but
+    //     its parts post up to H + typing later, so a rolling hour of posts could otherwise hold more than the cap
+    //     (seen in closed runs: 13 posts of one persona within an hour). A part is dropped when the persona, the
+    //     channel or the server already posted the cap within the last hour.
+    if (stage === 'S2' && this.postedCapHit(c.personaId, c.channelId, now)) return cancel('posted-cap');
     // 0c. an opener (§16) is made for a quiet channel (its cue says so, its hint ignores what came after): once anyone
     //     else spoke there since it was planned, it is dropped before its first part. A turn that addressed p and was
     //     already decided while p was busy with the opener gets p a fresh tick on it (rule 2's path); a turn still
@@ -1551,6 +1562,34 @@ class Director {
     // 7. otherwise
     if (stage === 'S2') return { action: 'send' };
     return { action: 'proceed', forceReply: stage === 'S1' && delta.length > 0 };
+  }
+
+  /**
+   * Which §8.6 cap one more post now would break, counting the messages actually posted (store `outputs`, dry runs
+   * included) in the rolling hour (now − 1 h, now]: 'persona', 'channel', 'server', or null. A store error counts as
+   * no hit (the planning-time reservations still hold).
+   * @param {PersonaId} p @param {string} channelId @param {number} now
+   * @returns {'persona'|'channel'|'server'|null}
+   */
+  postedCapHit(p, channelId, now) {
+    const caps = this.cfg.turnTaking.caps;
+    const sinceTs = now - HOUR_MS + 1;
+    const limit = Math.max(caps.personaPerHour, caps.channelPerHour, caps.serverPerHour) + 1;
+    try {
+      let channel = 0;
+      let server = 0;
+      for (const q of this.personas.keys()) {
+        const rows = this.store.outputs.recent(q, { sinceTs, limit });
+        if (q === p && rows.length >= caps.personaPerHour) return 'persona';
+        server += rows.length;
+        for (const r of rows) if (r.channelId === channelId) channel++;
+      }
+      if (channel >= caps.channelPerHour) return 'channel';
+      if (server >= caps.serverPerHour) return 'server';
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1833,6 +1872,7 @@ class Director {
       cfg,
       budgetLevel: this.budgetLevel(),
       breakerOpen: this.breakerOpen(),
+      statuses: cfg.statuses,
     });
     /** @type {Claim[]} */
     const out = [];

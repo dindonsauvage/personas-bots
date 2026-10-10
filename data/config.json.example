@@ -195,9 +195,9 @@
       "factor": 0.3
     },
     "caps": {
-      "personaPerHour": 12,
-      "channelPerHour": 30,
-      "serverPerHour": 60
+      "personaPerHour": 20,
+      "channelPerHour": 45,
+      "serverPerHour": 90
     },
     "twin": {
       "hereMin": 20,
@@ -232,7 +232,7 @@
     "lowDataSituational": 8,
     "lowDataUnits": 3000,
     "candidates": 150,
-    "mmrLambda": 0.7,
+    "mmrLambda": 0.6,
     "minAgeDays": 7
   },
   "memory": {
@@ -254,7 +254,12 @@
     "personaPerDay": 2,
     "serverPerDay": 6,
     "requireHumanActiveMin": 120,
-    "channels": []
+    "channels": [],
+    "statuses": [
+      "online",
+      "idle",
+      "invisible"
+    ]
   },
   "presence": {
     "mirrorStatus": true
@@ -306,5 +311,12 @@
   },
   "pipeline": {
     "excludeChannels": []
+  },
+  "personaScales": {
+    "exemple": {
+      "speak": 3,
+      "initiative": 3,
+      "reactions": 2
+    }
   }
 }

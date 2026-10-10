@@ -10,13 +10,14 @@
  *   ## Opinions     - sujet [mots-clés: a, b] : position (époque)
  *   ## Intérêts     - sujet [mots-clés: …]
  *   ## Relations    ### <personId> + text
- *   ## Lore         ### titre [mots-clés: …] [personnes: …] + text
+ *   ## Lore         ### titre [mots-clés: …] [personnes: …] [rare] + text  ([rare]: optional, A11.3)
  *   ## À éviter     - terme ou sujet privé (never injected: it feeds the denylist)
  *
  * Headings are matched without case or accents, and a trailing note in parentheses is ignored
  * ("## Noyau (≤200 mots)"). Unknown sections are ignored.
  * selectBible picks what the prompt injects for the current window: ≤ 4 opinions and ≤ 4 lore entries whose
  * keywords occur in the window (lore about the people present first), and the relations of the people present.
+ * A `[rare]` lore entry (running gag, A11.3) needs a keyword in the last RECENT_TURNS (5) turns and only one gets in.
  * Pure: the text comes from the injected loader (AMENDMENTS A7.2).
  */
 const { BibleFrontmatterSchema, parseOrThrow } = require('../data/schemas');
@@ -26,11 +27,18 @@ const { estimateTokens } = require('../core/render');
 /** @typedef {import('../types').Bible} Bible */
 /** @typedef {import('../types').PersonId} PersonId */
 /** @typedef {Bible['opinions'][number]} Opinion */
-/** @typedef {Bible['lore'][number]} LoreEntry */
+/**
+ * A lore entry; `rare` (A11.3, heading suffix "[rare]") until src/types.js Bible carries the field.
+ * @typedef {Bible['lore'][number] & { rare?: boolean }} LoreEntry
+ */
 
-/** §10.2 limits. */
-/** relationTokens 90 (A9.6): a relation is written in ≤ 60 words (dossier BUDGETS.relation), ≈ 90 tokens. */
-const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 4, relationTokens: 90 });
+/**
+ * §10.2 limits. relationTokens 90 (A9.6): a relation is written in ≤ 60 words (dossier BUDGETS.relation), ≈ 90
+ * tokens. rareLore 1 (A11.3): at most one `[rare]` lore entry per prompt (counted inside `lore`).
+ */
+const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 4, relationTokens: 90, rareLore: 1 });
+/** A11.3: a `[rare]` lore entry is injected only when one of its keywords is in the last RECENT_TURNS turns. */
+const RECENT_TURNS = 5;
 
 /** Folded heading → section key. */
 const SECTION_KEYS = /** @type {const} */ ({
@@ -50,6 +58,11 @@ const SECTION_KEYS = /** @type {const} */ ({
 
 /** "[mots-clés: a, b]" / "[mots clés : …]" / "[personnes: …]" tags. */
 const TAG_RE = /\[\s*(mots?[\s-]*cl[ée]s|personnes)\s*:\s*([^\]]*)\]/giu;
+/**
+ * A11.3: a lore heading may end with "[rare]" (any case, spaces allowed). Parsed into `rare` and kept out of the title;
+ * selectBible injects such an entry only on a keyword in the recent turns, at most LIMITS.rareLore per prompt.
+ */
+const RARE_RE = /\[\s*rare\s*\]/giu;
 
 /** @param {string} msg */
 function bibleError(msg) {
@@ -92,18 +105,24 @@ const splitList = (s) => s.split(/[,;]/).map((x) => x.trim()).filter(Boolean);
 /**
  * Removes the tags from a line and returns them.
  * @param {string} s
- * @returns {{ rest: string, keywords: string[], persons: string[] }}
+ * @returns {{ rest: string, keywords: string[], persons: string[], rare: boolean }}
  */
 function takeTags(s) {
   /** @type {string[]} */
   const keywords = [];
   /** @type {string[]} */
   const persons = [];
-  const rest = s.replace(TAG_RE, (_, kind, list) => {
-    (foldText(kind).startsWith('personnes') ? persons : keywords).push(...splitList(list));
-    return ' ';
-  });
-  return { rest: rest.replace(/\s+/g, ' ').trim(), keywords, persons };
+  let rare = false;
+  const rest = s
+    .replace(TAG_RE, (_, kind, list) => {
+      (foldText(kind).startsWith('personnes') ? persons : keywords).push(...splitList(list));
+      return ' ';
+    })
+    .replace(RARE_RE, () => {
+      rare = true;
+      return ' ';
+    });
+  return { rest: rest.replace(/\s+/g, ' ').trim(), keywords, persons, rare };
 }
 
 /** @param {string[]} lines */
@@ -206,8 +225,10 @@ function parseBible(md) {
     }).filter((i) => i.subject),
     relations,
     lore: subsections(lines('lore')).map((s) => {
-      const { rest, keywords, persons } = takeTags(s.heading);
-      return { title: rest, keywords, persons: persons.map((p) => p.toLowerCase()), text: textOf(s.lines) };
+      const { rest, keywords, persons, rare } = takeTags(s.heading);
+      /** @type {LoreEntry} */
+      const entry = { title: rest, keywords, persons: persons.map((p) => p.toLowerCase()), text: textOf(s.lines), rare };
+      return entry;
     }).filter((l) => l.title && l.text),
     meta: textOf(lines('meta')),
     aEviter: listItems(lines('aEviter')),
@@ -260,17 +281,28 @@ function clipTokens(s, maxTokens) {
  * @typedef {object} BibleSelection
  * @property {Opinion[]} opinions  ≤ 4, by keyword hits
  * @property {{ personId: PersonId, text: string }[]} relations  ≤ 6, in `peopleInWindow` order, ≤ LIMITS.relationTokens (90) tokens each
- * @property {LoreEntry[]} lore  ≤ 4, keyword match required, entries about the people present first
+ * @property {LoreEntry[]} lore  ≤ 4, keyword match required, entries about the people present first; at most
+ *   LIMITS.rareLore (1) `[rare]` entry, and only when one of its keywords is in the last RECENT_TURNS turns (A11.3)
+ */
+
+/**
+ * @typedef {object} SelectOptions
+ * @property {readonly PersonId[]} peopleInWindow  people present, addressee first
+ * @property {string} windowFolded  folded text of the prompt window
+ * @property {string} [recentFolded]  folded text of the window's last RECENT_TURNS (5) turns (promptBuilder
+ *   recentFoldedOf: the persona's own lines left out): the only text a `[rare]` lore entry's keywords are matched
+ *   against (A11.3); absent → no rare entry
  */
 
 /**
  * §10.2: what the prompt injects for this window.
  * @param {Bible} bible
- * @param {{ peopleInWindow: readonly PersonId[], windowFolded: string }} o  people present, addressee first
+ * @param {SelectOptions} o
  * @returns {BibleSelection}
  */
-function selectBible(bible, { peopleInWindow, windowFolded }) {
+function selectBible(bible, { peopleInWindow, windowFolded, recentFolded = '' }) {
   const folded = foldText(windowFolded ?? '');
+  const recent = foldText(recentFolded ?? '');
   const present = new Set(peopleInWindow);
 
   const opinions = bible.opinions
@@ -289,14 +321,22 @@ function selectBible(bible, { peopleInWindow, windowFolded }) {
     if (text) relations.push({ personId: pid, text: clipTokens(text, LIMITS.relationTokens) });
   }
 
-  const lore = bible.lore
-    .map((l, i) => ({ l, i, hits: keywordHits(l.keywords, folded), people: l.persons.filter((p) => present.has(p)).length }))
+  // A11.3: a [rare] entry (running gag) is matched against the recent turns only, and one at most gets in
+  const ranked = /** @type {LoreEntry[]} */ (bible.lore)
+    .map((l, i) => ({ l, i, rare: l.rare === true, people: l.persons.filter((p) => present.has(p)).length }))
+    .map((x) => ({ ...x, hits: keywordHits(x.l.keywords, x.rare ? recent : folded) }))
     .filter((x) => x.hits > 0)
-    .sort((a, b) => Number(b.people > 0) - Number(a.people > 0) || b.hits - a.hits || b.people - a.people || a.i - b.i)
-    .slice(0, LIMITS.lore)
-    .map((x) => x.l);
+    .sort((a, b) => Number(b.people > 0) - Number(a.people > 0) || b.hits - a.hits || b.people - a.people || a.i - b.i);
+  /** @type {LoreEntry[]} */
+  const lore = [];
+  let rares = 0;
+  for (const x of ranked) {
+    if (lore.length >= LIMITS.lore) break;
+    if (x.rare && rares++ >= LIMITS.rareLore) continue;
+    lore.push(x.l);
+  }
 
   return { opinions, relations, lore };
 }
 
-module.exports = { parseBible, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS };
+module.exports = { parseBible, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS, RECENT_TURNS };

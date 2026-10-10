@@ -33,6 +33,17 @@ test('a common substring > 40 chars with a shot is rejected', () => {
   assert.equal(anticopy([`${a}y1`], { shots: [{ target: [`${a}y2`] }] }), 'copy-shot');
 });
 
+test('A11.1: an exact copy of ≥ 3 words of a shot (anchor or situational) is rejected, line or whole reply', () => {
+  const shots = [{ target: ['c est pas faux'] }, { target: ['ah ouais', 'trop bien ce truc', '[gif: chat]'] }];
+  assert.equal(anticopy(["C'est pas faux !"], { shots }), 'copy-shot', 'normalized: case, apostrophes, punctuation');
+  assert.equal(anticopy(['bon', 'trop bien ce truc'], { shots }), 'copy-shot', 'one candidate line = one shot line');
+  assert.equal(anticopy(['ah ouais trop bien ce truc'], { shots }), 'copy-shot', 'the whole reply, written on one line');
+  assert.equal(anticopy(['ah ouais'], { shots }), undefined, 'under 3 words: allowed');
+  assert.equal(anticopy(['c est pas faux du tout'], { shots }), undefined, 'not an exact copy');
+  assert.equal(anticopy(['[gif: chat]'], { shots }), undefined);
+  assert.equal(anticopy(['c est pas faux'], { shots: [] }), undefined);
+});
+
 test('longestCommonSubstring', () => {
   assert.equal(longestCommonSubstring('abcdef', 'zzcdez'), 3);
   assert.equal(longestCommonSubstring('', 'abc'), 0);

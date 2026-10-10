@@ -6,13 +6,16 @@
  *   or the twin's last 20 messages (`echo`, anti-echo);
  * - tic quota: a mined tic that would run above 1.5 × its real rate over the last 40 outputs + the candidate is
  *   removed when it is a pure tic (at the start or end of a line), else counted in `ticOver`.
- * `rep` (max Jaccard) feeds the score. A candidate of ≤ 2 words is never rejected as a repeat or an echo:
- * "mdr" or "jsp" twice in a row is how people write.
+ * `rep` (max Jaccard) feeds the score. A candidate of ≤ 2 words is not judged by the two rules above ("mdr" or
+ * "jsp" twice in a row is how people write), but it has no exemption either (AMENDMENTS A11.1, the smoke-1 eval: the
+ * same two-word formula in 9 replies out of 30, an emote alone in half of them): over the last 40 outputs + the
+ * candidate, the same short reply (normalized) and emote-only replies are capped at the person's real rate
+ * (`realRates`, from the person's real replies), one being always allowed when the window has none (`repeat`).
  */
 
 /** @typedef {import('../types').Lexicon} Lexicon */
 
-const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, tidy } = require('./text');
+const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, isEmoteOnly, tidy } = require('./text');
 
 const DUP_WINDOW = 50;
 const OWN_WINDOW = 30;
@@ -22,6 +25,16 @@ const TIC_WINDOW = 40;
 const JACCARD_MAX = 0.5;
 const TIC_RATIO_MAX = 1.5;
 const SHORT_WORDS = 2;
+/** A11.1: window of the short / emote-only caps (the last 40 outputs). */
+const SHORT_WINDOW = 40;
+
+/**
+ * A11.1: the person's real reply rates, computed once from their real replies (PersonaRuntime: the index units).
+ * @typedef {object} RealRates
+ * @property {number} n  replies counted
+ * @property {number} emoteOnly  share of the replies that are an emote alone
+ * @property {ReadonlyMap<string, number>} short  normalized short reply (≤ 2 words, not emote-only) → share of the replies
+ */
 
 /**
  * History texts should be the §6.2 normalized `Turn.text` (`@Prénom`, `:name:`), the form candidates have at this
@@ -31,7 +44,33 @@ const SHORT_WORDS = 2;
  * @property {string[]} [channelTexts]  recent channel turns (text), oldest first
  * @property {string[]} [twinTexts]  the twin's recent messages, oldest first
  * @property {Lexicon|null} [lexicon]
+ * @property {RealRates|null} [realRates]  absent → rate 0: no repeat of a short reply / emote alone within the window
  */
+
+/**
+ * The real rates of a person's replies (A11.1), each reply given as its lines (§6.2 text form).
+ * @param {Iterable<readonly string[]>} replies
+ * @returns {RealRates}
+ */
+function realRates(replies) {
+  let n = 0;
+  let emote = 0;
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const lines of replies) {
+    const kept = lines.map((l) => l.trim()).filter(Boolean);
+    if (!kept.length) continue;
+    n++;
+    if (isEmoteOnly(kept)) {
+      emote++;
+      continue;
+    }
+    const text = kept.filter((l) => !isGifSlot(l)).join(' ');
+    const key = normalizeForCompare(text);
+    if (key && countWords(text) <= SHORT_WORDS) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return { n, emoteOnly: n ? emote / n : 0, short: new Map([...counts].map(([k, c]) => [k, c / n])) };
+}
 
 /** @param {string} s */
 const untag = (s) => s.replace(/<a?:([A-Za-z0-9_]{2,32}):\d+>/g, ':$1:').replace(/<@[!&]?\d+>/g, '@');
@@ -62,6 +101,14 @@ function repetitionCheck(lines, ctx) {
   const repOther = Math.max(maxJ((ctx.channelTexts ?? []).slice(-CHANNEL_WINDOW)), maxJ((ctx.twinTexts ?? []).slice(-TWIN_WINDOW)));
   const rep = Math.max(repOwn, repOther);
 
+  const emote = isEmoteOnly(lines);
+  if (emote || (short && norm)) {
+    // A11.1: an emote alone / the same short reply, capped at the person's real rate over the last 40 outputs
+    const window = own.slice(-SHORT_WINDOW);
+    const rate = (emote ? ctx.realRates?.emoteOnly : ctx.realRates?.short.get(norm)) ?? 0;
+    const same = window.filter((o) => (emote ? isEmoteOnly(o) : normalizeForCompare(o) === norm)).length;
+    if (same + 1 > Math.max(1, rate * (window.length + 1))) return { reject: 'repeat', ticOver: 0, rep, lines };
+  }
   if (!short) {
     if (norm && own.slice(-DUP_WINDOW).some((o) => normalizeForCompare(o) === norm)) return { reject: 'repeat', ticOver: 0, rep, lines };
     if (repOwn >= JACCARD_MAX) return { reject: 'repeat', ticOver: 0, rep, lines };
@@ -148,4 +195,4 @@ function removePureTic(lines, re) {
   return out;
 }
 
-module.exports = { repetitionCheck, removePureTic, compileTic };
+module.exports = { repetitionCheck, removePureTic, compileTic, realRates, SHORT_WINDOW };

@@ -108,6 +108,17 @@ function emojiTokens(s) {
   return [...s.matchAll(emojiTokenRe())].map((m) => ({ raw: m[0], key: emojiKey(m[0]), index: m.index ?? 0 }));
 }
 
+/**
+ * An "emote seul" message (AMENDMENTS A11.1): at least one emoji / emote (`:name:`, `<:name:id>`, unicode) and no
+ * word once they are removed. GIF slots are ignored; nothing but GIFs is not emote-only.
+ * @param {string|readonly string[]} text  one message, or the lines of a candidate
+ */
+function isEmoteOnly(text) {
+  const s = (typeof text === 'string' ? [text] : text).filter((l) => !isGifSlot(l)).join(' ');
+  if (!s.trim() || emojiTokens(s).length === 0) return false;
+  return countWords(s.replace(emojiTokenRe(), ' ')) === 0;
+}
+
 // ───────────────────────────── similarity ─────────────────────────────
 
 /**
@@ -180,6 +191,7 @@ module.exports = {
   emojiTokenRe,
   emojiKey,
   emojiTokens,
+  isEmoteOnly,
   charShingles,
   jaccard,
   drawWeighted,

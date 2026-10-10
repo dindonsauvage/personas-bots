@@ -98,7 +98,7 @@ const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 2
 
 /**
  * What compose needs. The Director's ComposeContext (src/core/director.js) is accepted as is: `cfg` for `config`,
- * a null channel name, and its per-claim `rng` (then pass the root one as `rootRng`, or the anchors change per claim).
+ * a null channel name, and its per-claim `rng` (which also draws the anchors, A11.4).
  * @typedef {object} ComposeDeps
  * @property {PersonaRuntime} persona
  * @property {ComposeLlm} llm
@@ -108,8 +108,9 @@ const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 2
  * @property {TranscriptView} transcript  the claim's channel
  * @property {{ id: string, name?: string|null, kind?: string|null }} channel  kind: live channel kind for retrieval
  *   (A8.6, core/channelKinds.js; the index's `channel_kind` vocabulary)
- * @property {Rng} rng  candidate draws fork it by claim; also the anchor draw when rootRng is absent
- * @property {Rng} [rootRng]  the engine's root rng: anchors stay the same during a conversation (§11.3)
+ * @property {Rng} rng  the claim's rng: candidate draws fork it by claim, and the anchors are drawn from it (AMENDMENTS
+ *   A11.4: anchors vary from one call to the next instead of staying put during a conversation, §11.3)
+ * @property {Rng} [rootRng]  the engine's root rng; unused since A11.4 (still accepted from the Director)
  * @property {number} [maxPersonaCalls]  persona calls this composition may make (A8.4; default 2, ≥ 1 to call at all)
  * @property {{ now: () => number }} clock
  * @property {Mode|null} [mode]  resolved by the director (§18)
@@ -149,7 +150,7 @@ const HISTORY = Object.freeze({ own: 50, channel: 15, twin: 20, recentAuthors: 2
 /** @typedef {ComposeResult & { meta: ComposeMeta }} ComposeOutcome */
 
 /**
- * @typedef {ComposeDeps & { config: GlobalConfig, channel: { id: string, name: string, kind: string|null }, anchorRng: Rng }} Deps
+ * @typedef {ComposeDeps & { config: GlobalConfig, channel: { id: string, name: string, kind: string|null } }} Deps
  */
 
 /**
@@ -163,7 +164,6 @@ function normalizeDeps(deps) {
     ...deps,
     config,
     channel: { id: deps.channel.id, name: deps.channel.name || 'salon', kind: deps.channel.kind ?? null },
-    anchorRng: deps.rootRng ?? deps.rng,
   };
 }
 
@@ -404,7 +404,8 @@ async function composeInner(claim, deps, meta) {
       now,
       excludeConvIds: deps.excludeConvIds,
       ownOutputs: ctx.ownOutputs,
-      rng: deps.anchorRng,
+      // A11.4: the anchors are drawn per call (the claim's rng), no longer once per conversation (root rng)
+      rng: deps.rng,
       personaId: persona.id,
       channelId: deps.channel.id,
       liveConvId: transcript.convIdAt(now),
@@ -533,6 +534,7 @@ function postContext(claim, deps, ctx, shots) {
     ownOutputs: ctx.ownOutputs,
     channelTexts: ctx.channelTexts,
     twinTexts: ctx.twinTexts,
+    realRates: persona.realRates ?? null,
     copyset: persona.retriever?.copyset ?? null,
     shots: shots.map((s) => ({ target: s.target })),
     assistantese: LEXICONS.assistantese.terms,

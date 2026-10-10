@@ -16,8 +16,10 @@ let D;
 let RUN;
 test.before(async () => {
   D = await buildEvalData('pb-wp15-judge-');
+  // a different reply per call: since A11.1 a case sees the persona's earlier outputs, and the same reply again is a repeat
+  let k = 0;
   const r = await generate({ ...parseArgs(['--name', 'juge']), data: D.dataDir, llm: 'stub', personas: 'exemple,autre', logLevel: 'error' }, {
-    stub: { responder: () => ({ choices: ['ouais grave'] }) },
+    stub: { responder: () => ({ choices: [`ouais n${++k}`] }) },
   });
   RUN = r.dir;
 });
@@ -158,10 +160,13 @@ test('--export-pairs: two order files per persona, references, README; the key s
   assert.ok(fs.existsSync(r.keyFile));
   const all = files.filter((f) => f.endsWith('.jsonl')).map((f) => fs.readFileSync(path.join(r.pairsDir, f), 'utf8')).join('\n');
   assert.ok(!/\d{15,}/.test(all), 'no snowflake id in the pairs');
-  // the context is the prefix: the case answering the question shows the question, not the answer
+  // the context is the prefix: the case answering a line shows that line, not the answer (A11.6: one of Camille's two
+  // answers of the marked exchange is a case, the later one would show the earlier one's real reply)
   const ex = readJsonl(path.join(r.pairsDir, 'exemple.order1.jsonl'));
-  const pair = ex.find((x) => x.A === MARKS.unique || x.B === MARKS.unique);
-  assert.ok(pair && pair.context.includes(MARKS.question) && !pair.context.includes(MARKS.unique));
+  const pair = ex.find((x) => [MARKS.unique, MARKS.banter].includes(x.A) || [MARKS.unique, MARKS.banter].includes(x.B));
+  const answer = pair && [MARKS.unique, MARKS.banter].includes(pair.A) ? pair.A : pair?.B;
+  const asked = answer === MARKS.unique ? MARKS.question : MARKS.followUp;
+  assert.ok(pair && pair.context.includes(asked) && !pair.context.includes(answer));
   assert.equal(pair.persona, 'Camille');
   const lines = String(pair.context).split('\n').filter((l) => /^\[\d\d:\d\d\]/.test(l));
   assert.ok(lines.length >= 1 && lines.length <= 16);

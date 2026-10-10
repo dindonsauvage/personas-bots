@@ -4,7 +4,7 @@
  *
  * Per candidate (`runCandidate`, up to n = 3):
  *   1 grammar → 2 clean → 3 shape → 4 idiolect (→ mode.postprocess) → 5 repetition → 6 local safety → 7 anticopy
- *   → 8 score
+ *   → 8 score; an emote alone is rejected before step 5 unless the plan drew `emoteOnly` (A11.1)
  * Selection (`selectCandidates`): a majority `[rien]` among the VALID candidates is silence (invalid ones —
  * truncated, empty, unusable reaction — abstain, AMENDMENTS A7.7); otherwise the best non-rejected candidate with
  * S ≥ threshold_P; no survivor → regenerate once (temperature + regenTempBump, cue suffix built from the reject
@@ -44,7 +44,9 @@ const { resolveGifs } = require('./gifs');
 const { resolveEmojis } = require('./emojis');
 const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
-const { isGifSlot, countWords, bucketOf, bucketIndex } = require('./text');
+const { isGifSlot, isEmoteOnly, countWords, bucketOf, bucketIndex } = require('./text');
+
+/** The plan with the A11.1 `emoteOnly` draw (planner.js; to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
 
 /** §3 a message has 1–4 parts; the Director sends at most plan.parts + 1 of them (the units Claims.create reserved). */
 const MAX_PARTS = 4;
@@ -78,6 +80,7 @@ const STEPS = Object.freeze([
  *   §6.2 normalized `Turn.text` form (`@Prénom`, `:name:`), not the sent `<@id>` / `<:name:id>` content
  * @property {string[]} [channelTexts]  the channel's last turns, oldest first (≥ 15)
  * @property {string[]} [twinTexts]  the twin's last messages, oldest first (≥ 20)
+ * @property {import('./repetition').RealRates|null} [realRates]  the person's real reply rates (A11.1 caps)
  * @property {{ has(h: string): boolean }|null} [copyset]
  * @property {{ target: string[] }[]} [shots]
  * @property {readonly string[]} [assistantese]
@@ -206,9 +209,14 @@ function runCandidate(raw, ctx, index = 0) {
     step('mode', lines);
   }
   if (lines.length === 0) return invalid('empty');
+  // A11.1: the planner draws `emoteOnly` at the person's real rate (like gifOk); an emote alone outside that draw is
+  // rejected (no draw — no index to measure the rate on — leaves it to the repetition cap)
+  if (/** @type {PlanA11} */ (ctx.plan).emoteOnly === false && isEmoteOnly(lines)) return rejected('emote-only', lines);
 
   // 5. repetition
-  const rep = repetitionCheck(lines, { ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, twinTexts: ctx.twinTexts, lexicon: ctx.lexicon });
+  const rep = repetitionCheck(lines, {
+    ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, twinTexts: ctx.twinTexts, lexicon: ctx.lexicon, realRates: ctx.realRates,
+  });
   lines = rep.lines;
   step('repetition', lines);
   if (rep.reject) return { ...rejected(rep.reject, lines), rep: rep.rep };
@@ -305,6 +313,7 @@ const CUES = /** @type {const} */ ([
   [['repeat'], 'sans te répéter'],
   [['echo'], 'sans reprendre ce que les autres viennent de dire'],
   [['copy', 'copy-shot'], 'avec tes propres mots'],
+  [['emote-only'], 'avec des mots, pas juste un emote'],
 ]);
 
 /**

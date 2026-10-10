@@ -157,10 +157,13 @@ Elle le taquine souvent sur sa ponctuation trop sérieuse.
 ### La soirée jeux [mots-clés: soirée, jeux] [personnes: alex, sam]
 Une soirée jeux où tout le monde a perdu contre Sam.
 
+### La grosse patate [mots-clés: patate] [personnes: alex] [rare]
+Vanne de la bande, que Camille ressort de loin en loin.
+
 ## Méta
 Elle trouverait ça drôle et chambrerait son bot.
 
-## À éviter
+## À éviter (notes privées pour la relecture, jamais injectées)
 - raclette
 - zorglub
 `;
@@ -195,14 +198,17 @@ Une histoire.
 ## Méta
 Il adore la raclette et il a 15 ans.
 
-## À éviter
+## À éviter (jamais injecté → denylist)
 - x
 - secret de famille (note)
 `;
 
-test('14: lint report, denylist from every bible and the global list, strict mode', async () => {
+test('14: lint report, [rare] lore, À éviter as private notes, empty denylist (A10.3), strict mode', async () => {
   const bibles = path.join(D.dataDir, 'bibles');
   fs.mkdirSync(bibles, { recursive: true });
+  fs.mkdirSync(path.join(D.dataDir, 'safety'), { recursive: true });
+  // a stale pre-A10 denylist: step 14 empties it
+  fs.writeFileSync(path.join(D.dataDir, 'safety', 'denylist.json'), JSON.stringify({ version: 1, global: ['patate'], byPerson: { camille: ['raclette'] } }));
   fs.writeFileSync(path.join(bibles, 'exemple.md'), BIBLE_OK);
   fs.writeFileSync(path.join(bibles, 'autre.md'), BIBLE_BAD);
   fs.writeFileSync(path.join(bibles, 'orpheline.md'), BIBLE_OK.replace('personaId: exemple', 'personaId: orpheline'));
@@ -211,9 +217,7 @@ test('14: lint report, denylist from every bible and the global list, strict mod
   await runStep(step14, { args: args('14'), log: stepLogger('14', { sink: (l) => lines.push(l) }), force: true });
 
   const deny = DenylistSchema.parse(JSON.parse(fs.readFileSync(path.join(D.dataDir, 'safety', 'denylist.json'), 'utf8')));
-  assert.deepEqual(deny.global, ['patate']);
-  assert.deepEqual(deny.byPerson.camille, ['raclette', 'zorglub']);
-  assert.deepEqual(deny.byPerson.alex, ['secret de famille']);
+  assert.deepEqual(deny, { version: 1, global: [], byPerson: {} }, 'À éviter no longer feeds any denylist');
 
   const report = JSON.parse(fs.readFileSync(path.join(bibles, '_lint.json'), 'utf8'));
   /** @param {string} id */
@@ -221,15 +225,20 @@ test('14: lint report, denylist from every bible and the global list, strict mod
   const ok = res('exemple');
   assert.ok(ok, JSON.stringify(report.results.map((/** @type {any} */ r) => [r.personaId, r.errors.map((/** @type {any} */ e) => e.rule)])));
   assert.deepEqual(ok.errors, [], JSON.stringify(ok.errors));
-  assert.equal(ok.terms, 2);
+  assert.equal(ok.notes, 2);
+  assert.equal(ok.rare, 1);
+  // notes in a bible: only the "keep them in data/bibles/_notes/" warning (the bible is deployed and read by the runtime)
+  assert.deepEqual(ok.warnings.filter((/** @type {any} */ w) => w.rule.startsWith('a-eviter')).map((/** @type {any} */ w) => w.rule), ['a-eviter-dans-bible'], JSON.stringify(ok.warnings));
   const rules = new Set(res('autre').errors.map((/** @type {any} */ e) => e.rule));
   for (const r of ['front-periode', 'budget', 'titre-inconnu', 'citations-nombre', 'relation-inconnue', 'relation-soi',
-    'lore-mots-cles', 'denylist', 'age', 'a-eviter-terme']) assert.ok(rules.has(r), `${r} in ${[...rules]}`);
-  assert.ok(res('autre').warnings.some((/** @type {any} */ w) => w.rule === 'a-eviter-forme'));
+    'lore-mots-cles']) assert.ok(rules.has(r), `${r} in ${[...rules]}`);
+  for (const r of ['denylist', 'a-eviter-terme', 'age']) assert.ok(!rules.has(r), `${r} is not an error (A10.3)`);
+  assert.ok(res('autre').warnings.some((/** @type {any} */ w) => w.rule === 'age'), 'an age detail is allowed, warned for the review');
+  assert.ok(res('autre').warnings.some((/** @type {any} */ w) => w.rule === 'a-eviter-libelle'), 'a heading still announcing a denylist');
   assert.equal(res('orpheline').warnings[0].rule, 'bible-orpheline');
-  assert.ok(res('_global').warnings.some((/** @type {any} */ w) => w.rule === 'a-eviter-frequent'), 'a term seen in > 0.3 % of the real messages');
+  assert.equal(res('_global').warnings[0].rule, 'liste-globale-ignoree');
   assert.equal(report.totals.clean, 1);
-  assert.ok(report.frequencySample > 0);
+  assert.equal(report.totals.rare, 1, 'the orphan bible is not linted');
   // the report and the logs never carry the bibles' text
   const md = fs.readFileSync(path.join(bibles, '_lint.md'), 'utf8');
   for (const s of ['raclette', 'zorglub', 'secret de famille', 'ponctuation', 'patate']) {
@@ -241,7 +250,9 @@ test('14: lint report, denylist from every bible and the global list, strict mod
   assert.ok(fs.existsSync(path.join(bibles, '_lint.md')));
 });
 
-test('13 again: the new denylist removes its terms from every dossier', async () => {
+test('13 again: a denylist file (written by hand) still removes its terms from every dossier', async () => {
+  // step 14 no longer derives one from the bibles (A10.3); step 13 keeps honouring the file when it holds terms
+  fs.writeFileSync(path.join(D.dataDir, 'safety', 'denylist.json'), JSON.stringify({ version: 1, global: ['patate'], byPerson: { camille: ['raclette', 'zorglub'] } }));
   await runStep(step13, { args: args('13'), log: stepLogger('13', { quiet: true }), force: true });
   const all = allText(path.join(D.dataDir, 'bibles', '_inputs'));
   assert.ok(!all.includes('raclette'), 'the pin now hits a private term');

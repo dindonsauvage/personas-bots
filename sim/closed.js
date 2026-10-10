@@ -9,6 +9,15 @@
  *
  * Composition: `--compose real` (the persona runtimes: bibles, stats, indexes; LLM stub, cache or live) or
  * `--compose placeholder` (no text pipeline: dynamics only, before the bibles exist).
+ *
+ * `--swap` ("no twin present", A11.7): every conversation runs once per persona, with ONLY that persona's human
+ * replaced by its bot; every other human, the other personas' humans included, goes on verbatim. The bot then speaks
+ * where its twin really did, among the real others: its volume against its twin's is the turn-taking volume without
+ * the bot↔bot chain caps that bound the all-bots runs (the persona humans' dialogues there can only be bot chains).
+ * A persona only runs in the conversations its twin took part in (a twin who was never there cannot be absent).
+ * `--initiative` (WP17): §16 on; the other channels' humans of the run window are replayed as presence ("a human
+ * posted on the server ≤ 120 min").
+ * The global config: `--config`, else `<data>/config.json` (live caps and personaScales), else the defaults.
  */
 const path = require('node:path');
 const fs = require('node:fs');
@@ -21,7 +30,7 @@ const { createLogger } = require('../src/obs/log');
 const { isSpeech } = require('../src/core/scene');
 const { makeRng } = require('../src/core/rng');
 const { createEngine, placeholderComposer, simSecrets } = require('./engine');
-const { openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig } = require('./corpus');
+const { openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig, simConfigFile } = require('./corpus');
 const { RunRecorder, runDir } = require('./record');
 
 /** @typedef {import('../src/types').Turn} Turn */
@@ -38,11 +47,9 @@ async function runClosed(a, { out = () => {}, env = process.env } = {}) {
   const corpus = openSimCorpus(a.data);
   const dir = runDir(a.data, 'closed', a.out);
   try {
-    const personas = selectPersonas(data.peopleFile, a.personas);
-    const personaIds = new Set(personas.map((p) => p.personaId));
-    const personaCfgs = simPersonaConfigs(personas, a.index);
-    const global = simGlobalConfig(a.config, { dryRun: false });
-    const relabel = makeRelabel(personas);
+    const selected = selectPersonas(data.peopleFile, a.personas);
+    const configFile = simConfigFile(a);
+    const global = simGlobalConfig(configFile, { dryRun: false, initiative: a.initiative });
     const log = createLogger({ level: a.logLevel, sink: (line) => process.stderr.write(`${line}\n`) });
     const real = a.compose === 'real';
     const loader = real ? createDataLoader(a.data) : null;
@@ -60,11 +67,35 @@ async function runClosed(a, { out = () => {}, env = process.env } = {}) {
       convIds = Array.from({ length: a.runs }, (_, k) => given[k % given.length]);
     }
 
+    // one job per conversation, or (--swap) one per conversation and persona: only that persona's human is replaced,
+    // in the conversations he took part in (a twin who was never there cannot be absent from it, and his real
+    // reference would be 0 by construction)
+    /** @type {Map<number, Turn[]>} the conversations' turns, read once (the corpus has no conv_id index) */
+    const convCache = new Map();
+    /** @param {number} convId */
+    const conversation = (convId) => {
+      let c = convCache.get(convId);
+      if (!c) convCache.set(convId, (c = corpus.conversation(convId)));
+      return c;
+    };
+    let notThere = 0;
+    const jobs = convIds.flatMap((convId, k) => {
+      if (!a.swap) return [{ convId, k, personas: selected, tag: '' }];
+      const speakers = new Set(conversation(convId).filter((t) => t.author.kind === 'human' && !t.isCommand).map((t) => t.author.personId));
+      return selected.filter((p) => {
+        const there = speakers.has(p.personId);
+        if (!there) notThere++;
+        return there;
+      }).map((p) => ({ convId, k, personas: [p], tag: `-${p.personaId}` }));
+    });
     /** @type {any[]} */
     const runs = [];
-    for (let k = 0; k < convIds.length; k++) {
-      const convId = convIds[k];
-      const turns = corpus.conversation(convId).map(relabel);
+    for (let j = 0; j < jobs.length; j++) {
+      const { convId, k, personas, tag } = jobs[j];
+      const personaIds = new Set(personas.map((p) => p.personaId));
+      const personaCfgs = simPersonaConfigs(personas, a.index, global);
+      const relabel = makeRelabel(personas);
+      const turns = (a.swap ? conversation(convId) : corpus.conversation(convId)).map(relabel);
       const speechIdx = turns.map((t, i) => (isSpeech(t) && (t.author.kind === 'human' || t.teacherForced) ? i : -1)).filter((i) => i >= 0);
       if (speechIdx.length < 2) throw new Error(`conversation ${convId} : trop courte`);
       const cut = speechIdx[Math.min(a.prefix, speechIdx.length) - 1];
@@ -101,27 +132,40 @@ async function runClosed(a, { out = () => {}, env = process.env } = {}) {
       await director.start();
       for (const t of history) recorder.addTurn(t);
       if (history.length) await director.bootstrap(channel.id, history);
-      for (const t of [...seedBurst, ...after]) {
-        if (t.ts > endTs) break;
-        await driver.advanceTo(t.ts);
-        await director.onEvent({ type: 'message', turn: t });
+      /** @type {{ ts: number, run?: Turn, act?: Turn }[]} */
+      const events = [...seedBurst, ...after].filter((t) => t.ts <= endTs).map((t) => ({ ts: t.ts, run: t }));
+      if (a.initiative) {
+        // §16 "a human posted on the server ≤ 120 min": the other channels' humans → presence (ids and times only). A
+        // replaced persona's human stays a human there (his bot's account is his own id in the sim: as a persona post
+        // it would count as the bot's).
+        for (const raw of corpus.between(startTs, endTs)) {
+          if (raw.channelId !== channel.id && raw.author.kind === 'human' && !raw.deleted) events.push({ ts: raw.ts, act: raw });
+        }
+        events.sort((x, y) => x.ts - y.ts);
+      }
+      for (const e of events) {
+        await driver.advanceTo(e.ts);
+        if (e.run) await director.onEvent({ type: 'message', turn: e.run });
+        else if (e.act) director.presence.onPost({ id: e.act.author.id, kind: 'human', personId: e.act.author.personId, personaId: null }, e.act.channelId, e.act.ts);
       }
       await driver.advanceTo(endTs);
       await director.stop();
-      const sub = path.join(dir, `run-${String(k + 1).padStart(3, '0')}`);
+      const sub = path.join(dir, `run-${String(k + 1).padStart(3, '0')}${tag}`);
       const run = recorder.write(sub, store, {
         mode: 'closed', convId, channel: channel.id, startTs: turns[cut].ts, endTs, hours: a.hours, humans: a.humans, prefix: a.prefix,
         personas: personas.map((p) => ({ id: p.personaId, personId: p.personId })), personaIds: [...personaIds], seed: `${a.seed}|${k}`,
         llm: a.llm, compose: a.compose, maxChain: global.turnTaking.botChain.maxChain,
         maxBotMsgsWithoutHuman: global.turnTaking.botChain.maxBotMsgsWithoutHuman, caps: global.turnTaking.caps,
-        model: data.model ? 'ajusté' : 'a-priori (FALLBACK_MODEL)',
+        model: data.model ? 'ajusté' : 'a-priori (FALLBACK_MODEL)', swap: a.swap, initiative: a.initiative,
+        config: configFile ? path.basename(configFile) : null,
+        scales: Object.fromEntries(personaCfgs.map((c) => [c.id, { speak: c.scales.speak, initiative: c.scales.initiative, reactions: c.scales.reactions }])),
       });
       runs.push({ dir: path.basename(sub), convId, counts: run.counts });
-      out(`closed ${k + 1}/${convIds.length} : ${run.counts.turns} tours, ${run.counts.ticks} ticks, ${run.counts.claims} claims`);
+      out(`closed ${j + 1}/${jobs.length} : ${run.counts.turns} tours, ${run.counts.ticks} ticks, ${run.counts.claims} claims`);
       await engine.close();
     }
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'runs.json'), `${JSON.stringify({ version: 1, mode: 'closed', runs }, null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, 'runs.json'), `${JSON.stringify({ version: 1, mode: 'closed', swap: a.swap, ...(a.swap ? { notThere } : {}), runs }, null, 2)}\n`);
     return { dir, runs };
   } finally {
     corpus.close();

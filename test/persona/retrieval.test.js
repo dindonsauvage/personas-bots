@@ -2,7 +2,7 @@
 /** WP12: retrieval over the synthetic §20 index (SPEC §11): FTS5 + int8 cosine + MMR + anchors, BM25-only fallback. */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Retriever, keyText, ftsQuery, quantize, SHINGLE_CACHE_MAX } = require('../../src/persona/retrieval');
+const { Retriever, keyText, ftsQuery, quantize, ctxMatch, DEFAULT_CFG, W, SHINGLE_CACHE_MAX } = require('../../src/persona/retrieval');
 const { openDatabase } = require('../../src/store/db');
 const { hashEmbedding } = require('../../src/llm/providers/stub');
 const { copyKey } = require('../../src/post/anticopy');
@@ -104,6 +104,27 @@ test('search: anchors are stable within a live conversation and match bucket/ctx
   const other = (await r.search(query({ liveConvId: 43 }), embed)).filter((s) => s.isAnchor).map((s) => s.unitId);
   const again = (await r.search(query({ liveConvId: 43 }), embed)).filter((s) => s.isAnchor).map((s) => s.unitId);
   assert.deepEqual(other, again);
+});
+
+test('A11.4: situational shots preferably of the same ctxType (½ credit between questions), MMR λ 0.6, anchors follow the rng', async (t) => {
+  assert.equal(DEFAULT_CFG.mmrLambda, 0.6);
+  assert.equal(W.ctxType, 0.15);
+  assert.equal(ctxMatch('banter', 'banter'), 1);
+  assert.equal(ctxMatch('group_q', 'question_to_me'), 0.5);
+  assert.equal(ctxMatch('question_to_me', 'group_q'), 0.5);
+  assert.equal(ctxMatch('statement', 'question_to_me'), 0);
+  const r = open();
+  t.after(() => r.close());
+  const situ = (await r.search(query(), embed)).filter((s) => !s.isAnchor);
+  const questions = situ.filter((s) => ctxMatch(s.ctxType, 'question_to_me') > 0).length;
+  // a question gets answers to questions (5 of 6 on the fixture)
+  assert.ok(questions >= situ.length - 1, `${questions}/${situ.length}`);
+  // the call's rng draws the anchors: another rng (another claim) may draw others, the same rng the same ones
+  const anchorsOf = async (/** @type {string} */ seed) => (await r.search(query({ rng: makeRng(seed) }), embed)).filter((s) => s.isAnchor).map((s) => s.unitId);
+  assert.deepEqual(await anchorsOf('claim-1'), await anchorsOf('claim-1'));
+  const draws = new Set();
+  for (let i = 0; i < 8; i++) draws.add(JSON.stringify(await anchorsOf(`claim-${i}`)));
+  assert.ok(draws.size > 1);
 });
 
 test('search: embedding failure or absence → BM25 only, still shots', async (t) => {

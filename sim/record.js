@@ -6,6 +6,7 @@
  *   turns.jsonl   { id, ch, ts, a, sp, rt }  every turn the Director received in the run's channels (a = author key)
  *   ticks.jsonl   { id, ts, ch, why, burst, end, author, reason, k, cands }  one per tick (§8.8, compacted)
  *   claims.jsonl  { id, p, ch, kind, cond, L, createdAt, sendAt, state, reason, parts, sent, ids, trace, anchor }
+ *   reactions.jsonl  { p, ch, ts, m }  every reaction the bots posted (persona, channel, time, message id; A11.7)
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -66,6 +67,16 @@ class RunRecorder {
       if (ev.type === 'message' && (!this.channels || this.channels.has(ev.turn.channelId))) this.addTurn(ev.turn);
       return onEvent(ev);
     };
+    /** @type {{ p: string, ch: string, ts: number, m: string }[]} reactions actually posted (not in a dry run) */
+    this.reactions = [];
+    const transport = /** @type {any} */ (director.transport);
+    if (transport && typeof transport.react === 'function') {
+      const react = transport.react.bind(transport);
+      transport.react = (/** @type {string} */ p, /** @type {string} */ ch, /** @type {string} */ m, /** @type {string} */ key) => {
+        if (!this.channels || this.channels.has(ch)) this.reactions.push({ p, ch, ts: director.clock.now(), m });
+        return react(p, ch, m, key);
+      };
+    }
   }
 
   /** @param {Turn} t */
@@ -132,7 +143,8 @@ class RunRecorder {
     writeJsonl(path.join(dir, 'turns.jsonl'), this.turns);
     writeJsonl(path.join(dir, 'ticks.jsonl'), this.ticks);
     writeJsonl(path.join(dir, 'claims.jsonl'), claims);
-    const run = { version: 1, ...meta, counts: { turns: this.turns.length, ticks: this.ticks.length, claims: claims.length } };
+    writeJsonl(path.join(dir, 'reactions.jsonl'), this.reactions);
+    const run = { version: 1, ...meta, counts: { turns: this.turns.length, ticks: this.ticks.length, claims: claims.length, reactions: this.reactions.length } };
     fs.writeFileSync(path.join(dir, 'run.json'), `${JSON.stringify(run, null, 2)}\n`);
     return run;
   }

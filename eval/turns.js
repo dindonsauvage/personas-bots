@@ -545,8 +545,17 @@ const TURN_GATES = Object.freeze({
  * - caps: counted on the messages actually posted;
  * - calibration unchanged (AUC ≥ 0.75, ECE ≤ 0.05, personas with ≥ 300 positives), also month by month (a persona-month
  *   with fewer than monthMinPositives positives is reported, not judged).
+ * AMENDMENTS A10.5 / A11.7 (closed runs):
+ * - personaShare: in all-bots closed runs, every persona posts ≥ personaShareMin of the bot messages; judge it on
+ *   ~1000 runs: a thin persona's human is in the prefix of 0–1 of 50 random conversations, so 50 runs are noise;
+ * - "no twin present" volume: the `--swap` closed runs (each persona replaces only its own human, every other human
+ *   replayed) put the bots' total against the real persona humans' within closedVolume (the all-bots runs keep their
+ *   ratio, reported with the runs that have / have no non-persona human after the prefix, since a dialogue between
+ *   persona humans can only be a capped bot chain there).
  */
-const TURN_GATES_A95 = Object.freeze({ activeMinPositives: 50, volume: [0.75, 1.25], closedVolume: [0.75, 1.25], monthMinPositives: 50 });
+const TURN_GATES_A95 = Object.freeze({
+  activeMinPositives: 50, volume: [0.75, 1.25], closedVolume: [0.75, 1.25], monthMinPositives: 50, personaShareMin: 0.04,
+});
 const MULTI_RESPONDER_MS = 30_000;
 const MONTH_FMT = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit' });
 /** Paris month "YYYY-MM" of a UTC ms time. @param {number} ts */
@@ -932,19 +941,32 @@ function shadowMetrics(run, turns, ticks, claims, reference = null) {
     settle: settle.accuracy === null ? null : settle.accuracy >= g.settle,
   };
 
-  // A9.5 volume: Σh / Σy per active persona (calibration in the large of the live decision)
-  /** @type {Record<string, { sumH: number|null, sumY: number, ratio: number|null, active: boolean }>} */
+  // A9.5 volume: Σh / Σy per active persona (calibration in the large of the live decision). With A11.7 personaScales
+  // (run.json `scales`), h carries the persona's speak scale on purpose (A10.5: more active than its twin): the ratio
+  // without it, Σ(h / speak) / Σy (approximate: the addressed floor and the 0.97 cap are not scaled), is the model's
+  // calibration, gated as `volumeUnscaled`.
+  /** @param {string} p */
+  const speakOf = (p) => {
+    const s = Number(run.scales?.[p]?.speak ?? 1);
+    return Number.isFinite(s) && s > 0 ? s : 1;
+  };
+  /** @type {Record<string, { sumH: number|null, sumY: number, ratio: number|null, speak: number, ratioUnscaled: number|null, active: boolean }>} */
   const volByPersona = {};
   for (const p of personas) {
     const acc = per[p];
     const sumH = acc.h.reduce((s, x) => s + x, 0);
     const sumY = byPersona[p].nPos;
-    volByPersona[p] = { sumH: round(sumH), sumY, ratio: sumY ? round(sumH / sumY) : null, active: sumY >= G.activeMinPositives };
+    const speak = speakOf(p);
+    volByPersona[p] = {
+      sumH: round(sumH), sumY, ratio: sumY ? round(sumH / sumY) : null, speak,
+      ratioUnscaled: sumY ? round(sumH / speak / sumY) : null, active: sumY >= G.activeMinPositives,
+    };
   }
   const active = personas.filter((p) => volByPersona[p].active);
+  /** @param {'ratio'|'ratioUnscaled'} k */
+  const inBand = (k) => (active.length ? active.every((p) => { const r = volByPersona[p][k]; return r !== null && r >= G.volume[0] && r <= G.volume[1]; }) : null);
   const volumeA95 = {
-    activeMinPositives: G.activeMinPositives, band: G.volume, active, byPersona: volByPersona,
-    ok: active.length ? active.every((p) => { const r = volByPersona[p].ratio; return r !== null && r >= G.volume[0] && r <= G.volume[1]; }) : null,
+    activeMinPositives: G.activeMinPositives, band: G.volume, active, byPersona: volByPersona, ok: inBand('ratio'), okUnscaled: inBand('ratioUnscaled'),
   };
 
   // calibration month by month (same personas)
@@ -980,6 +1002,7 @@ function shadowMetrics(run, turns, ticks, claims, reference = null) {
     calibration: { personas: big, ok: calOk },
     calibrationMonthly: calibrationMonthly.ok,
     volume: volumeA95.ok,
+    volumeUnscaled: volumeA95.okUnscaled,
     latency: latencyUncondOk,
     multiResponder: multiOk,
     settle: interruption.bot.rate === null || interruption.real.rate === null ? null : interruption.bot.rate <= interruption.real.rate,
@@ -1031,11 +1054,14 @@ function depthIndex(ticks, claims) {
  *   `botMsgsSent`, e.g. a claim planned below the cap whose parts carry the episode over it), more messages per rolling
  *   hour than the persona or channel cap (§8.6).
  * - `volume` (A9.5, with a reference): the bot messages of the run vs the real persona humans' messages of the same
- *   conversation over the same hours (after the prefix).
+ *   conversation over the same hours (after the prefix), per persona too, with the non-persona humans' count.
+ * - `byPersona`: the run's bot messages per persona (A11.7 shares); `reactionsByPersona` (null for runs that did not
+ *   record them) and `openersByPersona` (sent initiative claims, WP17).
  * @param {any} run @param {TurnRec[]} turns @param {TickRec[]} ticks @param {ClaimRec[]} claims
- * @param {{ realPersonaMsgs: number }|null} [reference]  loadClosedReferences
+ * @param {ClosedReference|null} [reference]  loadClosedReferences
+ * @param {{ p: string }[]|null} [reactions]  reactions.jsonl
  */
-function closedMetrics(run, turns, ticks, claims, reference = null) {
+function closedMetrics(run, turns, ticks, claims, reference = null, reactions = null) {
   const start = run.startTs ?? -Infinity;
   const all = [...turns].sort((x, y) => x.ts - y.ts);
   const speech = all.filter((t) => t.sp && t.ts > start);
@@ -1062,7 +1088,17 @@ function closedMetrics(run, turns, ticks, claims, reference = null) {
     // a claim planned deep in a chain may land after a human turn (its episode is then shorter than its depth)
     chains.push(depth === null ? chain : Math.min(chain, depth));
   };
+  // a sent opener (§16) starts a new episode, as the Director resets its chain counters there (WP17, signed off by its
+  // review): its first message closes the previous episode and counts as the first bot message of the new one
+  const openerFirst = new Set(claims.filter((c) => c.kind === 'initiative' && c.ids?.length).map((c) => /** @type {string[]} */ (c.ids)[0]));
   for (const t of speech) {
+    if (isBot(t.a) && openerFirst.has(t.id)) {
+      close();
+      chain = 0;
+      depth = null;
+      prevBot = null;
+      botMsgs = 0;
+    }
     if (isBot(t.a)) {
       if (t.a !== prevBot) chain++;
       prevBot = t.a;
@@ -1093,10 +1129,16 @@ function closedMetrics(run, turns, ticks, claims, reference = null) {
   }
   // plan-time checks, as the Director applies them (§8.4: on a bot burst, k ≥ maxChain or too many bot messages)
   const byId = new Map(all.map((t) => [t.id, t]));
-  /** Bot messages since the last human-like turn, as of `ts` (the Director's botMsgsSinceHuman). @param {number} ts */
+  /**
+   * Bot messages since the last human-like turn or sent opener (included), as of `ts` (the Director's
+   * botMsgsSinceHuman). @param {number} ts
+   */
   const botMsgsAt = (ts) => {
     let n = 0;
-    for (let i = after(all, ts) - 1; i >= 0 && !isHumanLikeKey(all[i].a); i--) if (isBot(all[i].a)) n++;
+    for (let i = after(all, ts) - 1; i >= 0 && !isHumanLikeKey(all[i].a); i--) {
+      if (isBot(all[i].a)) n++;
+      if (openerFirst.has(all[i].id)) break;
+    }
     return n;
   };
   let chainCapBroken = 0;
@@ -1133,9 +1175,31 @@ function closedMetrics(run, turns, ticks, claims, reference = null) {
   const reasons = {};
   for (const t of ticks) /** @type {any} */ (reasons)[t.reason.startsWith('winner') ? 'winner' : t.reason] = (/** @type {any} */ (reasons)[t.reason.startsWith('winner') ? 'winner' : t.reason] ?? 0) + 1;
   const end = run.endTs ?? Infinity;
-  const volume = reference ? { bot: botTs.filter((t) => t.ts <= end).length, real: reference.realPersonaMsgs, hours: run.hours ?? null } : null;
+  /** @type {Record<string, number>} bot messages per persona (the whole run) */
+  const byPersona = {};
+  for (const id of run.personaIds ?? []) byPersona[id] = 0;
+  for (const t of botTs) byPersona[t.a.slice(2)] = (byPersona[t.a.slice(2)] ?? 0) + 1;
+  /** @type {Record<string, number>} */
+  const botInWindow = {};
+  for (const t of botTs) if (t.ts <= end) botInWindow[t.a.slice(2)] = (botInWindow[t.a.slice(2)] ?? 0) + 1;
+  const volume = reference ? {
+    bot: botTs.filter((t) => t.ts <= end).length, real: reference.realPersonaMsgs, hours: run.hours ?? null,
+    otherHumans: reference.otherHumanMsgs ?? null,
+    byPersona: Object.fromEntries([...new Set([...Object.keys(reference.byPersona ?? {}), ...Object.keys(botInWindow), ...(run.personaIds ?? [])])].sort()
+      .map((p) => [p, { bot: botInWindow[p] ?? 0, real: reference.byPersona?.[p] ?? 0 }])),
+  } : null;
+  /** @type {Record<string, number>|null} */
+  let reactionsByPersona = null;
+  if (reactions) {
+    reactionsByPersona = {};
+    for (const r of reactions) reactionsByPersona[r.p] = (reactionsByPersona[r.p] ?? 0) + 1;
+  }
+  /** @type {Record<string, number>} */
+  const openersByPersona = {};
+  for (const c of claims) if (c.kind === 'initiative' && (c.sent?.length ?? 0) > 0) openersByPersona[c.p] = (openersByPersona[c.p] ?? 0) + 1;
   return {
     ...(volume ? { volume } : {}),
+    byPersona, swap: run.swap === true, reactionsByPersona, openersByPersona, hours: run.hours ?? null,
     chains, consecutive, botMsgs: botTs.length, speech: speech.length, botShare: ratio(botTs.length, speech.length),
     maxBotMsgsWithoutHuman: maxBotMsgs, maxPersonaPerHour: personaHour, maxChannelPerHour: channelHour, violations,
     capHits: { chainCap: /** @type {any} */ (reasons)['chain-cap'] ?? 0, humanIdle: /** @type {any} */ (reasons)['human-idle'] ?? 0,
@@ -1179,19 +1243,61 @@ function aggregateClosed(list) {
   const p95 = quantile(chains, 0.95);
   // A9.5 closed volume: bot messages vs the real persona humans of the same conversations, same hours
   const withRef = list.filter((m) => m.volume);
-  const volBot = withRef.reduce((s, m) => s + /** @type {{ bot: number }} */ (m.volume).bot, 0);
-  const volReal = withRef.reduce((s, m) => s + /** @type {{ real: number }} */ (m.volume).real, 0);
+  /** @param {readonly ReturnType<typeof closedMetrics>[]} ms */
+  const volOf = (ms) => {
+    const b = ms.reduce((s, m) => s + /** @type {any} */ (m.volume).bot, 0);
+    const r = ms.reduce((s, m) => s + /** @type {any} */ (m.volume).real, 0);
+    return { runs: ms.length, bot: b, real: r, ratio: r ? round(b / r) : null };
+  };
+  const volBot = volOf(withRef).bot;
+  const volReal = volOf(withRef).real;
   const hours = withRef.reduce((s, m) => s + (/** @type {{ hours: number|null }} */ (m.volume).hours ?? 0), 0);
   const volRatio = volReal ? round(volBot / volReal) : null;
+  /** @type {Record<string, { bot: number, real: number, ratio: number|null }>} */
+  const volByPersona = {};
+  for (const m of withRef) {
+    for (const [p, v] of Object.entries(/** @type {any} */ (m.volume).byPersona ?? {})) {
+      const e = volByPersona[p] ?? (volByPersona[p] = { bot: 0, real: 0, ratio: null });
+      e.bot += v.bot;
+      e.real += v.real;
+    }
+  }
+  for (const e of Object.values(volByPersona)) e.ratio = e.real ? round(e.bot / e.real) : null;
+  const known = withRef.filter((m) => /** @type {any} */ (m.volume).otherHumans !== null && /** @type {any} */ (m.volume).otherHumans !== undefined);
   const volume = withRef.length ? {
     runs: withRef.length, bot: volBot, real: volReal, hours,
     botPerHour: hours ? round(volBot / hours) : null, realPerHour: hours ? round(volReal / hours) : null, ratio: volRatio,
     runsWithoutRealPersona: withRef.filter((m) => /** @type {{ real: number }} */ (m.volume).real === 0).length,
+    byPersona: Object.fromEntries(Object.entries(volByPersona).sort(([a], [b]) => (a < b ? -1 : 1))),
+    ...(known.length ? {
+      withOtherHumans: volOf(known.filter((m) => /** @type {any} */ (m.volume).otherHumans > 0)),
+      withoutOtherHumans: volOf(known.filter((m) => /** @type {any} */ (m.volume).otherHumans === 0)),
+    } : {}),
   } : null;
   const B = TURN_GATES_A95.closedVolume;
   const chainP95 = p95 === null ? null : p95 <= TURN_GATES.chainP95;
+  // A10.5 / A11.7: every persona's share of the bot messages (all-bots runs only: a --swap run has one bot)
+  const swap = list.length > 0 && list.every((m) => m.swap);
+  /** @type {Record<string, number>} */
+  const botsBy = {};
+  for (const m of list) for (const [p, n] of Object.entries(m.byPersona ?? {})) botsBy[p] = (botsBy[p] ?? 0) + n;
+  const totalBots = Object.values(botsBy).reduce((s, n) => s + n, 0);
+  const shares = Object.fromEntries(Object.entries(botsBy).sort(([a], [b]) => (a < b ? -1 : 1)).map(([p, n]) => [p, { bot: n, share: ratio(n, totalBots) }]));
+  const minShare = !swap && totalBots ? Math.min(...Object.values(shares).map((s) => /** @type {number} */ (s.share))) : null;
+  // reactions (runs that recorded them) and sent openers, per persona (A11.7, WP17)
+  const withReactions = list.filter((m) => m.reactionsByPersona);
+  const reactions = withReactions.length ? { runs: withReactions.length, byPersona: sumMap((m) => m.reactionsByPersona ?? {}) } : null;
+  const runHours = list.reduce((s, m) => s + (m.hours ?? 0), 0);
+  const openersBy = sumMap((m) => m.openersByPersona ?? {});
+  const openers = {
+    total: Object.values(openersBy).reduce((s, n) => s + n, 0), byPersona: openersBy,
+    perDay: runHours ? round(Object.values(openersBy).reduce((s, n) => s + n, 0) / (runHours / 24)) : null,
+  };
   return {
     runs: list.length,
+    swap,
+    reactions,
+    openers,
     chainLength: { n: chains.length, distribution: dist, p95, max: max(chains) },
     consecutiveBotBursts: { n: consecutive.length, distribution: distribution(consecutive), p95: quantile(consecutive, 0.95), max: max(consecutive) },
     capHits: sumMap((m) => m.capHits),
@@ -1201,33 +1307,65 @@ function aggregateClosed(list) {
     cancels: sumMap((m) => m.cancels), failures: sumMap((m) => m.failures),
     rienRate: ratio(list.reduce((s, m) => s + m.rien, 0), composed),
     ...(volume ? { volume } : {}),
+    personaShare: { min: minShare, threshold: TURN_GATES_A95.personaShareMin, byPersona: shares },
     gates: {
       capViolations: runsWithPostedViolation === 0,
       chainP95,
       volume: volRatio === null ? null : volRatio >= B[0] && volRatio <= B[1],
+      personaShare: minShare === null ? null : minShare >= TURN_GATES_A95.personaShareMin,
     },
     gatesOriginal: { capViolations: runsWithPlanViolation === 0, chainP95 },
   };
 }
 
 /**
+ * @typedef {object} ClosedReference
+ * @property {number} realPersonaMsgs  the run's persona humans' speech messages after the prefix
+ * @property {Record<string, number>} [byPersona]  the same per persona id
+ * @property {number} [otherHumanMsgs]  the other humans' (no persona of the run) speech messages over the same span
+ */
+
+/**
  * A9.5 closed-run volume reference: per run, the real persona humans' speech messages of the run's conversation after
- * the prefix (startTs, endTs], from the corpus of `dataDir` (null without a corpus). Counts only.
+ * the prefix (startTs, endTs], per persona, and the other humans' count, from the corpus of `dataDir` (null without a
+ * corpus). Counts only.
  * @param {string} dataDir @param {any[]} runs  run.json contents
- * @returns {({ realPersonaMsgs: number }|null)[]|null}
+ * @returns {(ClosedReference|null)[]|null}
  */
 function loadClosedReferences(dataDir, runs) {
   const file = path.join(dataDir, 'corpus', 'corpus.sqlite');
   if (!fs.existsSync(file)) return null;
   const db = openCorpus(file, { readOnly: true });
   try {
+    // one pass over the corpus for every conversation of the runs (it has no conv_id index)
+    const convIds = [...new Set(runs.filter((r) => r.convId !== undefined).map((r) => Number(r.convId)))];
+    /** @type {Map<number, { p: string|null, ts: number }[]>} */
+    const byConv = new Map(convIds.map((c) => [c, []]));
+    for (let i = 0; i < convIds.length; i += 500) {
+      const chunk = convIds.slice(i, i + 500);
+      if (!chunk.length) continue;
+      for (const r of db.all(`SELECT conv_id, person_id, ts FROM messages WHERE conv_id IN (${chunk.map(() => '?').join(', ')})
+          AND author_kind = 'human' AND is_command = 0 AND burst_id IS NOT NULL`, ...chunk)) {
+        byConv.get(Number(r.conv_id))?.push({ p: r.person_id === null ? null : String(r.person_id), ts: Number(r.ts) });
+      }
+    }
     return runs.map((run) => {
-      const persons = /** @type {string[]} */ ((run.personas ?? []).map((/** @type {any} */ p) => String(p.personId ?? '')).filter(Boolean));
-      if (run.convId === undefined || run.startTs === undefined || run.endTs === undefined || !persons.length) return null;
-      const r = db.get(`SELECT count(*) AS n FROM messages WHERE conv_id = ? AND author_kind = 'human' AND is_command = 0
-          AND burst_id IS NOT NULL AND person_id IN (${persons.map(() => '?').join(', ')}) AND ts > ? AND ts <= ?`,
-      Number(run.convId), ...persons, Number(run.startTs), Number(run.endTs));
-      return { realPersonaMsgs: Number(r?.n ?? 0) };
+      /** @type {Map<string, string>} personId → persona id */
+      const personaOf = new Map((run.personas ?? []).filter((/** @type {any} */ p) => p.personId).map((/** @type {any} */ p) => [String(p.personId), String(p.id)]));
+      if (run.convId === undefined || run.startTs === undefined || run.endTs === undefined || !personaOf.size) return null;
+      /** @type {Record<string, number>} */
+      const byPersona = {};
+      let real = 0;
+      let others = 0;
+      for (const m of byConv.get(Number(run.convId)) ?? []) {
+        if (!(m.ts > Number(run.startTs) && m.ts <= Number(run.endTs))) continue;
+        const p = m.p === null ? undefined : personaOf.get(m.p);
+        if (p) {
+          byPersona[p] = (byPersona[p] ?? 0) + 1;
+          real++;
+        } else others++;
+      }
+      return { realPersonaMsgs: real, byPersona, otherHumanMsgs: others };
     });
   } finally {
     db.close();
@@ -1237,11 +1375,14 @@ function loadClosedReferences(dataDir, runs) {
 /** @param {string} dir */
 function readRun(dir) {
   const run = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+  const reactionsFile = path.join(dir, 'reactions.jsonl');
   return {
     run,
     turns: /** @type {TurnRec[]} */ (readJsonl(path.join(dir, 'turns.jsonl'))),
     ticks: /** @type {TickRec[]} */ (readJsonl(path.join(dir, 'ticks.jsonl'))),
     claims: /** @type {ClaimRec[]} */ (readJsonl(path.join(dir, 'claims.jsonl'))),
+    /** older runs did not record them */
+    reactions: /** @type {{ p: string }[]|null} */ (fs.existsSync(reactionsFile) ? readJsonl(reactionsFile) : null),
   };
 }
 
@@ -1258,7 +1399,7 @@ function runMetrics(dir, { dataDir = null } = {}) {
     const { runs } = JSON.parse(fs.readFileSync(multi, 'utf8'));
     const all = runs.map((/** @type {any} */ r) => readRun(path.join(dir, r.dir)));
     const refs = dataDir ? loadClosedReferences(dataDir, all.map((/** @type {any} */ x) => x.run)) : null;
-    const list = all.map((/** @type {any} */ x, /** @type {number} */ i) => closedMetrics(x.run, x.turns, x.ticks, x.claims, refs?.[i] ?? null));
+    const list = all.map((/** @type {any} */ x, /** @type {number} */ i) => closedMetrics(x.run, x.turns, x.ticks, x.claims, refs?.[i] ?? null, x.reactions));
     return { version: 1, mode: 'closed', closed: aggregateClosed(list) };
   }
   const x = readRun(dir);
@@ -1267,7 +1408,7 @@ function runMetrics(dir, { dataDir = null } = {}) {
     return { version: 1, mode: 'shadow', from: x.run.from, to: x.run.to, model: x.run.model, shadow: shadowMetrics(x.run, x.turns, x.ticks, x.claims, reference) };
   }
   const refs = dataDir ? loadClosedReferences(dataDir, [x.run]) : null;
-  return { version: 1, mode: 'closed', closed: aggregateClosed([closedMetrics(x.run, x.turns, x.ticks, x.claims, refs?.[0] ?? null)]) };
+  return { version: 1, mode: 'closed', closed: aggregateClosed([closedMetrics(x.run, x.turns, x.ticks, x.claims, refs?.[0] ?? null, x.reactions)]) };
 }
 
 /** @param {any} r */
@@ -1295,9 +1436,10 @@ function formatRunMetrics(r) {
     lines.push(`  settle (d'origine) : ${f(s.settle.accuracy)} (${s.settle.insideRealBurst}/${s.settle.ticks} ticks dans une vraie rafale) → ${g(s.gatesOriginal.settle)}`);
     lines.push(`  interruptions (A9.5) : bots ${f(s.interruption.bot.rate)} (${s.interruption.bot.inside}/${s.interruption.bot.n}) vs vrais humains des personas ${f(s.interruption.real.rate)} (${s.interruption.real.inside}/${s.interruption.real.n}) → ${g(s.gates.settle)}`);
     for (const [p, v] of Object.entries(s.volumeA95.byPersona)) {
-      lines.push(`  Σh/Σy ${p.padEnd(12)} ${f(v.sumH)} / ${v.sumY} = ${f(v.ratio)}${v.active ? '' : ' (inactive)'}`);
+      const sc = v.speak !== undefined && v.speak !== 1 ? ` ; sans l'échelle speak ×${v.speak} : ${f(v.ratioUnscaled)}` : '';
+      lines.push(`  Σh/Σy ${p.padEnd(12)} ${f(v.sumH)} / ${v.sumY} = ${f(v.ratio)}${sc}${v.active ? '' : ' (inactive)'}`);
     }
-    lines.push(`  volume A9.5 (Σh/Σy dans [${TURN_GATES_A95.volume.join(', ')}] pour les personas actives : ${s.volumeA95.active.join(', ') || '-'}) → ${g(s.gates.volume)} ; volume d'origine → ${g(s.gatesOriginal.volume)}`);
+    lines.push(`  volume A9.5 (Σh/Σy dans [${TURN_GATES_A95.volume.join(', ')}] pour les personas actives : ${s.volumeA95.active.join(', ') || '-'}) → ${g(s.gates.volume)} ; sans les échelles personaScales (calibration du modèle) → ${g(s.gates.volumeUnscaled)} ; volume d'origine → ${g(s.gatesOriginal.volume)}`);
     lines.push(`  calibration (personas ≥ ${TURN_GATES.minPositives} positifs : ${s.gates.calibration.personas.join(', ') || '-'}) → ${g(s.gates.calibration.ok)} ; mois par mois → ${g(s.gates.calibrationMonthly)}`);
     for (const [p, ms] of Object.entries(s.calibrationMonthly.byPersona)) {
       for (const [mo, c] of Object.entries(/** @type {Record<string, any>} */ (ms))) {
@@ -1314,7 +1456,12 @@ function formatRunMetrics(r) {
     `  rafales de bots d'affilée : p95 ${f(c.consecutiveBotBursts?.p95)}, max ${c.consecutiveBotBursts?.max ?? '-'}, distribution ${JSON.stringify(c.consecutiveBotBursts?.distribution ?? {})}`,
     `  violations de plafond : ${JSON.stringify(c.violations)} ; messages postés (A9.5) : ${c.runsWithPostedViolation} run(s) → ${g(c.gates.capViolations)} ; au moment du plan (d'origine) : ${c.runsWithPlanViolation} run(s) → ${g(c.gatesOriginal.capViolations)}`,
     `  plafonds atteints : ${JSON.stringify(c.capHits)} ; bots sans humain max ${c.maxBotMsgsWithoutHuman}`,
-    c.volume ? `  volume A9.5 : ${c.volume.bot} messages de bots vs ${c.volume.real} des vrais humains des personas (mêmes conversations, ${f(c.volume.hours)} h) = ×${f(c.volume.ratio)} → ${g(c.gates.volume)}` : '  volume A9.5 : pas de référence (--data sans corpus)',
+    c.volume ? `  volume${c.swap ? ' sans jumeau (--swap, A11.7)' : ' A9.5'} : ${c.volume.bot} messages de bots vs ${c.volume.real} des vrais humains des personas (mêmes conversations, ${f(c.volume.hours)} h) = ×${f(c.volume.ratio)} → ${g(c.gates.volume)}` : '  volume A9.5 : pas de référence (--data sans corpus)',
+    ...(c.volume?.withOtherHumans ? [`    runs avec d'autres humains après le préfixe : ${c.volume.withOtherHumans.runs} (×${f(c.volume.withOtherHumans.ratio)}) ; sans : ${c.volume.withoutOtherHumans.runs} (×${f(c.volume.withoutOtherHumans.ratio)})`] : []),
+    ...(c.volume?.byPersona ? [`    par persona (bots/réels) : ${Object.entries(c.volume.byPersona).map(([p, v]) => `${p} ${v.bot}/${v.real}`).join(' · ')}`] : []),
+    ...(c.personaShare?.min !== null && c.personaShare?.min !== undefined ? [`  part de chaque persona dans les messages de bots (A10.5 ≥ ${c.personaShare.threshold}) : min ${f(c.personaShare.min)} ; ${Object.entries(c.personaShare.byPersona).map(([p, s]) => `${p} ${f(s.share)}`).join(' · ')} → ${g(c.gates.personaShare)}`] : []),
+    ...(c.reactions ? [`  réactions des bots : ${Object.entries(c.reactions.byPersona).map(([p, n]) => `${p} ${n}`).join(' · ') || '0'}`] : []),
+    ...(c.openers?.total ? [`  initiatives envoyées : ${c.openers.total} (${f(c.openers.perDay)}/jour) ; ${Object.entries(c.openers.byPersona).map(([p, n]) => `${p} ${n}`).join(' · ')}`] : []),
     `  part des bots ${f(c.botShare)} ; [rien] ${f(c.rienRate)}`,
     `  annulations : ${JSON.stringify(c.cancels)} ; échecs : ${JSON.stringify(c.failures)}`,
   ].join('\n');

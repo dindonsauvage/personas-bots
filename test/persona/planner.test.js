@@ -126,3 +126,20 @@ test('reasonText: the §10.3 table, the twin variant (§10.5) and durations', ()
   assert.equal(reasonText('addressed', { who: 'Camille (le vrai)', whoIsTwin: true, firstName: 'Camille' }), 'le vrai Camille te parle');
   assert.equal(reasonText('addressed'), "quelqu'un te parle");
 });
+
+test('A11.1: emoteOnly is drawn at the real rate when known (own fork: the other draws do not move), absent otherwise', () => {
+  const known = { ...stats, rates: { ...stats.rates, emoteOnly: 0.2 } };
+  let hits = 0;
+  for (let i = 0; i < 3000; i++) {
+    const p = /** @type {any} */ (samplePlan(known, { ctxType: 'statement' }, makeRng(i)));
+    const q = /** @type {any} */ (samplePlan(stats, { ctxType: 'statement' }, makeRng(i)));
+    assert.equal(typeof p.emoteOnly, 'boolean');
+    assert.equal('emoteOnly' in q, false, 'unknown rate (no index): no draw');
+    assert.deepEqual({ ...p, emoteOnly: undefined }, { ...q, emoteOnly: undefined }, 'bucket, parts, laugh, gifOk unchanged');
+    if (p.emoteOnly) hits++;
+  }
+  assert.ok(Math.abs(hits / 3000 - 0.2) < 0.03, String(hits));
+  const zero = /** @type {any} */ ({ ...stats, rates: { ...stats.rates, emoteOnly: 0 } });
+  const never = /** @type {any} */ (samplePlan(zero, { ctxType: 'media' }, makeRng(1)));
+  assert.equal(never.emoteOnly, false);
+});

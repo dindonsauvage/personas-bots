@@ -2,7 +2,8 @@
 /**
  * Step 3 (SPEC §14): shape the candidate to the plan, in this order:
  * 1. merge or truncate lines to `plan.parts` (±1 tolerated);
- * 2. total words > p95 × 1.3 → cut at a sentence boundary (`trimToLastSentence`, ported from b4d1674);
+ * 2. total words > p95 × 1.3 → cut at a sentence boundary (`trimToLastSentence`, ported from b4d1674); a line
+ *    with no boundary inside the budget is dropped, never cut mid-sentence (AMENDMENTS A11.1);
  * 3. a single line, with `plan.parts ≥ 2`, longer than p75 → split at `.`/`?`/`!`/` mais `, never on commas.
  * GIF slot lines count as parts but are never merged, cut or split.
  */
@@ -89,9 +90,16 @@ function fitParts(lines, parts, mergeMaxWords) {
   return out.length <= parts + 1 ? out : out.slice(0, parts);
 }
 
+/** A cut that ends like a finished message: final punctuation, a closing bracket/quote or an emoji. */
+const ENDS_CLEAN_RE = /[.!?…)\]">]\s*$|(\p{Emoji_Presentation}|<a?:\w+:\d+>|:\w+:)\s*$/u;
+
 /**
  * Keeps whole lines while they fit the word budget; the overflowing line is cut to the budget then trimmed to
- * its last sentence; later lines are dropped.
+ * its last sentence (or clause: comma / line break); later lines are dropped.
+ * AMENDMENTS A11.1: a cut is kept only when it ends on such a boundary. `trimToLastSentence` returns its input
+ * unchanged when it finds none (the usual case on Discord, where nothing is punctuated): that is a line cut
+ * mid-sentence, which reads like a broken message, so the overflowing line is dropped instead. An empty result
+ * makes the candidate invalid (another candidate wins, or the regeneration asks for "plus court").
  * @param {string[]} lines
  * @param {number} budget
  */
@@ -112,8 +120,9 @@ function cutToBudget(lines, budget) {
     }
     const room = budget - used;
     if (room > 0) {
-      const cut = trimToLastSentence(firstWords(line, room)) ?? '';
-      if (cut.trim()) out.push(cut.trim());
+      const head = firstWords(line, room);
+      const cut = (trimToLastSentence(head) ?? '').trim();
+      if (cut && (cut !== head.trim() || ENDS_CLEAN_RE.test(cut))) out.push(cut);
     }
     break;
   }

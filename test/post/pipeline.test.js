@@ -323,3 +323,21 @@ test('postProcess is deterministic for a given rng, and its meta carries no mess
   for (const word of ['trop', 'bien', 'sais', 'franchement', 'rien']) assert.ok(!meta.includes(word), word);
   assert.equal(a.meta.candidates.length, 3);
 });
+
+test('A11.1: an emote alone is rejected unless the plan drew emoteOnly; a short repeat is capped; regen cue', async () => {
+  const emotePlan = (/** @type {boolean|undefined} */ emoteOnly) => /** @type {any} */ ({ ...makePlan({ parts: 1 }), emoteOnly });
+  const off = P.runCandidate(':pepe_triste:', flatCtx({ plan: emotePlan(false) }));
+  assert.deepEqual([off.kind, off.reject], ['speak', 'emote-only'], 'rejected, not invalid: it still votes');
+  assert.equal(P.runCandidate(':pepe_triste:', flatCtx({ plan: emotePlan(true) })).reject, null);
+  assert.equal(P.runCandidate(':pepe_triste:', flatCtx({ plan: emotePlan(undefined) })).reject, null, 'no draw (no index): no gate');
+  assert.equal(P.runCandidate('ouais :pepe_triste:', flatCtx({ plan: emotePlan(false) })).reject, null, 'a word with it is fine');
+  // drawn, but the persona already posted an emote alone in its last 40 outputs and its real rate is ~0
+  const capped = P.runCandidate('💀', flatCtx({ plan: emotePlan(true), ownOutputs: [':mlp:'], realRates: { n: 100, emoteOnly: 0, short: new Map() } }));
+  assert.equal(capped.reject, 'repeat');
+  // the same two-word formula again: no more exemption for short replies
+  assert.equal(P.runCandidate('ah ouais', flatCtx({ ownOutputs: ['ah ouais', 'autre chose'] })).reject, 'repeat');
+  assert.equal(P.buildRegenCue(['emote-only']), ' Avec des mots, pas juste un emote.');
+  const r = await P.postProcess([':pepe_triste:', '😂', '💀 💀'], flatCtx({ plan: emotePlan(false) }));
+  assert.equal(r.kind, 'regenerate');
+  assert.match(r.kind === 'regenerate' ? r.cueSuffix : '', /pas juste un emote/);
+});

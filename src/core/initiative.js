@@ -30,8 +30,9 @@
  *   nobody else, be mentioned (A10.4e: never a spontaneous mass ping).
  * Replies to an opener follow normal turn-taking, so the chain caps apply (§16): a sent opener starts a new episode for
  * them (the Director resets the channel's chain counters, see Director#noteInitiativeSent).
- * `statuses` (input) is the set of bot statuses allowed to open, ['online'] as §16 says; a config field for it is
- * pending (WP17 report: the status gate leaves most personas without any opener, against A10.5).
+ * `statuses` (input, config `initiative.statuses`) is the set of bot statuses allowed to open, ['online'] as §16 says
+ * by default (WP17 report: that gate leaves most personas without any opener, against A10.5; the config may widen it).
+ * `scale` (per persona) is its `scales.initiative`, the global `personaScales` entry included (A11.7).
  *
  * Pure (SPEC §1): time, presence, counters, rng and the store ports are injected. Nothing here logs text; the hint is
  * prompt material only.

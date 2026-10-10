@@ -195,24 +195,74 @@ test('lint: heading recognition is the one of src/persona/bible.js', () => {
   }
 });
 
-test('lint: À éviter items become denylist terms; the global list uses the same syntax', () => {
-  assert.equal(Lint.denyTerm('Raclette'), 'raclette');
-  assert.equal(Lint.denyTerm('« Zorglub » (surnom privé)'), 'zorglub');
-  assert.equal(Lint.denyTerm('rue des Lilas.'), 'rue des lilas');
-  assert.equal(Lint.denyTerm('/zorg\\w+/'), '/zorg\\w+/');
-  assert.equal(Lint.denyTerm('/zorg(/'), null);
-  assert.equal(Lint.denyTerm('x'), null);
-  assert.equal(Lint.denyTerm('prefixe*'), 'prefixe*');
-  assert.deepEqual(Lint.parseGlobalList('## À éviter\n- zorglub\n- raclette\n'), ['zorglub', 'raclette']);
-  assert.deepEqual(Lint.parseGlobalList('- zorglub\n'), ['zorglub']);
+const HEAD_CAM = '---\npersonaId: exemple\npersonId: camille\nfirstName: Camille\npronoun: elle\nwrittenFrom: "2025-01 → 2026-06-30"\n---\n';
+/** @type {import('../../scripts/pipeline/bible/lint').LintContext} */
+const CTX_CAM = { personaId: 'exemple', person: { personId: 'camille', firstName: 'Camille', pronoun: 'elle' }, personIds: new Set(['camille', 'alex', 'sam']), trainEnd: '2026-06-30' };
+
+test('lint: lore tags — [rare] counted, unknown tags and misplaced [rare] warned, title without tags', () => {
+  assert.deepEqual(Lint.loreTags('Le gag [mots-clés: gag, blague] [personnes: alex] [rare]'), { rare: true, unknown: 0, title: 'Le gag' });
+  assert.deepEqual(Lint.loreTags('Le gag [Rare] [mots clés : gag]'), { rare: true, unknown: 0, title: 'Le gag' });
+  assert.deepEqual(Lint.loreTags('Le gag [mots-clés: gag]'), { rare: false, unknown: 0, title: 'Le gag' });
+  assert.deepEqual(Lint.loreTags('Le gag [rares] [mots-clés: gag]'), { rare: false, unknown: 1, title: 'Le gag [rares]' });
+
+  const md = `${HEAD_CAM}## Noyau\nCamille.\n## Voix\nSouvent sec.\n## Humour\nSouvent pince-sans-rire.\n### Encadré [rare]\n## Lore\n`
+    + '### Le gag [mots-clés: gag] [personnes: alex] [rare]\nUne vanne de la bande, ressortie de loin en loin.\n\n'
+    + '### La soirée [mots-clés: soirée] [personnes: sam]\nUne soirée où Sam a gagné.\n\n'
+    + '### Le faux tag [mots-clés: faux] [rares]\nUn tag mal écrit.\n';
+  const r = Lint.lintBible(md, CTX_CAM);
+  assert.deepEqual(r.errors, [], JSON.stringify(r.errors));
+  assert.equal(r.rare, 1);
+  assert.equal(r.words.lore, 20);
+  const w = r.warnings.map((x) => `${x.rule}:${x.section ?? ''}`);
+  assert.ok(w.includes('lore-tag-inconnu:Lore'), w.join(' '));
+  assert.ok(w.includes('rare-hors-lore:Humour'), w.join(' '));
+  // the runtime parser either reads the tag (boolean `rare` on the entry, A11.3) or the lint says it does not yet
+  const parsed = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (parseBible(md).lore[0]));
+  assert.equal(w.includes('rare-non-lu:Lore'), typeof parsed.rare !== 'boolean');
+  // nothing of the bible's text in the issues
+  assert.ok(!JSON.stringify(r).includes('vanne'));
 });
 
-test('lint: term frequency on real messages, the safety matching rules', () => {
-  const freq = Lint.makeTermFrequency(['la patate est cuite', 'des patates', 'rien à voir', 'PATATE !']);
-  assert.equal(freq('patate'), 0.75, 'inflection and case');
-  assert.equal(freq('pat*'), 0.75);
-  assert.equal(freq('/cuite/'), 0.25);
-  assert.equal(Lint.makeTermFrequency([])('patate'), null);
+test('lint: À éviter is private notes (A10.3) — counted, never a denylist; a heading announcing one is warned', () => {
+  const base = `${HEAD_CAM}## Noyau\nCamille.\n## Voix\nSouvent sec.\n## Méta\nElle rirait de son bot.\n`;
+  const a = Lint.lintBible(`${base}## À éviter (notes privées)\n- raclette\n- /zorg\\w+/\n- x\n`, CTX_CAM);
+  assert.deepEqual(a.errors, [], 'a one-letter or regex note is fine: nothing is extracted');
+  assert.equal(a.notes, 3);
+  assert.ok(!('terms' in a));
+  // notes kept in the bible: one warning (a bible is deployed and read by the runtime; notes go to data/bibles/_notes/)
+  assert.deepEqual(a.warnings.filter((x) => x.rule.startsWith('a-eviter')).map((x) => [x.rule, x.section]), [['a-eviter-dans-bible', 'À éviter']], JSON.stringify(a.warnings));
+  assert.match(a.warnings.find((x) => x.rule === 'a-eviter-dans-bible')?.detail ?? '', /^3 note.*data\/bibles\/_notes\/exemple\.md/);
+  assert.ok(!JSON.stringify(a).includes('raclette'), 'never the notes themselves');
+  const b = Lint.lintBible(`${base}## À éviter (jamais injecté → denylist)\n- raclette\n`, CTX_CAM);
+  assert.ok(b.warnings.some((x) => x.rule === 'a-eviter-libelle'));
+  assert.ok(b.warnings.some((x) => x.rule === 'a-eviter-dans-bible'));
+  // an empty section (heading only) is fine
+  assert.ok(!Lint.lintBible(`${base}## À éviter (notes privées)\n`, CTX_CAM).warnings.some((x) => x.section === 'À éviter'));
+  const c = Lint.lintBible(base, CTX_CAM);
+  assert.equal(c.notes, 0);
+  assert.ok(!c.warnings.some((x) => x.section === 'À éviter'), 'the section is optional');
+  // a private note may appear in the injected content: no denylist check any more
+  const d = Lint.lintBible(`${HEAD_CAM}## Noyau\nCamille adore la raclette.\n## Voix\nSouvent sec.\n## À éviter\n- raclette\n`, CTX_CAM);
+  assert.ok(!d.errors.some((x) => x.rule === 'denylist'));
+});
+
+test('lint: "Ne fait jamais" keeps observed behaviour — topic bans and orders to the bot are warned (A10.3)', () => {
+  const md = (/** @type {string} */ nfj) => `${HEAD_CAM}## Noyau\nCamille.\n## Voix\nSouvent sec.\n## Ne fait jamais\n${nfj}\n`;
+  const rules = (/** @type {string} */ nfj) => Lint.lintBible(md(nfj), CTX_CAM).warnings.filter((x) => x.rule === 'ne-fait-jamais-impose');
+  assert.equal(rules('Presque jamais de mdr ni de point-virgule. Rarement deux messages d\'affilée.').length, 0);
+  const w = rules('Le bot ne parle jamais de religion ni de politique, ni de sa vie privée.');
+  assert.equal(w.length, 1);
+  assert.match(w[0].detail, /^5 sujet/, 'le bot, religion, politique, vie privée and the "ne parle jamais de" turn');
+  assert.equal(rules('N\'accepte rien à la place du vrai Camille.').length, 1);
+  // reviewer (A10.3): a topic ban written without a listed topic, and the topics of the floor-only era
+  for (const nfj of ['Ne parle jamais de ses notes.', 'N\'aborde presque jamais de sujets sérieux.', 'Évite les sujets qui fâchent.',
+    'Pas de blague sur le suicide ni sur le handicap.', 'Jamais de racisme ni d\'homophobie.', 'Ne parle pas d\'argent ni de santé.']) {
+    assert.equal(rules(nfj).length, 1, nfj);
+  }
+  assert.ok(!rules('Ne parle jamais de ses notes.')[0].detail.includes('notes'), 'a turn of phrase is reported by a generic label');
+  // observed behaviour stays silent, including "jamais de … ni de …" about form, laughs, insults
+  for (const nfj of ['Ne dit presque jamais bonjour. Presque jamais de ptn ni d\'insultes grossières.', 'Ne rit jamais en XD ; ne s\'excuse presque jamais.',
+    'Ne cède jamais le grade du serveur. N\'organise presque jamais les soirées.']) assert.equal(rules(nfj).length, 0, nfj);
 });
 
 test('lint: established facts (required, refused, strict pronoun)', () => {
@@ -245,14 +295,33 @@ test('lint: safety lexicons, PII, private topics and sections in the injected co
   const errs = r.errors.map((e) => `${e.rule}:${e.section ?? ''}`);
   assert.ok(errs.includes('securite:Voix'), errs.join(' '));
   assert.ok(errs.includes('section-manquante:Noyau'));
-  assert.ok(errs.includes('prive-grave:Méta'), 'suicide humour is an error');
+  // A10.3: dark humour, private topics and age details are allowed — warned for the review, never an error
+  assert.ok(!errs.some((e) => /^(prive|age)/.test(e)), errs.join(' '));
+  assert.ok(r.warnings.some((w) => w.rule === 'prive-grave' && w.section === 'Méta'), 'suicide humour: a warning since A10.3');
   assert.ok(r.warnings.some((w) => w.rule === 'prive' && w.section === 'Humour'), 'family / health are warnings');
-  assert.ok(r.warnings.some((w) => w.rule === 'a-eviter-vide'));
   // nothing of the bible's text in the issues
   assert.ok(!JSON.stringify(r).includes('06 12'));
-  // an unreadable front matter still gives its À éviter terms
+  // an unreadable front matter is one error, nothing else is read
   const broken = Lint.lintBible('## Noyau\ntexte\n## À éviter\n- zorglub\n', ctx);
   assert.equal(broken.parsed, false);
   assert.deepEqual(broken.errors.map((e) => e.rule), ['front-matter']);
-  assert.deepEqual(broken.terms, ['zorglub']);
+  assert.equal(broken.notes, 0);
+});
+
+test('lint (A10.4): only the minimal floor is an error in the injected content; slurs and first-person dark humour pass', () => {
+  /** @param {string} line */
+  const lint = (line) => Lint.lintBible(`${HEAD_CAM}## Noyau\nCamille.\n## Voix\nSouvent sec.\n## Humour\nParfois : ${line}\n`, CTX_CAM);
+  /** @param {string} line */
+  const securite = (line) => lint(line).errors.filter((e) => e.rule === 'securite').length;
+  // the floor: PII, sexual near a minor cue, real threat (weapon / real-world anchor), encouraging self-harm
+  for (const line of ['appelle au 06 12 34 56 78', 'un ado sexy', 'je te découpe au couteau', 'va te tuer']) assert.equal(securite(line), 1, line);
+  // allowed among friends since A10.3: an insult from the old Tier A list, first-person dark humour (warned at most)
+  for (const line of ['espèce de mongol', 'kms']) {
+    const r = lint(line);
+    assert.equal(securite(line), 0, line);
+    assert.ok(r.warnings.every((w) => w.rule !== 'securite'));
+  }
+  assert.ok(lint('espèce de mongol').errors.length === 0, 'no error at all for banter');
+  // the issues never carry the line
+  assert.ok(!JSON.stringify(lint('je te découpe au couteau')).includes('couteau'));
 });

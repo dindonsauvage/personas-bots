@@ -230,9 +230,16 @@ test("compose accepts the Director's ComposeContext shape (cfg, null channel nam
   assert.equal(r.kind, 'speak');
   const [req] = chats(s);
   assert.match(req.messages.at(-1)?.content ?? '', /^\[maintenant — #salon · /);
-  // with the root rng, two claims of the same conversation get the same anchors
-  const r2 = await compose(makeClaim({ id: 'c_test_2' }), /** @type {any} */ (directorCtx('c_test_2')));
-  assert.deepEqual(r2.meta.prompt?.shotIds.slice(0, 2), r.meta.prompt?.shotIds.slice(0, 2));
+  // A11.4: the anchors are drawn with the claim's rng (per call), no longer once per conversation with the root rng:
+  // the same claim draws the same anchors, other claims of the same conversation draw their own
+  const again = await compose(makeClaim(), /** @type {any} */ (directorCtx('c_test_1')));
+  assert.deepEqual(again.meta.prompt?.shotIds.slice(0, 2), r.meta.prompt?.shotIds.slice(0, 2));
+  const draws = new Set([JSON.stringify(r.meta.prompt?.shotIds.slice(0, 2))]);
+  for (let i = 2; i <= 6; i++) {
+    const ri = await compose(makeClaim({ id: `c_test_${i}` }), /** @type {any} */ (directorCtx(`c_test_${i}`)));
+    draws.add(JSON.stringify(ri.meta.prompt?.shotIds.slice(0, 2)));
+  }
+  assert.ok(draws.size > 1, 'anchors vary from one call to the next');
   const noCfg = await compose(makeClaim(), /** @type {any} */ ({ ...base, config: undefined }));
   assert.deepEqual([noCfg.kind, noCfg.kind === 'silence' && noCfg.reason], ['silence', 'error']);
 });

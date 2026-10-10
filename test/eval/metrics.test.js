@@ -60,6 +60,15 @@ function shadowRecords() {
   return { run, turns, ticks, claims };
 }
 
+test('shadow metrics (A11.7): with personaScales recorded in run.json, Σh/Σy is also given without the speak scale', () => {
+  const { run, turns, ticks, claims } = shadowRecords();
+  const m = E.shadowMetrics({ ...run, scales: { autre: { speak: 2, initiative: 1, reactions: 1 } } }, turns, ticks, claims);
+  assert.equal(m.volumeA95.byPersona.autre.ratio, 0.85);
+  assert.equal(m.volumeA95.byPersona.autre.speak, 2);
+  assert.equal(m.volumeA95.byPersona.autre.ratioUnscaled, 0.425);
+  assert.equal(m.volumeA95.byPersona.exemple.speak, 1);
+});
+
 test('shadow metrics: calibration of h against "speaks within H", volume, latency, multi-responders, settle', () => {
   const { run, turns, ticks, claims } = shadowRecords();
   const m = E.shadowMetrics(run, turns, ticks, claims);
@@ -84,8 +93,10 @@ test('shadow metrics: calibration of h against "speaks within H", volume, latenc
   assert.equal(m.gates.calibration.ok, null, 'no persona with 300 positives');
   assert.equal(m.gates.calibrationMonthly, null);
   // A9.5 volume: Σh / Σy (autre: 0.8 + 0.05 over 1 positive), no persona with 50 positives → no verdict
-  assert.deepEqual(m.volumeA95.byPersona.autre, { sumH: 0.85, sumY: 1, ratio: 0.85, active: false });
+  // (A11.7: no personaScales in this run, so the ratio without the speak scale is the same)
+  assert.deepEqual(m.volumeA95.byPersona.autre, { sumH: 0.85, sumY: 1, ratio: 0.85, speak: 1, ratioUnscaled: 0.85, active: false });
   assert.equal(m.gates.volume, null);
+  assert.equal(m.gates.volumeUnscaled, null);
   // A9.5 settle: the bot's send at +16 s lands between m1 (Léa) and m2 (Alex): not inside a burst; Alex's m2 neither
   assert.equal(m.interruption.bot.n, 1);
   assert.equal(m.interruption.bot.inside, 0);
@@ -240,7 +251,8 @@ test('closed metrics (A9.5): bot messages vs the real persona humans of the same
     { id: 'b4', ch: 'c', ts: T + 4 * 3_600_000, a: 'p:exemple', sp: 1, rt: null }, // after the run's hours
   ];
   const a = E.closedMetrics(run, turns, [], [], { realPersonaMsgs: 4 });
-  assert.deepEqual(a.volume, { bot: 3, real: 4, hours: 3 });
+  // A11.7: per persona too (a reference without the per-persona counts gives real 0 each), other humans unknown
+  assert.deepEqual(a.volume, { bot: 3, real: 4, hours: 3, otherHumans: null, byPersona: { autre: { bot: 1, real: 0 }, exemple: { bot: 2, real: 0 } } });
   const b = E.closedMetrics(run, turns.slice(0, 3), [], [], { realPersonaMsgs: 0 });
   const agg = E.aggregateClosed([a, b]);
   assert.equal(agg.volume?.bot, 5);

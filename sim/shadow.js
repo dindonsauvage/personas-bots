@@ -28,7 +28,7 @@ const { makeRng } = require('../src/core/rng');
 const { readJsonl } = require('../scripts/pipeline/lib/common');
 const { createEngine, placeholderComposer, simSecrets } = require('./engine');
 const {
-  openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig, parisRange,
+  openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig, simConfigFile, parisRange,
 } = require('./corpus');
 const { RunRecorder, writeJsonl, runDir } = require('./record');
 
@@ -66,8 +66,9 @@ async function runShadow(a, { out = () => {}, env = process.env } = {}) {
     if (!runChannels.length) throw new Error(`aucun salon ne correspond à --channels ${a.channels}`);
     const channelIds = new Set(runChannels.map((c) => c.id));
     const personas = selectPersonas(data.peopleFile, a.personas);
-    const personaCfgs = simPersonaConfigs(personas, a.index);
-    const global = simGlobalConfig(a.config, { dryRun: true });
+    const configFile = simConfigFile(a);
+    const global = simGlobalConfig(configFile, { dryRun: true });
+    const personaCfgs = simPersonaConfigs(personas, a.index, global);
     const relabel = makeRelabel(personas);
     const log = createLogger({ level: a.logLevel, sink: (line) => process.stderr.write(`${line}\n`) });
     const teacher = a.compose === 'teacher';
@@ -157,7 +158,8 @@ async function runShadow(a, { out = () => {}, env = process.env } = {}) {
       mode: 'shadow', from, to, fromTs, toTs, channels: runChannels.map((c) => c.id), personas: personas.map((p) => ({ id: p.personaId, personId: p.personId })),
       seed: a.seed, llm: a.llm, compose: a.compose, index: a.index, horizonSec: global.turnTaking.horizonSec,
       model: data.model ? /** @type {any} */ (data.model).trainedOn?.inputHash ?? 'ajusté' : 'a-priori (FALLBACK_MODEL)',
-      warmupH: a.warmupH, triples: triples.length,
+      warmupH: a.warmupH, triples: triples.length, config: configFile ? path.basename(configFile) : null, caps: global.turnTaking.caps,
+      scales: Object.fromEntries(personaCfgs.map((c) => [c.id, { speak: c.scales.speak, initiative: c.scales.initiative, reactions: c.scales.reactions }])),
     };
     const run = recorder.write(dir, store, meta);
     if (teacher) writeJsonl(path.join(dir, 'triples.jsonl'), triples);

@@ -6,6 +6,8 @@
  *   parts   ~ stats.partsByBucket[bucket]
  *   laugh   ~ Bernoulli(laughs.rate × (banter ? 2 : 1))     informational (idiolect maps laughs)
  *   gifOk   ~ Bernoulli(rates.gif × (media ? 2 : 1))
+ *   emoteOnly ~ Bernoulli(rates.emoteOnly)  A11.1, only when the rate is known (PersonaRuntime measures it on the
+ *           person's real replies); false → the post pipeline rejects an emote alone
  *   noCommit = scene.realWorld && twin ≠ HERE
  *   then mode.plannerAdjust(plan, ctx)
  * Every draw comes from its own fork of the given rng, so adding a draw never shifts the others.
@@ -22,6 +24,7 @@ const { reasonText } = require('./promptBuilder');
 /** @typedef {import('../types').Mode} Mode */
 /** @typedef {import('../types').ModeContext} ModeContext */
 /** @typedef {import('../types').Rng} Rng */
+/** The plan with the A11.1 `emoteOnly` draw (to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
 
 /** @type {readonly Bucket[]} */
 const BUCKETS = Object.freeze(['XS', 'S', 'M', 'L', 'XL']);
@@ -123,8 +126,21 @@ function samplePlan(stats, o, rng) {
     estChars: stats?.length?.medianCharsByBucket?.[bucket] ?? DEFAULT_EST_CHARS[bucket],
   };
   if (o.lateMs !== undefined) plan.lateMs = o.lateMs;
+  // A11.1: an emote alone at the person's real rate (own fork: the other draws do not move)
+  const emoteRate = emoteOnlyRate(stats);
+  if (emoteRate !== null) /** @type {PlanA11} */ (plan).emoteOnly = rng.fork('emoteOnly').u() < emoteRate;
   if (o.mode?.plannerAdjust) plan = normalizePlan(o.mode.plannerAdjust({ ...plan }, o.modeCtx ?? {}), plan, stats);
   return plan;
+}
+
+/**
+ * `stats.rates.emoteOnly` (A11.1): set by PersonaRuntime from the person's real replies, null when unknown.
+ * @param {PersonStats|null} stats
+ * @returns {number|null}
+ */
+function emoteOnlyRate(stats) {
+  const r = /** @type {{ emoteOnly?: unknown }|undefined} */ (stats?.rates)?.emoteOnly;
+  return typeof r === 'number' && Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : null;
 }
 
 /**
@@ -145,4 +161,4 @@ function normalizePlan(adjusted, original, stats) {
   return { ...adjusted, bucket, parts, estChars, twin: original.twin, noCommit: original.noCommit || adjusted.noCommit === true };
 }
 
-module.exports = { samplePlan, shiftBuckets, drawIndex, BUCKETS };
+module.exports = { samplePlan, shiftBuckets, drawIndex, emoteOnlyRate, BUCKETS };

@@ -16,6 +16,9 @@ const { nullLogger } = require('../obs/log');
 const { parseBible } = require('./bible');
 const { renderStyleCard } = require('./styleCard');
 const { Retriever } = require('./retrieval');
+const { realRates } = require('../post/repetition');
+
+/** @typedef {import('../post/repetition').RealRates} RealRates */
 
 /** @typedef {import('../types').PersonaConfig} PersonaConfig */
 /** @typedef {import('../types').PersonStats} PersonStats */
@@ -101,7 +104,19 @@ class PersonaRuntime {
     this.personId = /** @type {string} */ (o.cfg.personId);
     this.firstName = o.firstName;
     this.pronoun = o.pronoun;
-    this.stats = o.stats;
+    const retriever = o.retriever ?? null;
+    /**
+     * A11.1: the person's real reply rates (an emote alone, each short reply), measured once on the index units (their
+     * real replies; the eval index holds the train split only); null without an index. The emote-only rate also goes
+     * into `stats.rates.emoteOnly`, where the planner (live: the Director's samplePlan) draws `plan.emoteOnly`.
+     * @type {RealRates|null}
+     */
+    this.realRates = retriever ? realRates(retriever.units.map((u) => retriever.target(u))) : null;
+    // (`rates.emoteOnly` is not in src/types.js PersonStats yet: requested diff)
+    /** @type {PersonStats} */
+    this.stats = this.realRates
+      ? { ...o.stats, rates: /** @type {PersonStats['rates']} */ ({ ...o.stats.rates, emoteOnly: this.realRates.emoteOnly }) }
+      : o.stats;
     this.bible = o.bible;
     this.lexicon = o.lexicon ?? null;
     this.charLm = o.charLm ?? null;
