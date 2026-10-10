@@ -63,6 +63,8 @@ test('variants: canonical → distinct variants, each variant owned by one canon
   }
   assert.ok(LEXICONS.variants.variants['je sais pas'].includes('jsp'));
   assert.ok(LEXICONS.variants.variants["c'est"].includes('c'));
+  // A7.8: ambiguous abbreviations are not variants ("mon cv" must not become "mon ça va")
+  for (const ambiguous of ['cv', 'jv', 'g', 'ty', 'ct']) assert.equal(owner.has(ambiguous), false, ambiguous);
 });
 
 test('no chat data: no Discord ids or URLs in the lexicons', () => {

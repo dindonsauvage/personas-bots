@@ -8,8 +8,8 @@
 
 // ───────────────────────────── §3 identifiers and enums ─────────────────────────────
 
-/** @typedef {string} PersonId   human, e.g. "julien" */
-/** @typedef {string} PersonaId  bot config id, e.g. "roj0jo" */
+/** @typedef {string} PersonId   human, e.g. "camille" */
+/** @typedef {string} PersonaId  bot config id, e.g. "exemple" */
 /** @typedef {'XS'|'S'|'M'|'L'|'XL'} Bucket  words: 1–3, 4–8, 9–20, 21–45, >45 */
 /** @typedef {'question_to_me'|'addressed'|'group_q'|'media'|'banter'|'statement'|'opener'|'late'} CtxType */
 /** @typedef {'HERE'|'ELSEWHERE'|'AWAY'} TwinState */
@@ -45,7 +45,7 @@
 /**
  * @typedef {object} TurnMedia
  * @property {MediaKind} kind
- * @property {string} label
+ * @property {string} label  the exact placeholder written into `text` (core/normalize.js), e.g. "[gif : crying cat]"
  */
 
 /**
@@ -374,6 +374,7 @@
  * @property {{ swear: number, english: number, link: number, gif: number, image: number, selfCorrection: number, edit: number }} rates
  * @property {{ perSeen: number, byClass: Record<ReactClass, { lift: number, emojis: EmojiP[] }>, pileOnLift: number, pileSame: number }} reactions
  * @property {Record<PersonId, number>} affinity  reply/exposure, shrunk n/(n+50), mean 1
+ * @property {{ p90Per10Min: number }} [fatigue]  P's p90 of own turns per 10 min in a channel (§8.1 fatigue; absent = 3)
  * @property {{ openerRatePerHour: number[], quietGapMinMedian: number, pingRate: number }} initiative  168 values
  * @property {Record<string, string[]>} aliasesUsedFor
  */
@@ -483,6 +484,25 @@
 /** @typedef {import('zod').output<typeof import('./data/schemas').PersonaConfigSchema>} PersonaConfig */
 /** @typedef {GlobalConfig['llm']['routes']['cheap']} LlmRoute */
 /** @typedef {GlobalConfig['llm']['providers'][string]} LlmProviderConfig */
+
+// ───────────────────────────── package interfaces (re-exported for one import place) ─────────────────────────────
+
+/** @typedef {import('./llm/client').LlmClient} LlmClient */
+/** @typedef {import('./llm/types').ChatOptions} LlmChatOptions */
+/** @typedef {import('./llm/types').ChatResult} LlmChatResult */
+/** @typedef {import('./llm/types').UsageRecord} LlmUsageRecord */
+/** @typedef {import('./store/repos').Store} Store */
+/** @typedef {import('./store/repos').Reservation} CapReservation */
+/** @typedef {import('./obs/trace').DecisionTrace} DecisionTrace */
+/** @typedef {import('./obs/trace').CandTrace} CandTrace */
+/** @typedef {import('./core/director').Director} Director */
+/** @typedef {import('./core/director').ComposeContext} ComposeContext  what the Director hands to compose */
+/** @typedef {import('./core/director').ComposeFn} ComposeFn */
+/** @typedef {import('./core/director').SamplePlanFn} SamplePlanFn */
+/** @typedef {import('./persona/persona').PersonaRuntime} PersonaRuntime */
+/** @typedef {import('./persona/persona').DataLoader} DataLoader  injected file access (A7.2), built by src/main.js */
+/** @typedef {import('./persona/memory').Memory} Memory */
+/** @typedef {import('./discord/gateway').Gateway} Gateway */
 
 /**
  * Secrets resolved from the environment (or a tolerated inline persona token). JSON.stringify and

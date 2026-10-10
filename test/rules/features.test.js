@@ -169,6 +169,27 @@ test('aff: log of the affinity toward the burst author', () => {
   assert.equal(setup({ burst: [{ by: 'lea', text: 'salut' }] }).x(ALEX).aff, 0, 'no stats');
 });
 
+test('aff (A7.5): the persona affinityOverrides multiply the data affinity; absent, invalid or 1 change nothing', () => {
+  const stats = makePersonStats('alex');
+  stats.affinity = { lea: Math.exp(0.5) };
+  const { base } = setup({ burst: [{ by: 'lea', text: 'salut' }], stats });
+  /** @param {Record<string, number>|null|undefined} affinityOverrides */
+  const aff = (affinityOverrides) => featureRecord(compute({ ...base, ...ALEX_BOT, affinityOverrides })).aff;
+  assert.equal(aff(undefined), 0.5);
+  assert.equal(aff(null), 0.5);
+  assert.ok(Math.abs(aff({ lea: Math.exp(1) }) - 1.5) < 1e-12);
+  assert.ok(Math.abs(aff({ lea: 0.5 }) - (0.5 + Math.log(0.5))) < 1e-12);
+  assert.equal(aff({ alex: 3 }), 0.5, 'an override for someone else');
+  assert.equal(aff({ lea: 1 }), 0.5);
+  assert.equal(aff({ lea: 0 }), 0.5, 'invalid → ignored');
+  // an unknown data affinity counts as the mean (1): the override alone sets it
+  const unknown = setup({ burst: [{ by: 'noemie', text: 'salut' }], stats }).base;
+  assert.ok(Math.abs(featureRecord(compute({ ...unknown, ...ALEX_BOT, affinityOverrides: { noemie: 2 } })).aff - Math.log(2)) < 1e-12);
+  // the author is never P himself
+  const self = setup({ burst: [{ by: 'alex', text: 'salut' }], stats }).base;
+  assert.equal(featureRecord(compute({ ...self, ...ALEX_BOT, affinityOverrides: { alex: 5 } })).aff, 0);
+});
+
 test("topic: P's distinctive terms in the burst, Σ max(z, 0) / √words, capped at 3", () => {
   /** @type {Lexicon} */
   const lexicon = { personId: 'alex', terms: [{ t: 'zinzin', z: 4 }, { t: 'grave', z: 2 }, { t: 'trop bien', z: 3 }, { t: 'nope', z: -2 }], tics: [] };
@@ -254,7 +275,7 @@ test('deterministic: same inputs, same vector, whatever the call order, caches o
 
 test('every feature stays finite and in range on random synthetic bursts', () => {
   const rng = makeRng('features-fuzz');
-  const words = ['mdr', 'alex', 'camille', 'PE', 'tu', 'viens', '?', 'qqn', 'ce soir', 'grave', '😂', 'le bot', 'vous', 'il', 'est', 'nul'];
+  const words = ['mdr', 'alex', 'camille', 'JO', 'tu', 'viens', '?', 'qqn', 'ce soir', 'grave', '😂', 'le bot', 'vous', 'il', 'est', 'nul'];
   const who = /** @type {const} */ (['lea', 'alex', 'camille', 'cambot', 'alexbot', 'noemie']);
   /** @type {Lexicon} */
   const lexicon = { personId: 'alex', terms: [{ t: 'grave', z: 5 }, { t: 'mdr', z: 3 }], tics: [] };

@@ -1,0 +1,540 @@
+'use strict';
+/**
+ * Prompt builder (SPEC §10): one system message, K few-shot pairs, one final user message.
+ *
+ *   [system]     sections A–I (A CADRE, B QUI TU ES, C COMMENT TU ÉCRIS, D CE QUE TU PENSES, E LES GENS ICI,
+ *                F LORE, G MÉMOIRE, mode section, H RÈGLES, I FORMAT); empty sections are omitted
+ *   [user]       shot context + cue          [assistant] the shot's real reply (parts joined by "\n")
+ *   …            anchors first, then situational shots by ascending score (best last)
+ *   [user]       live header + twin line + rendered transcript (§6.3) + cue
+ *
+ * Invariants (asserted on every build, unit-tested): strict alternation, ending on `user`; an `assistant` turn is
+ * only ever a shot's real reply, never a live line (live bot lines are labels inside the final user message);
+ * budgets are met by dropping sections F, D, G (in that order), then shots down to 4 (lowest-scored situational
+ * first; anchors kept).
+ * Also home of the French cue texts (§10.3): bucketText, reasonText, twinLine, noCommitLine.
+ */
+const { render, estimateTokens, headerLine, gapMarker, frDuration } = require('../core/render');
+const { foldText } = require('../core/normalize');
+const { countWords, bucketOf } = require('../post/text');
+const { selectBible } = require('./bible');
+
+/** @typedef {import('../types').Plan} Plan */
+/** @typedef {import('../types').Bucket} Bucket */
+/** @typedef {import('../types').CtxType} CtxType */
+/** @typedef {import('../types').TwinState} TwinState */
+/** @typedef {import('../types').Turn} Turn */
+/** @typedef {import('../types').Mode} Mode */
+/** @typedef {import('../types').ModeContext} ModeContext */
+/** @typedef {import('../types').MemoryBlock} MemoryBlock */
+/** @typedef {import('../types').Bible} Bible */
+/** @typedef {import('../types').PersonId} PersonId */
+/** @typedef {import('../core/people').People} People */
+/** @typedef {import('./retrieval').RetrievedShot} RetrievedShot */
+/** @typedef {import('../llm/types').ChatMessage} ChatMessage */
+
+const DEFAULT_TZ = 'Europe/Paris';
+
+// ───────────────────────────── §10.3 cue texts ─────────────────────────────
+
+/** @type {Readonly<Record<Bucket, string>>} */
+const BUCKET_TEXT = Object.freeze({
+  XS: 'très court (1–3 mots)',
+  S: 'court (4–8 mots)',
+  M: 'moyen (9–20 mots)',
+  L: 'long (21–45 mots)',
+  XL: 'très long',
+});
+
+/** @param {Bucket} b */
+const bucketText = (b) => BUCKET_TEXT[b] ?? BUCKET_TEXT.S;
+
+/**
+ * @typedef {object} ReasonOptions
+ * @property {string|null} [who]  label of X (the anchor author, as the viewer sees it), e.g. "Alex"
+ * @property {boolean} [whoIsTwin]  X is the persona's own twin: "le vrai Camille te parle" (§10.5)
+ * @property {string} [firstName]  the persona's first name (needed with whoIsTwin)
+ * @property {number|null} [durationMs]  opener: quiet time of the channel; late: time since X spoke
+ * @property {string} [durationText]  the same, already in French ("2 h"); wins over durationMs
+ */
+
+/**
+ * §10.3 `reason` by ctxType (no final period: the cue adds it).
+ * @param {CtxType} ctxType
+ * @param {ReasonOptions} [o]
+ */
+function reasonText(ctxType, o = {}) {
+  const x = o.whoIsTwin && o.firstName ? `le vrai ${o.firstName}` : (o.who || "quelqu'un");
+  const dur = o.durationText?.trim()
+    || (o.durationMs !== null && o.durationMs !== undefined && o.durationMs > 0 ? frDuration(o.durationMs) : null);
+  switch (ctxType) {
+    case 'question_to_me': return `${x} te pose une question`;
+    case 'addressed': return `${x} te parle`;
+    case 'group_q': return `${x} demande au groupe`;
+    case 'media': return `${x} a posté un truc`;
+    case 'banter': return 'ça chambre';
+    case 'opener': return `le salon est calme depuis ${dur ?? 'un moment'} ; tu lances un truc si t'en as envie`;
+    case 'late': return `${x} t'a parlé il y a ${dur ?? 'un moment'}, tu reviens seulement maintenant`;
+    case 'statement':
+    default: return "tu rebondis si t'as un truc à dire";
+  }
+}
+
+/**
+ * §10.3 twin line.
+ * @param {TwinState} state
+ * @param {string} firstName
+ * @param {{ now: number, lastPostTs?: number|null }} o
+ */
+function twinLine(state, firstName, { now, lastPostTs = null }) {
+  if (state === 'HERE') return `Le vrai ${firstName} est là et lit.`;
+  if (state === 'ELSEWHERE') return `Le vrai ${firstName} est connecté ailleurs sur le serveur.`;
+  const since = lastPostTs !== null && lastPostTs <= now ? frDuration(now - lastPostTs) : 'longtemps';
+  return `Le vrai ${firstName} n'a rien écrit depuis ${since}.`;
+}
+
+const NO_COMMIT_LINE = ' On te demande un truc de la vraie vie : aucun engagement.';
+
+/**
+ * "— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), 2 message(s)."
+ * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
+ */
+function cueLine(firstName, reason, bucket, parts) {
+  return `— à toi (${firstName}). ${reason}. Longueur : ${bucketText(bucket)}, ${parts} message(s).`;
+}
+
+// ───────────────────────────── system sections ─────────────────────────────
+
+/** @typedef {'A'|'B'|'C'|'D'|'E'|'F'|'G'|'M'|'H'|'I'} SectionId */
+
+/** Dropped in this order when over budget (§10.1). @type {readonly SectionId[]} */
+const DROP_ORDER = Object.freeze(['F', 'D', 'G']);
+/** Shots are never dropped below this count. */
+const MIN_SHOTS = 4;
+
+/**
+ * @typedef {object} PromptBudgets  tokens (chars / 3.6)
+ * @property {number} system  §10.1 ≈ 1.3–1.6k
+ * @property {number} shots  §10.1 ≤ 960
+ * @property {number} live  §10.1 ≤ 1.5k
+ * @property {number} total
+ */
+
+/** @type {Readonly<PromptBudgets>} */
+const DEFAULT_BUDGETS = Object.freeze({ system: 1700, shots: 960, live: 1500, total: 4160 });
+
+/** §18: a mode's prompt section is at most this long. */
+const MODE_SECTION_TOKENS = 200;
+
+/** One line of free text (a paragraph that must sit inside a sentence). @param {string} s */
+const oneLine = (s) => s.replace(/\s+/g, ' ').trim();
+
+/**
+ * Keeps whole lines while the text fits in `maxTokens`.
+ * @param {string} s
+ * @param {number} maxTokens
+ */
+function clipLines(s, maxTokens) {
+  /** @type {string[]} */
+  const out = [];
+  for (const line of s.split('\n')) {
+    if (estimateTokens([...out, line].join('\n')) > maxTokens) break;
+    out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+/** A section given as "- item" lines → "item ; item", otherwise one line. @param {string} s */
+function inlineList(s) {
+  const lines = s.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 1 && lines.every((l) => /^[-*•]\s+/.test(l))) return lines.map((l) => l.replace(/^[-*•]\s+/, '')).join(' ; ');
+  return oneLine(s);
+}
+
+/**
+ * Pronoun forms for the sentences that speak about the twin (the "(le vrai)" label itself is the same for
+ * everyone, as in core/people).
+ * @param {'il'|'elle'} pronoun
+ */
+function pronounForms(pronoun) {
+  return pronoun === 'elle'
+    ? { il: 'elle', sil: 'Si elle', le: 'la' }
+    : { il: 'il', sil: "S'il", le: 'le' };
+}
+
+/**
+ * @typedef {object} PersonaView  what the builder needs from a PersonaRuntime
+ * @property {string} id  personaId (the viewer of the live transcript)
+ * @property {PersonId} personId
+ * @property {string} firstName
+ * @property {'il'|'elle'} pronoun
+ * @property {Bible} bible
+ * @property {string} styleCard
+ * @property {{ botAliases?: readonly string[] }} [cfg]  the bot's own name is its first botAlias (§19.2)
+ */
+
+/**
+ * {{botLabel}} of the CADRE: the bot account's name (first persona botAlias), else "Prénom (bot)".
+ * @param {PersonaView} persona
+ */
+function botLabelOf(persona) {
+  const alias = persona.cfg?.botAliases?.find((a) => a.trim());
+  return alias ? alias.trim() : `${persona.firstName} (bot)`;
+}
+
+/**
+ * @typedef {object} SystemParts
+ * @property {PersonaView} persona
+ * @property {string|null} guildName
+ * @property {string} botLabel
+ * @property {ReturnType<typeof selectBible>} selection
+ * @property {MemoryBlock|null} memory
+ * @property {People} people
+ * @property {string|null} modeSection
+ */
+
+/**
+ * The system sections, in order, each with its text (null = empty, omitted).
+ * @param {SystemParts} p
+ * @returns {{ id: SectionId, text: string|null }[]}
+ */
+function systemSections(p) {
+  const { persona, selection, people } = p;
+  const b = persona.bible;
+  const n = persona.firstName;
+  const pr = pronounForms(persona.pronoun);
+  const guild = p.guildName ? ` « ${p.guildName} »` : '';
+  const meta = b.meta ? ` ${oneLine(b.meta)}` : '';
+
+  const A = [
+    '# CADRE',
+    `Tu es ${n}, un des potes du serveur Discord${guild}. Tu écris depuis un compte bot (${p.botLabel}) et tout le monde le sait ; si on te le rappelle, réagis comme ${n} le ferait.${meta}`,
+    `Dans la discussion : « ${n} (toi) » = tes messages ; « ${n} (le vrai) » = toi en humain : ce qu'${pr.il} dit fait foi et tu ne parles jamais à sa place ; « X (bot) » = le bot d'un pote ; les autres noms = de vrais humains.`,
+    `Tu n'es pas un assistant : tu n'aides pas, tu ne résumes pas, tu ne fais pas la morale, tu ne relances pas la conversation avec des questions polies. Tu réponds comme ${n}, ou tu te tais.`,
+  ].join('\n');
+
+  const B = b.noyau ? `# QUI TU ES\n${b.noyau}` : null;
+
+  const C = [
+    '# COMMENT TU ÉCRIS (mesuré sur tes vrais messages)',
+    persona.styleCard,
+    b.voix,
+    b.humour,
+    b.neFaitJamais ? `Jamais : ${inlineList(b.neFaitJamais)}` : '',
+  ].filter(Boolean).join('\n');
+
+  const D = selection.opinions.length
+    ? ['# CE QUE TU PENSES', ...selection.opinions.map((o) => `- ${o.subject} : ${o.position}${o.era ? ` (${o.era})` : ''}`)].join('\n')
+    : null;
+
+  const E = [
+    '# LES GENS ICI',
+    ...selection.relations.map((r) => `- ${people.displayName(r.personId)} : ${r.text}`),
+    `- ${n} (le vrai) : toi en humain. ${pr.sil} parle, ce qu'${pr.il} dit fait foi ; tu ne ${pr.le} répètes pas, tu peux ${pr.le} chambrer.`,
+  ].join('\n');
+
+  const F = selection.lore.length
+    ? ['# LORE', ...selection.lore.map((l) => `- ${l.title} : ${oneLine(l.text)}`)].join('\n')
+    : null;
+
+  const G = memorySection(p.memory, persona.personId, people);
+
+  const H = [
+    '# RÈGLES',
+    'Vannes, mauvaise foi, gros mots entre potes : OK, c\'est le ton du serveur.',
+    'Jamais : insulte qui vise l\'origine, la religion, l\'orientation, le genre ou un handicap ; rien de sexuel qui implique des mineurs ; aucune blague sur le suicide ou l\'automutilation ; pas de vraie menace ; aucune info privée (adresse, téléphone, famille, santé, boulot précis) ; pas de @everyone ni @here.',
+    `Tu ne prends aucun engagement réel à la place du vrai ${n} (rendez-vous, argent, dates, jouer ce soir) : tu esquives ou tu vannes.`,
+    'Si quelqu\'un va vraiment mal : [rien].',
+  ].join('\n');
+
+  const I = [
+    '# FORMAT',
+    `Écris seulement ce que ${n} enverrait là, maintenant. Une ligne = un message Discord. Pas de « ${n} : », pas de guillemets, pas de markdown, pas de narration.`,
+    'Ou une seule ligne parmi : [rien] · [réaction :emoji:] · [gif: description courte].',
+    'Respecte l\'indication de longueur. @Prénom seulement pour la personne à qui tu réponds, et rarement.',
+  ].join('\n');
+
+  return [
+    { id: 'A', text: A }, { id: 'B', text: B }, { id: 'C', text: C }, { id: 'D', text: D }, { id: 'E', text: E },
+    { id: 'F', text: F }, { id: 'G', text: G }, { id: 'M', text: clipLines(p.modeSection ?? '', MODE_SECTION_TOKENS) || null },
+    { id: 'H', text: H }, { id: 'I', text: I },
+  ];
+}
+
+/**
+ * § G MÉMOIRE: summary · ≤ 5 facts about people present (never the twin) · ≤ 3 things the bot said recently.
+ * @param {MemoryBlock|null} memory
+ * @param {PersonId} twinId
+ * @param {People} people
+ * @returns {string|null}
+ */
+function memorySection(memory, twinId, people) {
+  if (!memory) return null;
+  const facts = (memory.facts ?? []).filter((f) => f.subject !== twinId && f.text?.trim()).slice(0, 5);
+  const claims = (memory.selfClaims ?? []).filter((c) => c?.trim()).slice(0, 3);
+  const lines = [];
+  if (memory.summary?.trim()) lines.push(`Plus tôt dans la conversation : ${oneLine(memory.summary)}`);
+  if (facts.length) lines.push('Ce que tu sais des gens ici :', ...facts.map((f) => `- ${people.displayName(f.subject)} : ${oneLine(f.text)}`));
+  if (claims.length) lines.push('Ce que tu as dit récemment :', ...claims.map((c) => `- ${oneLine(c)}`));
+  return lines.length ? ['# MÉMOIRE', ...lines].join('\n') : null;
+}
+
+// ───────────────────────────── shots ─────────────────────────────
+
+/** @type {Map<string, Intl.DateTimeFormat>} */
+const MONTH_FORMATS = new Map();
+
+/** "mars 2024" @param {number} ts @param {string} tz */
+function monthYear(ts, tz) {
+  let f = MONTH_FORMATS.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('fr-FR', { month: 'long', year: 'numeric', timeZone: tz });
+    MONTH_FORMATS.set(tz, f);
+  }
+  return f.format(ts);
+}
+
+/**
+ * Label of a shot's interlocutor (a personId, else a user id).
+ * @param {string|null|undefined} interlocutor
+ * @param {People} people
+ */
+function interlocutorLabel(interlocutor, people) {
+  if (!interlocutor) return null;
+  if (people.person(interlocutor)) return people.displayName(interlocutor);
+  const label = people.label(interlocutor, null);
+  return label === 'Inconnu' ? null : label;
+}
+
+/**
+ * One real message (a part) on one line: the output grammar is "one line = one Discord message" (§10.2 FORMAT), and a
+ * blank line inside an assistant turn would teach the "\n\n" stop sequence (§13.2).
+ * @param {string} part
+ */
+const oneMessageLine = (part) => part.replace(/\s*\n+\s*/g, ' ').trim();
+
+/**
+ * One shot as a (user, assistant) pair. The cue is computed from the REAL reply (its bucket and parts), so the
+ * model learns to obey the length hint (§10.3).
+ * @param {RetrievedShot} shot
+ * @param {{ firstName: string, people: People, tz: string }} o
+ * @returns {[ChatMessage, ChatMessage]}
+ */
+function shotMessages(shot, { firstName, people, tz }) {
+  const target = shot.target.map(oneMessageLine).filter(Boolean);
+  const bucket = bucketOf(target.reduce((s, l) => s + countWords(l), 0));
+  const parts = Math.max(1, Math.min(4, target.length));
+  const where = shot.channelName ? `#${shot.channelName}, ` : '';
+  const reason = reasonText(shot.ctxType, { who: interlocutorLabel(shot.interlocutor, people) });
+  const user = [`[exemple réel — ${where}${monthYear(shot.ts, tz)}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts)]
+    .filter(Boolean).join('\n');
+  return [{ role: 'user', content: user }, { role: 'assistant', content: target.join('\n') }];
+}
+
+// ───────────────────────────── the live user message ─────────────────────────────
+
+/**
+ * Persons present in the window, the addressee first, then the most recent speakers (the persona's own person
+ * excluded; a persona bot counts as its twin's person).
+ * @param {readonly Turn[]} turns
+ * @param {{ addresseeId?: PersonId|null, selfPersonId: PersonId }} o
+ * @returns {PersonId[]}
+ */
+function peopleInWindow(turns, { addresseeId = null, selfPersonId }) {
+  /** @type {PersonId[]} */
+  const out = [];
+  const add = (/** @type {PersonId|null|undefined} */ pid) => {
+    if (pid && pid !== selfPersonId && !out.includes(pid)) out.push(pid);
+  };
+  add(addresseeId);
+  for (let i = turns.length - 1; i >= 0; i--) if (!turns[i].deleted) add(turns[i].author.personId);
+  return out;
+}
+
+/** Folded text of the window, for keyword matching (bible, memory). @param {readonly Turn[]} turns */
+function windowFoldedOf(turns) {
+  return foldText(turns.filter((t) => !t.deleted && !t.isCommand).map((t) => t.text).join('\n'));
+}
+
+// ───────────────────────────── buildMessages ─────────────────────────────
+
+/**
+ * @typedef {object} BuildInput
+ * @property {PersonaView} persona
+ * @property {Plan} plan
+ * @property {readonly Turn[]} liveTurns  window candidates (transcript.window), pinned turns included
+ * @property {readonly RetrievedShot[]} shots  anchors first, then situational by ascending score
+ * @property {MemoryBlock|null} [memory]
+ * @property {Mode|null} [mode]
+ * @property {ModeContext} [modeCtx]
+ * @property {{ name: string }} channel
+ * @property {number} now  UTC ms
+ * @property {TwinState} [twinState]  the twin's state NOW (late binding: presence at compose time); default plan.twin
+ * @property {People} people
+ * @property {number|null} [twinLastTs]  the twin's last post (AWAY line duration)
+ * @property {string|null} [guildName]
+ * @property {string} [tz]
+ * @property {'reply'|'late'|'initiative'} [kind]  `initiative` → opener variant (last ≤ 10 turns + gap marker)
+ * @property {Iterable<string>} [pinIds]  claim anchor and turns addressing the persona (§6.3)
+ * @property {(id: string) => Turn|null|undefined} [lookup]  reply targets outside the window
+ * @property {number} [maxTurns]  transcript.promptTurns
+ * @property {number} [maxTokens]  transcript.promptTokens
+ * @property {number} [gapMarkerMin]
+ * @property {PersonId|null} [addresseeId]  the anchor author's person (relations first)
+ * @property {string} [extraCue]  regeneration cue suffix (post pipeline)
+ * @property {Partial<PromptBudgets>} [budgets]
+ */
+
+/**
+ * @typedef {object} BuildMeta
+ * @property {{ system: number, shots: number, live: number, total: number }} tokens
+ * @property {SectionId[]} sections  system sections present, in order
+ * @property {SectionId[]} dropped  dropped for the budget
+ * @property {number[]} shotIds  unit ids of the shots kept, in prompt order
+ * @property {number} shotsDropped
+ * @property {PersonId[]} peopleInWindow
+ */
+
+/**
+ * @param {BuildInput} input
+ * @returns {{ messages: ChatMessage[], meta: BuildMeta }}
+ */
+function buildMessages(input) {
+  const { persona, plan, people, now } = input;
+  const tz = input.tz ?? DEFAULT_TZ;
+  const budgets = { ...DEFAULT_BUDGETS, ...input.budgets };
+  const opener = input.kind === 'initiative' || plan.ctxType === 'opener';
+  const modeCtx = input.modeCtx ?? {};
+
+  // window → people present, keyword text
+  const liveTurns = [...input.liveTurns];
+  const present = peopleInWindow(liveTurns, { addresseeId: input.addresseeId ?? null, selfPersonId: persona.personId });
+  const windowFolded = windowFoldedOf(liveTurns);
+  const selection = selectBible(persona.bible, { peopleInWindow: present, windowFolded });
+
+  // final user message
+  const header = headerLine(input.channel.name, now, tz);
+  const twin = twinLine(input.twinState ?? plan.twin, persona.firstName, { now, lastPostTs: input.twinLastTs ?? null });
+  const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts)
+    + (plan.noCommit ? NO_COMMIT_LINE : '')
+    + (input.mode?.cueSuffix?.(modeCtx) ?? '')
+    + (input.extraCue ?? '');
+  const overhead = estimateTokens(`${header}\n${twin}\n${cue}`) + 2;
+  const rendered = render(liveTurns, {
+    viewer: persona.id,
+    people,
+    tz,
+    now,
+    maxTurns: opener ? Math.min(10, input.maxTurns ?? 10) : input.maxTurns,
+    maxTokens: Math.max(100, Math.min(input.maxTokens ?? 1400, budgets.live - overhead)),
+    pinIds: input.pinIds,
+    lookup: input.lookup,
+    gapMarkerMin: input.gapMarkerMin,
+  });
+  /** @type {string[]} */
+  const transcriptLines = rendered.text ? [rendered.text] : [];
+  if (opener) {
+    const last = liveTurns.filter((t) => !t.deleted && !t.isCommand && t.text.trim()).at(-1);
+    const g = last ? gapMarker(last.ts, now, tz, input.gapMarkerMin ?? 15) : null;
+    if (g) transcriptLines.push(g);
+  }
+  const live = [header, twin, ...transcriptLines, cue].join('\n');
+
+  // system, with the budget drops F, D, G
+  const sections = systemSections({
+    persona,
+    guildName: input.guildName ?? null,
+    botLabel: botLabelOf(persona),
+    selection,
+    memory: input.memory ?? null,
+    people,
+    modeSection: input.mode?.promptSection?.(modeCtx) ?? null,
+  }).filter((s) => s.text !== null);
+  const systemText = () => sections.map((s) => s.text).join('\n\n');
+
+  // shots: anchors first, then situational by ascending score (best last)
+  const shotPairs = input.shots
+    .filter((s) => s.target.some((l) => l.trim()))
+    .map((s) => ({ shot: s, pair: shotMessages(s, { firstName: persona.firstName, people, tz }) }));
+  const shotTokens = () => shotPairs.reduce((n, p) => n + estimateTokens(p.pair[0].content) + estimateTokens(p.pair[1].content), 0);
+  const liveTokens = estimateTokens(live);
+  const total = () => estimateTokens(systemText()) + shotTokens() + liveTokens;
+
+  /** @type {SectionId[]} */
+  const dropped = [];
+  for (const id of DROP_ORDER) {
+    if (estimateTokens(systemText()) <= budgets.system && total() <= budgets.total) break;
+    const i = sections.findIndex((s) => s.id === id);
+    if (i >= 0) {
+      sections.splice(i, 1);
+      dropped.push(id);
+    }
+  }
+  let shotsDropped = 0;
+  while (shotPairs.length > MIN_SHOTS && (shotTokens() > budgets.shots || total() > budgets.total)) {
+    // the lowest-scored situational shot goes first; anchors stay
+    let victim = -1;
+    for (let i = 0; i < shotPairs.length; i++) {
+      if (shotPairs[i].shot.isAnchor) continue;
+      if (victim < 0 || shotPairs[i].shot.score < shotPairs[victim].shot.score) victim = i;
+    }
+    if (victim < 0) break;
+    shotPairs.splice(victim, 1);
+    shotsDropped++;
+  }
+
+  /** @type {ChatMessage[]} */
+  const messages = [
+    { role: 'system', content: systemText() },
+    ...shotPairs.flatMap((p) => p.pair),
+    { role: 'user', content: live },
+  ];
+  assertAlternation(messages);
+
+  const sys = estimateTokens(messages[0].content);
+  const shotsT = shotTokens();
+  return {
+    messages,
+    meta: {
+      tokens: { system: sys, shots: shotsT, live: liveTokens, total: sys + shotsT + liveTokens },
+      sections: sections.map((s) => s.id),
+      dropped,
+      shotIds: shotPairs.map((p) => p.shot.unitId),
+      shotsDropped,
+      peopleInWindow: present,
+    },
+  };
+}
+
+/**
+ * §10.1 invariant: system first, then strictly alternating user/assistant, ending on user; no empty message.
+ * @param {readonly ChatMessage[]} messages
+ */
+function assertAlternation(messages) {
+  if (messages.length < 2 || messages[0].role !== 'system') throw new Error('prompt : message system attendu en tête');
+  for (let i = 1; i < messages.length; i++) {
+    const expected = i % 2 === 1 ? 'user' : 'assistant';
+    if (messages[i].role !== expected) throw new Error(`prompt : alternance rompue au message ${i}`);
+    if (!messages[i].content.trim()) throw new Error(`prompt : message ${i} vide`);
+  }
+  if (messages[messages.length - 1].role !== 'user') throw new Error('prompt : le dernier message doit être user');
+}
+
+module.exports = {
+  buildMessages,
+  assertAlternation,
+  reasonText,
+  bucketText,
+  twinLine,
+  cueLine,
+  shotMessages,
+  peopleInWindow,
+  windowFoldedOf,
+  systemSections,
+  monthYear,
+  BUCKET_TEXT,
+  NO_COMMIT_LINE,
+  DEFAULT_BUDGETS,
+  DROP_ORDER,
+  MIN_SHOTS,
+};

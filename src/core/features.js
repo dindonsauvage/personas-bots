@@ -41,7 +41,7 @@ const FEATURE_PARAMS = Object.freeze({
   dyadRuns: 4,
   heatWindowMs: 5 * 60_000,
   fatigueWindowMs: 10 * 60_000,
-  /** Used while PersonStats has no `fatigue.p90Per10Min` (see the WP2 report). */
+  /** Used when PersonStats has no `fatigue.p90Per10Min`. */
   fatigueRefDefault: 3,
   hourwFloor: -4,
   topicCap: 3,
@@ -61,6 +61,9 @@ const FEATURE_PARAMS = Object.freeze({
  * @property {ActivityView} activity  keyed by `personaId` live (the bot's posts) and by `personId` offline;
  *   it must answer as of `now` (a later timestamp is ignored)
  * @property {PersonStats|null} [personStats]  P's stats (activity.how, affinity; optional fatigue.p90Per10Min)
+ * @property {Record<PersonId, number>|null} [affinityOverrides]  live only: the candidate persona's
+ *   `affinityOverrides` (PersonaConfig, keyed by the author's personId, default 1), which multiply the data
+ *   affinity in `aff` (AMENDMENTS A7.5); absent offline, so the model is fitted on the data affinity alone
  * @property {number} now  UTC ms: tick time live, settle time of the burst offline
  * @property {Lexicon|null} [lexicon]  P's distinctive terms (`topic` is 0 without them)
  * @property {Partial<FeatureParams>} [params]
@@ -231,24 +234,30 @@ function hourWeight(stats, now, prm) {
 }
 
 /**
+ * §8.1 `aff` = log(affinity[P][author] × override[author]). An unknown data affinity counts as the mean (1), so
+ * without an override it gives 0 as before; an override that is absent, invalid or 1 changes nothing.
  * @param {PersonStats|null} stats
  * @param {PersonId|null} authorPersonId
  * @param {PersonId|null} personId
+ * @param {Record<PersonId, number>|null} [overrides]
  */
-function affinity(stats, authorPersonId, personId) {
-  if (!stats?.affinity || !authorPersonId || authorPersonId === personId || !Object.hasOwn(stats.affinity, authorPersonId)) return 0;
-  const v = stats.affinity[authorPersonId];
-  return typeof v === 'number' && v > 0 ? Math.log(v) : 0;
+function affinity(stats, authorPersonId, personId, overrides = null) {
+  if (!authorPersonId || authorPersonId === personId) return 0;
+  const v = stats?.affinity && Object.hasOwn(stats.affinity, authorPersonId) ? stats.affinity[authorPersonId] : undefined;
+  const base = typeof v === 'number' && v > 0 ? v : 1;
+  const o = overrides && Object.hasOwn(overrides, authorPersonId) ? overrides[authorPersonId] : undefined;
+  const mult = typeof o === 'number' && o > 0 && Number.isFinite(o) ? o : 1;
+  return Math.log(base * mult);
 }
 
 /**
- * P's p90 of own turns per 10 min in a channel. Not in the §20 PersonStats schema yet: read from an optional
- * `fatigue.p90Per10Min`, else FEATURE_PARAMS.fatigueRefDefault.
+ * P's p90 of own turns per 10 min in a channel: the optional PersonStats `fatigue.p90Per10Min` (pipeline step 05),
+ * else FEATURE_PARAMS.fatigueRefDefault.
  * @param {PersonStats|null} stats
  * @param {FeatureParams} prm
  */
 function fatigueRef(stats, prm) {
-  const ref = /** @type {any} */ (stats)?.fatigue?.p90Per10Min;
+  const ref = stats?.fatigue?.p90Per10Min;
   return typeof ref === 'number' && ref > 0 ? Math.max(ref, 1) : prm.fatigueRefDefault;
 }
 
@@ -302,7 +311,7 @@ function compute(input) {
   x[6] = lastAny !== null && now - lastAny <= prm.engagedMs ? 1 : 0;
   x[7] = lastHere !== null && now - lastHere <= prm.recentMaxMs ? Math.exp(-(now - lastHere) / prm.recentTauMs) : 0;
   x[8] = ctx.prevKey === selfKey ? 1 : 0;
-  x[9] = affinity(stats, ctx.authorPersonId, personId);
+  x[9] = affinity(stats, ctx.authorPersonId, personId, input.affinityOverrides);
   x[10] = topic;
   x[11] = Math.log1p(ctx.heat);
   x[12] = Math.max(0, recent) / fatigueRef(stats, prm);

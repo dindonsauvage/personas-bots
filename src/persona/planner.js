@@ -1,0 +1,148 @@
+'use strict';
+/**
+ * Planner (SPEC §13.1): the live length cue, sampled from the person's own distributions.
+ *
+ *   bucket  ~ stats.length.byCtx[ctxType], shifted by scales.length (probs × length^(idx−2), renormalized)
+ *   parts   ~ stats.partsByBucket[bucket]
+ *   laugh   ~ Bernoulli(laughs.rate × (banter ? 2 : 1))     informational (idiolect maps laughs)
+ *   gifOk   ~ Bernoulli(rates.gif × (media ? 2 : 1))
+ *   noCommit = scene.realWorld && twin ≠ HERE
+ *   then mode.plannerAdjust(plan, ctx)
+ * Every draw comes from its own fork of the given rng, so adding a draw never shifts the others.
+ */
+const { reasonText } = require('./promptBuilder');
+
+/** @typedef {import('../types').PersonStats} PersonStats */
+/** @typedef {import('../types').Plan} Plan */
+/** @typedef {import('../types').Bucket} Bucket */
+/** @typedef {import('../types').CtxType} CtxType */
+/** @typedef {import('../types').TwinState} TwinState */
+/** @typedef {import('../types').Scene} Scene */
+/** @typedef {import('../types').Addressing} Addressing */
+/** @typedef {import('../types').Mode} Mode */
+/** @typedef {import('../types').ModeContext} ModeContext */
+/** @typedef {import('../types').Rng} Rng */
+
+/** @type {readonly Bucket[]} */
+const BUCKETS = Object.freeze(['XS', 'S', 'M', 'L', 'XL']);
+/** Used when the stats have no usable row for the context. */
+const FALLBACK_BUCKET_PROBS = Object.freeze([0.3, 0.35, 0.25, 0.08, 0.02]);
+const FALLBACK_PARTS_PROBS = Object.freeze([0.7, 0.2, 0.08, 0.02]);
+/** estChars without stats (typical chat lengths per bucket). @type {Readonly<Record<Bucket, number>>} */
+const DEFAULT_EST_CHARS = Object.freeze({ XS: 8, S: 28, M: 70, L: 160, XL: 320 });
+
+/**
+ * Index drawn from non-negative weights (null when none is positive).
+ * @param {readonly number[]} w
+ * @param {number} u
+ */
+function drawIndex(w, u) {
+  const total = w.reduce((s, x) => s + (x > 0 ? x : 0), 0);
+  if (!(total > 0)) return null;
+  let acc = 0;
+  for (let i = 0; i < w.length; i++) {
+    if (!(w[i] > 0)) continue;
+    acc += w[i] / total;
+    if (u < acc) return i;
+  }
+  for (let i = w.length - 1; i >= 0; i--) if (w[i] > 0) return i;
+  return null;
+}
+
+/**
+ * §13.1 shift: P(bucket i) × length^(i − 2), renormalized (length > 1 favours longer replies).
+ * @param {readonly number[]} probs P(XS..XL)
+ * @param {number} length scales.length
+ * @returns {number[]}
+ */
+function shiftBuckets(probs, length) {
+  const l = length > 0 && Number.isFinite(length) ? length : 1;
+  const w = probs.map((p, i) => Math.max(0, p) * l ** (i - 2));
+  const s = w.reduce((a, b) => a + b, 0);
+  return s > 0 ? w.map((x) => x / s) : [...FALLBACK_BUCKET_PROBS];
+}
+
+/** @param {PersonStats|null} stats @param {CtxType} ctxType */
+function bucketProbs(stats, ctxType) {
+  const byCtx = stats?.length?.byCtx ?? /** @type {Record<string, number[]>} */ ({});
+  for (const c of [ctxType, 'statement']) {
+    const row = byCtx[/** @type {CtxType} */ (c)];
+    if (Array.isArray(row) && row.length === 5 && row.some((p) => p > 0)) return row;
+  }
+  return FALLBACK_BUCKET_PROBS;
+}
+
+/**
+ * @typedef {object} PlanInput
+ * @property {CtxType} ctxType
+ * @property {Pick<Scene, 'realWorld'>|null} [scene]
+ * @property {Addressing|null} [addressing]  informational (the director already folded it into ctxType)
+ * @property {Mode|null} [mode]
+ * @property {ModeContext} [modeCtx]
+ * @property {{ length?: number }} [scales]  persona scales
+ * @property {TwinState} [twin]  default AWAY
+ * @property {string|null} [who]  label of the anchor author as the persona sees it (reason text)
+ * @property {string|null} [anchorLabel]  same as `who`, already "le vrai X" for the twin (the director's name)
+ * @property {boolean} [whoIsTwin]  the anchor author is the persona's twin ("le vrai X te parle", §10.5)
+ * @property {string} [firstName]
+ * @property {number|null} [durationMs]  opener: quiet time; late: time since the ping
+ * @property {string} [durationText]  the same, already in French ("2 h"); wins over durationMs
+ * @property {number} [lateMs]  late claims: delay since the ping (kept in the plan)
+ */
+
+/**
+ * @param {PersonStats|null} stats  null (no stats yet): neutral fallback distributions
+ * @param {PlanInput} o
+ * @param {Rng} rng  e.g. rng.fork('plan', claimId)
+ * @returns {Plan}
+ */
+function samplePlan(stats, o, rng) {
+  const ctxType = o.ctxType;
+  const probs = shiftBuckets(bucketProbs(stats, ctxType), o.scales?.length ?? 1);
+  const bucket = BUCKETS[drawIndex(probs, rng.fork('bucket').u()) ?? 1];
+  const partsRow = stats?.partsByBucket?.[bucket];
+  const partsProbs = Array.isArray(partsRow) && partsRow.some((p) => p > 0) ? partsRow : FALLBACK_PARTS_PROBS;
+  const parts = /** @type {1|2|3|4} */ ((drawIndex(partsProbs, rng.fork('parts').u()) ?? 0) + 1);
+  const laughRate = Math.min(1, (stats?.laughs?.rate ?? 0) * (ctxType === 'banter' ? 2 : 1));
+  const gifRate = Math.min(1, (stats?.rates?.gif ?? 0) * (ctxType === 'media' ? 2 : 1));
+  const twin = o.twin ?? 'AWAY';
+  const durationMs = o.durationMs ?? (ctxType === 'late' ? o.lateMs ?? null : null);
+
+  /** @type {Plan} */
+  let plan = {
+    ctxType,
+    bucket,
+    parts,
+    laugh: rng.fork('laugh').u() < laughRate,
+    gifOk: rng.fork('gif').u() < gifRate,
+    reasonText: reasonText(ctxType, {
+      who: o.who ?? o.anchorLabel ?? null, whoIsTwin: o.whoIsTwin, firstName: o.firstName, durationMs, durationText: o.durationText,
+    }),
+    twin,
+    noCommit: Boolean(o.scene?.realWorld) && twin !== 'HERE',
+    estChars: stats?.length?.medianCharsByBucket?.[bucket] ?? DEFAULT_EST_CHARS[bucket],
+  };
+  if (o.lateMs !== undefined) plan.lateMs = o.lateMs;
+  if (o.mode?.plannerAdjust) plan = normalizePlan(o.mode.plannerAdjust({ ...plan }, o.modeCtx ?? {}), plan, stats);
+  return plan;
+}
+
+/**
+ * A mode may change the plan, within the type: unknown buckets and part counts fall back, estChars follows the bucket.
+ * It may not loosen safety (§18 invariants): the twin state is presence's, and `noCommit` can be added, never removed.
+ * @param {Plan} adjusted
+ * @param {Plan} original
+ * @param {PersonStats|null} stats
+ * @returns {Plan}
+ */
+function normalizePlan(adjusted, original, stats) {
+  const bucket = BUCKETS.includes(adjusted.bucket) ? adjusted.bucket : original.bucket;
+  const p = Math.round(Number(adjusted.parts));
+  const parts = /** @type {1|2|3|4} */ (Number.isFinite(p) ? Math.min(4, Math.max(1, p)) : original.parts);
+  const estChars = bucket === original.bucket && Number.isFinite(adjusted.estChars)
+    ? adjusted.estChars
+    : stats?.length?.medianCharsByBucket?.[bucket] ?? DEFAULT_EST_CHARS[bucket];
+  return { ...adjusted, bucket, parts, estChars, twin: original.twin, noCommit: original.noCommit || adjusted.noCommit === true };
+}
+
+module.exports = { samplePlan, shiftBuckets, drawIndex, BUCKETS };

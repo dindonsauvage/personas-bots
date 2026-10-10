@@ -14,7 +14,9 @@
     "hooks": "node scripts/check-public.js --install",
     "check-public": "node scripts/check-public.js",
     "check-config": "node --disable-warning=ExperimentalWarning . --check-config",
+    "dry-boot": "node --disable-warning=ExperimentalWarning . --dry-boot",
     "schemas": "node scripts/emit-schemas.js",
+    "smoke:llm": "node --disable-warning=ExperimentalWarning scripts/smoke-llm.js",
     "pipeline": "node --disable-warning=ExperimentalWarning scripts/pipeline/run.js",
     "data:pack": "node scripts/pack-deploy.js"
   },

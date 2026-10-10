@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "enabled": false,
+  "dryRun": true,
+  "guildId": "<GUILD_ID>",
+  "timeZone": "Europe/Paris",
+  "llm": {
+    "budget": {
+      "dailyUsd": 10
+    },
+    "cache": "rw"
+  }
+}

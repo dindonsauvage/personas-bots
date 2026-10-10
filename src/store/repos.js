@@ -73,6 +73,12 @@ const MIGRATIONS = [
       CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
     `,
   },
+  {
+    version: 2,
+    name: 'summaries.stale (A7.9)',
+    // a deleted message marks the channel's latest summary stale: it is regenerated at the next summary job
+    up: 'ALTER TABLE summaries ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;',
+  },
 ];
 
 /** @param {boolean} b */
@@ -119,8 +125,10 @@ function tombstone(turn) {
  * - **reply anchors fetched outside the ring**: `turns.upsert(turn, { anchorOnly: true })`; refreshes an anchor row but
  *   never overwrites a ring turn, and is excluded from `recent`, `since`, `maxSeq` and `channelIds`.
  * - **delete**: `turns.markDeleted(id, channelId)` = `turns.purge(id)` (or `store.purgeMessage(id, channelId)`, which also drops the facts
- *   derived from it). The stored text and the reply excerpts quoting it are purged at once; the row stays as a
- *   tombstone, and later upserts of that id are ignored, so a late edit cannot bring the text back.
+ *   derived from it and marks the summaries that may contain it stale, A7.9; a TranscriptStore given the whole Store
+ *   uses the latter). The stored text and the reply excerpts quoting
+ *   it are purged at once; the row stays as a text-free tombstone, and later upserts of that id are ignored, so a late
+ *   edit cannot bring the text back (no resurrection).
  * - **flush()**: nothing to do, writes are synchronous.
  */
 class TurnRepo {
@@ -559,6 +567,9 @@ class OutputRepo {
  * @property {number} uptoSeq  last turn seq covered
  * @property {number} ts
  * @property {any} data  the summary call's JSON (§12)
+ * @property {boolean} stale  a message it may cover was deleted (A7.9): the memory package must not inject it, nor
+ *   feed it as the "previous summary" of a new call; it regenerates the latest at the next summary job (a new `add`
+ *   for the channel replaces it) from the newest non-stale summary, or from the stored turns alone
  */
 
 class SummaryRepo {
@@ -569,12 +580,28 @@ class SummaryRepo {
 
   /** @param {Row} r @returns {SummaryRow} */
   static row(r) {
-    return { channelId: r.channel_id, uptoSeq: r.upto_seq, ts: r.ts, data: JSON.parse(r.json) };
+    return { channelId: r.channel_id, uptoSeq: r.upto_seq, ts: r.ts, data: JSON.parse(r.json), stale: r.stale === 1 };
   }
 
   /** @param {{ channelId: string, uptoSeq: number, ts: number, data: unknown }} s */
   add({ channelId, uptoSeq, ts, data }) {
-    this.db.run('INSERT OR REPLACE INTO summaries(channel_id, upto_seq, ts, json) VALUES (?, ?, ?, ?)', channelId, uptoSeq, ts, JSON.stringify(data));
+    this.db.run('INSERT OR REPLACE INTO summaries(channel_id, upto_seq, ts, json, stale) VALUES (?, ?, ?, ?, 0)', channelId, uptoSeq, ts, JSON.stringify(data));
+  }
+
+  /**
+   * A message of the channel was deleted (A7.9): marks stale every summary of the channel that may contain it, i.e.
+   * with uptoSeq ≥ its `seq` (all of them when `seq` is unknown: not stored, anchor-only, or quoted by later replies).
+   * Summaries chain (each summary call also reads the previous one, §12), so not only the latest: the memory job
+   * regenerates from the newest summary that is NOT stale, or from the stored turns alone, never from an older
+   * summary that still carries the deleted text.
+   * @param {string} channelId @param {number|null} [seq]  the deleted turn's seq, null when not stored
+   * @returns {boolean} whether a summary was marked
+   */
+  markStale(channelId, seq = null) {
+    const r = seq !== null && seq > 0
+      ? this.db.run('UPDATE summaries SET stale = 1 WHERE channel_id = ? AND upto_seq >= ?', channelId, seq)
+      : this.db.run('UPDATE summaries SET stale = 1 WHERE channel_id = ?', channelId);
+    return r.changes > 0;
   }
 
   /** @param {string} channelId @returns {SummaryRow|null} */
@@ -666,7 +693,11 @@ class FactRepo {
     ).changes;
   }
 
-  /** `pb forget <personId|all>`. @param {string} subject @returns {number} */
+  /**
+   * `pb forget <personId|all>`. "all" deletes every fact, the bots' own self-claims (origin 'self') included
+   * (AMENDMENTS A7.9); a personId deletes the facts about that person only.
+   * @param {string} subject @returns {number}
+   */
   forget(subject) {
     return subject === 'all'
       ? this.db.run('DELETE FROM facts').changes
@@ -1019,14 +1050,23 @@ class Store {
   }
 
   /**
-   * A Discord message was deleted: purge its text and the reply excerpts quoting it, and drop the facts derived from it.
+   * A Discord message was deleted (§5, C14, A7.9): its row becomes a text-free tombstone, the reply excerpts quoting
+   * it are blanked, the facts derived from it are dropped, and the channel's summaries that may contain it are marked
+   * stale (the latest is regenerated at the next summary job). core/transcript.js's TranscriptStore routes every
+   * `markDeleted` here when it is given this Store, so callers need not call it again (a second call is harmless).
    * @param {string} messageId @param {string|null} [channelId]
    */
   purgeMessage(messageId, channelId = null) {
-    return this.db.tx(() => ({
-      turn: this.turns.markDeleted(messageId, channelId),
-      facts: this.facts.deleteBySource(messageId),
-    }));
+    return this.db.tx(() => {
+      const stored = this.turns.get(messageId);
+      const ch = stored?.turn.channelId ?? channelId;
+      const seq = stored && !stored.anchorOnly ? stored.turn.seq : null;
+      return {
+        turn: this.turns.markDeleted(messageId, channelId),
+        facts: this.facts.deleteBySource(messageId),
+        summaryStale: ch ? this.summaries.markStale(ch, seq) : false,
+      };
+    });
   }
 
   close() {

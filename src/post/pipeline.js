@@ -5,12 +5,16 @@
  * Per candidate (`runCandidate`, up to n = 3):
  *   1 grammar → 2 clean → 3 shape → 4 idiolect (→ mode.postprocess) → 5 repetition → 6 local safety → 7 anticopy
  *   → 8 score
- * Selection (`selectCandidates`): a majority `[rien]` is silence; otherwise the best non-rejected candidate with
+ * Selection (`selectCandidates`): a majority `[rien]` among the VALID candidates is silence (invalid ones —
+ * truncated, empty, unusable reaction — abstain, AMENDMENTS A7.7); otherwise the best non-rejected candidate with
  * S ≥ threshold_P; no survivor → regenerate once (temperature + regenTempBump, cue suffix built from the reject
  * reasons), then silence.
- * On the winner (`finalize`): 9 gifs → 10 emojis → 11 mentions → 12 moderation → 13 typos (flag).
+ * On the winner (`finalize`): 9 gifs → 10 emojis → 11 mentions → 12 moderation → 13 typos (flag). Moderation
+ * reads the plain-name text of the winner as scored (`@Prénom`, `:name:`, `[gif: …]`), not the resolved
+ * `<@id>` / `<:name:id>` content, so the "real person named" rule sees the names (A7.7).
  * `postProcess` chains the three; a moderation block falls back to the next-best candidate (steps 9–12 rerun),
- * then to a regeneration, then to silence. Failure always means silence.
+ * then to a regeneration, then to silence; moderation `unavailable` is silence at once (every other candidate and
+ * the regeneration would be refused too). Failure always means silence.
  *
  * Everything is injected (stats, LMs, rng, safety and moderation functions): no I/O here.
  */
@@ -60,7 +64,8 @@ const STEPS = Object.freeze([
  * @property {Rng} rng
  * @property {string} firstName  the persona's first name (its label in the transcript)
  * @property {(text: string) => SafetyVerdict} checkLocal  §17 local safety, bound to the denylist and personId
- * @property {((text: string) => Promise<SafetyVerdict>)|null} moderate  moderation API on the final text; null = off
+ * @property {((text: string) => Promise<SafetyVerdict>)|null} moderate  moderation API on the winner's plain-name
+ *   text (before emoji and mention resolution); a verdict category 'unavailable' means silence at once; null = off
  * @property {Lexicon|null} [lexicon]
  * @property {CharLm|null} [charLm]  the person's char LM
  * @property {CharLm|null} [serverLm]
@@ -247,8 +252,10 @@ function reactionAvailable(key, ctx) {
 function selectCandidates(cands, ctx) {
   const n = cands.length;
   if (n === 0) return { kind: 'silence', reason: 'no-candidate' };
+  // A7.7: invalid candidates abstain from the [rien] vote
+  const valid = cands.filter((c) => c.kind !== 'invalid').length;
   const silences = cands.filter((c) => c.kind === 'silence').length;
-  if (silences * 2 > n) return { kind: 'silence', reason: 'rien' };
+  if (silences * 2 > valid) return { kind: 'silence', reason: 'rien' };
   const reacts = cands.filter((c) => c.kind === 'react' && c.reaction);
   if (reacts.length * 2 > n) return { kind: 'react', emoji: mostCommon(reacts.map((c) => /** @type {string} */ (c.reaction))) };
 
@@ -335,9 +342,9 @@ async function finalize(best, ctx) {
   step('mentions', lines);
   if (lines.length === 0) return { ok: false, reason: 'empty' };
 
-  // 12. moderation API on the joined final text
+  // 12. moderation API, on the plain-name text (A7.7): names stay names for the "real person named" rule
   if (ctx.moderate) {
-    const verdict = await ctx.moderate(lines.join('\n'));
+    const verdict = await ctx.moderate(best.lines.join('\n'));
     step('moderation', lines);
     if (!verdict.ok) return { ok: false, reason: `moderation:${verdict.category ?? 'flagged'}` };
   }
@@ -382,6 +389,8 @@ async function postProcess(raws, ctx) {
     const f = await finalize(c, ctx);
     if (f.ok) return { kind: 'speak', parts: f.parts, candidateScore: c.S, meta: { ...meta, winner: c.index } };
     meta.blocked.push(f.reason);
+    // moderation outage (A7.7): the other candidates and a regeneration would be refused too — silence now
+    if (f.reason === 'moderation:unavailable') return { kind: 'silence', reason: 'moderation-unavailable', meta };
   }
   if (ctx.isRegen) return { kind: 'silence', reason: 'blocked', meta };
   return { kind: 'regenerate', cueSuffix: '', temperatureBump: ctx.regenTempBump ?? 0.1, meta };

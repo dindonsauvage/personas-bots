@@ -1,0 +1,127 @@
+'use strict';
+/**
+ * Reactions (SPEC §15): emoji reactions from the persons' measured habits, no LLM.
+ *
+ * Evaluated on each settled human burst (on its anchor) and on bot messages (× 0.5), for each persona that is allowed,
+ * `online` or engaged, and not speaking this tick:
+ *   P = perSeen × byClass[cls].lift × (≥ 2 of an emoji of its repertoire already on the message ? pileOnLift : 1)
+ *       × (twin HERE ? 0.3 : 1) × scales.reactions × mode factor
+ *   emoji: pile-on and u < pileSame → that emoji; else drawn from byClass[cls].emojis; skipped if the twin already
+ *   put it on the message.
+ * Limits: 1 per persona per message, ≤ maxBotPerMessage bot reactions per message, ≤ personaPerHour per persona,
+ * never on a message older than maxAgeMin or on the persona's own message (distress is checked by the caller).
+ * Pure: draws come from `rng.fork('react', messageId, personaId)`.
+ */
+const timing = require('./timing');
+
+/** @typedef {import('../types').Turn} Turn */
+/** @typedef {import('../types').PersonaId} PersonaId */
+/** @typedef {import('../types').PersonStats} PersonStats */
+/** @typedef {import('../types').ReactClass} ReactClass */
+/** @typedef {import('../types').TwinState} TwinState */
+/** @typedef {import('../types').Rng} Rng */
+/** @typedef {import('../types').GlobalConfig} GlobalConfig */
+/** @typedef {import('../types').EmojiP} EmojiP */
+
+const MIN_MS = 60_000;
+/** §15: bot messages are reacted to half as often. */
+const BOT_MESSAGE_FACTOR = 0.5;
+/** §15: the twin being HERE makes his bot shy. */
+const TWIN_HERE_FACTOR = 0.3;
+/** §15 "≥ 2 of an emoji" → pile-on. */
+const PILE_MIN = 2;
+
+/**
+ * @typedef {object} ReactionCandidate
+ * @property {PersonaId} id
+ * @property {PersonStats|null} stats  the twin's stats
+ * @property {number} scale  persona scales.reactions
+ * @property {boolean} engaged
+ * @property {TwinState} twin
+ * @property {string[]} twinUserIds  the twin's Discord ids (his own reactions are never duplicated)
+ * @property {string|null} botUserId  this persona's bot account (already reacted?)
+ * @property {boolean} eligible  allowed in the channel, not muted, online or engaged, not speaking this tick
+ * @property {number} usedLastHour  reactions this persona made in the last hour
+ * @property {number} [modeFactor]
+ */
+
+/**
+ * @typedef {object} ReactionDecision
+ * @property {PersonaId} personaId
+ * @property {string} messageId
+ * @property {string} emoji  unicode or ":name:"
+ * @property {number} delayMs
+ */
+
+/**
+ * Draws a key from {key, p} entries (unnormalized).
+ * @param {readonly EmojiP[]} entries @param {number} u
+ * @returns {string|null}
+ */
+function drawEmoji(entries, u) {
+  const valid = entries.filter((e) => e && typeof e.key === 'string' && e.key && Number.isFinite(e.p) && e.p > 0);
+  const total = valid.reduce((s, e) => s + e.p, 0);
+  if (!(total > 0)) return null;
+  let acc = 0;
+  for (const e of valid) {
+    acc += e.p / total;
+    if (u < acc) return e.key;
+  }
+  return valid[valid.length - 1].key;
+}
+
+/**
+ * The persona's emoji repertoire: its general emoji use plus every reaction emoji it uses.
+ * @param {PersonStats|null} stats
+ * @returns {Set<string>}
+ */
+function repertoireOf(stats) {
+  const keys = new Set((stats?.emoji?.repertoire ?? []).map((e) => e.key));
+  for (const cls of Object.values(stats?.reactions?.byClass ?? {})) for (const e of cls?.emojis ?? []) keys.add(e.key);
+  return keys;
+}
+
+/**
+ * SPEC §4 decideReactions(...) → { personaId, messageId, emoji, delayMs }[], sorted by delay.
+ * @param {object} o
+ * @param {Turn} o.turn  the message reacted to
+ * @param {ReactClass} o.reactClass  scene.reactClass of the burst
+ * @param {boolean} o.botMessage  the message is a persona bot's
+ * @param {readonly ReactionCandidate[]} o.personas
+ * @param {Rng} o.rng
+ * @param {GlobalConfig['reactions']} o.cfg
+ * @param {number} o.now
+ * @param {number} [o.botReactors]  persona bots that already reacted to this message
+ * @returns {ReactionDecision[]}
+ */
+function decideReactions({ turn, reactClass, botMessage, personas, rng, cfg, now, botReactors = 0 }) {
+  if (!cfg.enabled || turn.deleted) return [];
+  if (now - turn.ts > cfg.maxAgeMin * MIN_MS) return [];
+  const room = cfg.maxBotPerMessage - botReactors;
+  if (room <= 0) return [];
+  /** @type {ReactionDecision[]} */
+  const out = [];
+  for (const c of [...personas].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    if (!c.eligible || !c.stats?.reactions) continue;
+    if (turn.author.kind === 'persona' && turn.author.personaId === c.id) continue;
+    if (c.botUserId && turn.reactions.some((r) => r.userIds.includes(c.botUserId ?? ''))) continue;
+    if (c.usedLastHour >= cfg.personaPerHour) continue;
+    const st = c.stats.reactions;
+    const cls = st.byClass[reactClass] ?? st.byClass.other;
+    if (!cls) continue;
+    const rep = repertoireOf(c.stats);
+    const pile = turn.reactions.find((r) => r.count >= PILE_MIN && rep.has(r.key)) ?? null;
+    const p = st.perSeen * cls.lift * (pile ? st.pileOnLift : 1) * (c.twin === 'HERE' ? TWIN_HERE_FACTOR : 1)
+      * c.scale * (c.modeFactor ?? 1) * (botMessage ? BOT_MESSAGE_FACTOR : 1);
+    const r = rng.fork('react', turn.id, c.id);
+    if (!(r.u() < Math.min(1, p))) continue;
+    const emoji = pile && r.u() < st.pileSame ? pile.key : drawEmoji(cls.emojis, r.u());
+    if (!emoji) continue;
+    const twinUsed = turn.reactions.some((x) => x.key === emoji && x.userIds.some((u) => c.twinUserIds.includes(u)));
+    if (twinUsed) continue;
+    out.push({ personaId: c.id, messageId: turn.id, emoji, delayMs: Math.round(timing.reactionLatency(r, c.engaged)) });
+  }
+  return out.sort((a, b) => a.delayMs - b.delayMs || (a.personaId < b.personaId ? -1 : 1)).slice(0, room);
+}
+
+module.exports = { decideReactions, drawEmoji, repertoireOf, BOT_MESSAGE_FACTOR, TWIN_HERE_FACTOR };

@@ -355,14 +355,14 @@ test('every normalized turn is a valid §3 Turn; > 300 chars are stored whole', 
 
 test('foldText: lowercase, accents stripped, ≥ 3 repeats → 2, apostrophes and no-break spaces', () => {
   assert.equal(foldText('ÉCOUTE Ça'), 'ecoute ca');
-  assert.equal(foldText('Juliennnn mdrrrrr ???'), 'julienn mdrr ??');
+  assert.equal(foldText('Camilleeee mdrrrrr ???'), 'camillee mdrr ??');
   assert.equal(foldText('t’es où'), "t'es ou");
   assert.equal(foldText(`ok${String.fromCharCode(0x202f)}?`), 'ok ?');
   assert.equal(foldText('aaaAAA'), 'aa');
   for (const s of ['Ça va ?', 'MDRRRR', 'Œuvre', 'naïve']) assert.equal(foldText(foldText(s)), foldText(s));
-  const { folded, cased } = foldPair('PE Éric veNNNNu');
-  assert.equal(folded, 'pe eric vennu');
-  assert.equal(cased, 'PE Eric veNNu');
+  const { folded, cased } = foldPair('JO Éric veNNNNu');
+  assert.equal(folded, 'jo eric vennu');
+  assert.equal(cased, 'JO Eric veNNu');
   assert.equal(folded.length, cased.length);
 });
 

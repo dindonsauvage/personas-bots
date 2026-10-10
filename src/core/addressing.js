@@ -7,8 +7,11 @@
  * also to his bot while the human is AWAY (× 0.2 when the scene is about real life). Offline (pipeline step 03,
  * §7.4 validation) the same code runs with `twinState = () => 'HERE'`, so names resolve to humans only.
  *
- * People.matchNames finds the alias spans; the position rules here decide vocative vs reference (the `vocative`
- * flag of a match is not used) and enforce `m:'case'` aliases ("PE" ≠ "pe"), whatever People does with case.
+ * People.matchNames finds every alias span, `vocativeOnly` ones included (AMENDMENTS A7.3); the filtering is done
+ * here: the position rules decide vocative vs reference (the `vocative` hint of a match is not used), a
+ * `vocativeOnly` alias counts only at a vocative position, names joined by "et" share one position (so "camille et
+ * sam vous venez ?" addresses both, even when "sam" is vocativeOnly), and `m:'case'` aliases are enforced ("JO" ≠
+ * "jo") whatever People does with case.
  * Pure and deterministic.
  */
 const { foldPair, foldText } = require('./normalize');
@@ -38,7 +41,7 @@ const {
  * @property {PersonId} personId
  * @property {number} start  position in foldText(text)
  * @property {number} end
- * @property {boolean} [vocative]  ignored: the position rules below decide
+ * @property {boolean} [vocative]  People's hint, ignored: the position rules below decide
  */
 
 /**
@@ -267,7 +270,7 @@ function sameAlias(slice, alias) {
 
 /**
  * How a matched span relates to the person's aliases: 'case' / 'word' / 'vocativeOnly', or null when the span
- * is only a `m:'case'` alias written in the wrong case ("pe" for "PE"). Spans that match no alias (People may
+ * is only a `m:'case'` alias written in the wrong case ("jo" for "JO"). Spans that match no alias (People may
  * also match first names) count as 'word'.
  * @param {NameMatch} m
  * @param {PeopleLike} people

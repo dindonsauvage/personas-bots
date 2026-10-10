@@ -213,8 +213,44 @@ test('summaries: latest and list per channel', () => {
   s.summaries.add({ channelId: CH, uptoSeq: 30, ts: T0, data: { resume: 'a' } });
   s.summaries.add({ channelId: CH, uptoSeq: 60, ts: T0 + 1, data: { resume: 'b' } });
   s.summaries.add({ channelId: CH, uptoSeq: 60, ts: T0 + 2, data: { resume: 'b2' } });
-  assert.deepEqual(s.summaries.latest(CH), { channelId: CH, uptoSeq: 60, ts: T0 + 2, data: { resume: 'b2' } });
+  assert.deepEqual(s.summaries.latest(CH), { channelId: CH, uptoSeq: 60, ts: T0 + 2, data: { resume: 'b2' }, stale: false });
   assert.deepEqual(s.summaries.list(CH).map((x) => x.uptoSeq), [60, 30]);
+  s.close();
+});
+
+test('summaries (A7.9): a deleted message marks every summary that may contain it stale; a new one clears it', () => {
+  const s = openMemoryStore();
+  assert.equal(s.summaries.markStale(CH, 5), false, 'no summary yet');
+  s.summaries.add({ channelId: CH, uptoSeq: 30, ts: T0, data: { resume: 'a' } });
+  s.summaries.add({ channelId: CH, uptoSeq: 60, ts: T0 + 1, data: { resume: 'b' } });
+  assert.equal(s.summaries.markStale(CH, 61), false, 'a message after the summary is not in it');
+  assert.equal(s.summaries.latest(CH)?.stale, false);
+  // seq 45: only in the latest (uptoSeq 60); the older one (30) stays a clean base for the regeneration
+  assert.equal(s.summaries.markStale(CH, 45), true);
+  assert.deepEqual(s.summaries.list(CH).map((x) => [x.uptoSeq, x.stale]), [[60, true], [30, false]]);
+  // seq 12: in both, since each summary call reads the previous summary (§12) — the older one must not be the base
+  assert.equal(s.summaries.markStale(CH, 12), true);
+  assert.deepEqual(s.summaries.list(CH).map((x) => [x.uptoSeq, x.stale]), [[60, true], [30, true]]);
+  s.summaries.add({ channelId: CH, uptoSeq: 75, ts: T0 + 2, data: { resume: 'c' } });
+  assert.equal(s.summaries.latest(CH)?.stale, false, 'the regenerated summary is fresh');
+  assert.equal(s.summaries.markStale(CH2), false);
+  assert.equal(s.summaries.markStale(CH, null), true, 'unknown seq: every summary of the channel is marked, to be safe');
+  assert.deepEqual(s.summaries.list(CH).map((x) => x.stale), [true, true, true]);
+  s.close();
+});
+
+test('migration v2 adds summaries.stale to an existing v1 file, keeping its rows', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-repos-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'runtime.sqlite');
+  const { openDatabase } = require('../../src/store/db');
+  const { MIGRATIONS } = require('../../src/store/repos');
+  const v1 = openDatabase(file, { migrations: MIGRATIONS.slice(0, 1) });
+  v1.run('INSERT INTO summaries(channel_id, upto_seq, ts, json) VALUES (?, ?, ?, ?)', CH, 10, T0, '{"resume":"v1"}');
+  v1.close();
+  const s = openDb(file);
+  assert.equal(s.db.schemaVersion(), 2);
+  assert.deepEqual(s.summaries.latest(CH), { channelId: CH, uptoSeq: 10, ts: T0, data: { resume: 'v1' }, stale: false });
   s.close();
 });
 
@@ -232,17 +268,31 @@ test('facts: active filters, delete by source message, forget, expiry required',
   assert.equal(s.facts.deleteBySource('102'), 1);
   assert.equal(s.facts.get(a), null);
   assert.equal(s.facts.forget('sam'), 1);
+  // `pb forget all` (A7.9): every fact, the bots' own self-claims included
+  assert.equal(s.facts.active({ now: T0, origin: 'self' }).length, 1);
   assert.equal(s.facts.forget('all'), 2);
+  assert.equal(s.db.get('SELECT count(*) AS n FROM facts')?.n, 0);
   assert.throws(() => s.facts.insert({ ...base, subject: 'x', text: 'y', sourceIds: [], expiresAt: /** @type {any} */ (null) }), /expiresAt requis/);
   s.close();
 });
 
-test('purgeMessage: tombstone + derived facts in one go', () => {
+test('purgeMessage: tombstone + derived facts + stale summary in one go', () => {
   const s = openMemoryStore();
   s.turns.upsert(turn('101', 1));
+  s.turns.upsert(turn('102', 2));
   s.facts.insert({ subject: 'alex', origin: 'chat', category: 'jeux', text: 'x', sourceIds: ['101'], conf: 1, createdAt: T0, expiresAt: T0 + 1e9 });
-  assert.deepEqual(s.purgeMessage('101'), { turn: true, facts: 1 });
-  assert.deepEqual(s.purgeMessage('101'), { turn: true, facts: 0 });
+  assert.deepEqual(s.purgeMessage('101'), { turn: true, facts: 1, summaryStale: false }, 'no summary yet');
+  s.summaries.add({ channelId: CH, uptoSeq: 1, ts: T0, data: {} });
+  assert.deepEqual(s.purgeMessage('102'), { turn: true, facts: 0, summaryStale: false }, 'seq 2 is after the summary');
+  assert.deepEqual(s.purgeMessage('101'), { turn: true, facts: 0, summaryStale: true });
+  assert.equal(s.summaries.latest(CH)?.stale, true);
+  // a message that was never stored: the channel's latest summary is marked, to be safe
+  s.summaries.add({ channelId: CH, uptoSeq: 2, ts: T0, data: {} });
+  assert.deepEqual(s.purgeMessage('999', CH), { turn: false, facts: 0, summaryStale: true });
+  assert.deepEqual(s.purgeMessage('998'), { turn: false, facts: 0, summaryStale: false }, 'unknown channel');
+  // the tombstone is never resurrected by a late upsert
+  assert.equal(s.turns.upsert(turn('101', 1, { text: 'revenu', textRaw: 'revenu' })), false);
+  assert.equal(s.turns.get('101')?.turn.text, '');
   s.close();
 });
 

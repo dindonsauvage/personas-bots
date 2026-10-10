@@ -659,6 +659,19 @@
             "minimum": 0
           }
         },
+        "fatigue": {
+          "type": "object",
+          "properties": {
+            "p90Per10Min": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": [
+            "p90Per10Min"
+          ],
+          "additionalProperties": false
+        },
         "initiative": {
           "type": "object",
           "properties": {

@@ -313,6 +313,69 @@ test('window: a very long message costs at most what render() shows of it (300 c
   assert.equal(text.split('\n').length, 7);
 });
 
+test('with the real store: a delete leaves a tombstone nothing resurrects; seq is restored from maxSeq after retention (A7.9, A7.10)', async () => {
+  const { openMemoryStore } = require('../../src/store/db');
+  const { runRetention } = require('../../src/store/retention');
+  const store = openMemoryStore();
+  const t0 = paris(21, 0);
+  const DAY = 86_400_000;
+  const allText = () => JSON.stringify(store.db.all('SELECT json FROM turns'));
+
+  const first = new TranscriptStore({ store, now: () => t0 + 60_000 }).get(IDS.spam);
+  first.upsert(turn({ id: '800000000000000101', ts: t0, text: 'secret', textRaw: 'secret' }));
+  first.upsert(turn({ id: '800000000000000102', ts: t0 + 1000, text: 'lol', replyTo: { id: '800000000000000101', authorId: IDS.alex, excerpt: 'secret' } }));
+  first.markDeleted('800000000000000101');
+  const row = store.turns.get('800000000000000101');
+  assert.deepEqual([row?.turn.deleted, row?.turn.seq, row?.turn.text], [true, 1, ''], 'a text-free tombstone, seq kept');
+  assert.equal(allText().includes('secret'), false);
+
+  // after a restart: a late edit, a re-fetch or a direct write cannot bring the text back
+  const store2 = new TranscriptStore({ store, now: () => t0 + 120_000 });
+  const second = store2.get(IDS.spam);
+  assert.deepEqual(second.turns().map((t) => t.id), ['800000000000000102']);
+  assert.equal(second.version, 2);
+  second.upsert(turn({ id: '800000000000000101', ts: t0, text: 'secret revenu', textRaw: 'secret revenu', editedTs: t0 + 5000 }), { update: true });
+  await store2.bootstrap(IDS.spam, [turn({ id: '800000000000000101', ts: t0, text: 'secret revenu', textRaw: 'secret revenu' })]);
+  assert.equal(store.turns.upsert(turn({ id: '800000000000000101', seq: 1, ts: t0, text: 'secret revenu', textRaw: 'secret revenu' })), false);
+  assert.equal(allText().includes('revenu'), false);
+
+  // retention empties the quiet channel; the next load continues after the old seqs (never back to 1)
+  runRetention(store, t0 + 40 * DAY);
+  assert.equal(store.turns.recent(IDS.spam).length, 0);
+  const third = new TranscriptStore({ store, now: () => t0 + 40 * DAY }).get(IDS.spam);
+  assert.equal(third.version, 2);
+  assert.equal(third.upsert(turn({ id: '800000000000000200', ts: t0 + 40 * DAY })).turn.seq, 3);
+  store.close();
+});
+
+test('with the whole Store, markDeleted also drops the derived facts and marks the summaries stale (A7.9)', () => {
+  const { openMemoryStore } = require('../../src/store/db');
+  const store = openMemoryStore();
+  const t0 = paris(21, 0);
+  const DAY_MS = 86_400_000;
+  const tr = new TranscriptStore({ store, now: () => t0 + 60_000 }).get(IDS.spam);
+  tr.upsert(turn({ id: '800000000000000301', ts: t0, text: 'je joue à un jeu', textRaw: 'je joue à un jeu' }));
+  tr.upsert(turn({ id: '800000000000000302', ts: t0 + 1000, text: 'ok' }));
+  const fact = { subject: 'alex', origin: 'chat', category: 'jeux', conf: 0.7, createdAt: t0, expiresAt: t0 + DAY_MS };
+  const derived = store.facts.insert({ ...fact, text: 'joue à un jeu', sourceIds: ['800000000000000301'] });
+  const other = store.facts.insert({ ...fact, text: 'dit ok', sourceIds: ['800000000000000302'] });
+  store.summaries.add({ channelId: IDS.spam, uptoSeq: 2, ts: t0 + 2000, data: { resume: 'parle de jeux' } });
+
+  tr.markDeleted('800000000000000301');
+  assert.equal(store.turns.get('800000000000000301')?.turn.text, '');
+  assert.equal(store.facts.get(derived), null, 'the fact derived from the deleted message is gone');
+  assert.notEqual(store.facts.get(other), null);
+  assert.equal(store.summaries.latest(IDS.spam)?.stale, true);
+
+  // a repo-only store (tests, sim fakes) keeps the plain turns purge
+  const repo = memoryRepo();
+  const plain = new TranscriptStore({ store: { turns: repo } }).get(IDS.spam);
+  plain.upsert(turn({ id: 'x' }));
+  plain.markDeleted('x');
+  assert.equal(repo.rows.has('x'), false);
+  store.close();
+});
+
 test('compareIds orders snowflakes numerically', () => {
   assert.ok(compareIds('99', '100') < 0);
   assert.ok(compareIds('800000000000000012', '800000000000000011') > 0);

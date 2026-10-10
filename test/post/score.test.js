@@ -77,9 +77,24 @@ test('featLL prefers the person’s measured features', () => {
   const typical = Sc.featLL(['jsp ce que tu racontes mdr'], stats, plan);
   const atypical = Sc.featLL(['Je ne sais pas du tout ce que tu racontes. 😂😂😂', 'Vraiment.', 'Bref.'], stats, plan);
   assert.ok(typical > atypical + 3, `typical ${typical} atypical ${atypical}`);
-  assert.equal(Sc.featLL(['[gif: chat]'], stats, plan), 0);
   // without a plan the bucket probability comes from the word quantiles
   assert.ok(Number.isFinite(Sc.featLL(['ouais'], stats, null)));
+});
+
+test('A7.7: a GIF-only candidate scores log(max(rates.gif, 0.005)), except in a media or banter context', () => {
+  const { stats } = fixtures();
+  const gif = ['[gif: chat]'];
+  assert.equal(stats.rates.gif, 0.02);
+  assert.equal(Sc.featLL(gif, stats, makePlan({ ctxType: 'statement' })), Math.log(0.02));
+  assert.equal(Sc.featLL(gif, stats, makePlan({ ctxType: 'question_to_me' })), Math.log(0.02));
+  assert.equal(Sc.featLL(gif, stats, null), Math.log(0.02));
+  assert.equal(Sc.featLL(gif, stats, makePlan({ ctxType: 'media' })), 0);
+  assert.equal(Sc.featLL(gif, stats, makePlan({ ctxType: 'banter' })), 0);
+  assert.equal(Sc.featLL(gif, { ...stats, rates: { ...stats.rates, gif: 0 } }, makePlan()), Math.log(Sc.GIF_RATE_FLOOR));
+  // the GIF-only S is no longer a free +0.3 (planFit only) that beats any text answer to a direct question
+  const only = Sc.scoreBreakdown({ lines: gif }, { stats, plan: makePlan({ ctxType: 'question_to_me' }) });
+  assert.ok(Math.abs(only.S - (Sc.WEIGHTS.featLL * Math.log(0.02) + Sc.WEIGHTS.planFit * 0.5)) < 1e-12, String(only.S));
+  assert.ok(only.S < 0);
 });
 
 test('quantile CDF and bucket probabilities', () => {

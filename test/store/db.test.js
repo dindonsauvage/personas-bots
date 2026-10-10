@@ -142,7 +142,7 @@ test('openDb: runtime schema migrated, logs the file name only (never the folder
     assert.ok(tables.includes(name), name);
   }
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /base runtime ouverte file=runtime\.sqlite schema=1/);
+  assert.match(lines[0], new RegExp(`base runtime ouverte file=runtime\\.sqlite schema=${MIGRATIONS[MIGRATIONS.length - 1].version} `));
   assert.ok(!lines[0].includes(dir));
   store.close();
 });

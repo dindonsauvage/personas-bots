@@ -102,6 +102,12 @@ test('threadPolicy: self (own name), parent (parent name, unknown parent denied)
   assert.deepEqual([either.isAllowed('p', spamThread), either.isAllowed('p', generalThread)], [true, true]);
   assert.equal(parent.isAllowed('p', { name: 'spam du jour', isThread: true }), false);
   assert.equal(either.isAllowed('p', { name: 'spam du jour', isThread: true }), true);
+  // A7.4 "either": ignore wins per name — an explicitly ignored thread name does not veto an allowed parent, and
+  // neither name passes when both are ignored
+  const personaIgnore = createChannelPolicy({ global: { ...global, threadPolicy: 'either' }, personas: [{ id: 'p', ignoreChannels: ['secret'] }] });
+  assert.equal(personaIgnore.isAllowed('p', { name: 'spam-secret', isThread: true, parentName: 'spam-de-bots' }), true);
+  assert.equal(personaIgnore.isAllowed('p', { name: 'spam-secret', isThread: true, parentName: 'spam-secret-bis' }), false);
+  assert.equal(personaIgnore.initiativeAllowed('p', { name: 'spam-secret', isThread: true, parentName: 'spam-de-bots' }), true);
   // a channel that is not a thread is judged by its own name under every policy
   for (const pol of [self, parent, either]) assert.equal(pol.isAllowed('p', { name: 'spam', parentName: 'général' }), true);
   assert.deepEqual(namesFor({ name: null }, 'self'), ['']);

@@ -288,6 +288,85 @@ test('queue: rps spaces call starts; concurrency caps calls in flight', async ()
   assert.equal(maxInFlight, 2);
 });
 
+test('A1-bis: a route rps spaces that route at min(route, global); other routes are not held back by it', async () => {
+  /** @type {[string, number][]} */
+  const starts = [];
+  const routes = {
+    cheap: { provider: 'mistral', model: 'mistral-small-latest', rps: 0.4 },
+    reply: { provider: 'mistral', model: 'mistral-large-2512', rps: 10 },
+  };
+  const { client, clock } = makeClient({
+    llm: { rps: 2, concurrency: 5, routes },
+    stub: {
+      responder: async (/** @type {any} */ req) => {
+        starts.push([req.messages[0].content, clock.now() - T0]);
+        return 'ok';
+      },
+    },
+  });
+  const calls = [
+    ...['c1', 'c2', 'c3'].map((t) => client.chat(chatOpts({ route: 'cheap', messages: userMsg(t) }))),
+    ...['r1', 'r2'].map((t) => client.chat(chatOpts({ route: 'reply', messages: userMsg(t) }))),
+  ];
+  await drive(clock, Promise.all(calls));
+  // cheap: one start per 2500 ms (its 0.4 rps); reply: route rps 10 is above the global 2, so 500 ms apart;
+  // the reply calls take the global slots the cheap lane leaves free
+  assert.deepEqual(starts, [['c1', 0], ['r1', 500], ['r2', 1000], ['c2', 2500], ['c3', 5000]]);
+});
+
+test('A1-bis: replyAddressed null shares the reply lane; a disabled (null) route is a config error', async () => {
+  /** @type {number[]} */
+  const starts = [];
+  const { client, clock } = makeClient({
+    llm: { rps: 1000, routes: { reply: { provider: 'mistral', model: 'mistral-large-2512', rps: 1 }, vision: null } },
+    stub: { responder: async () => { starts.push(clock.now() - T0); return 'ok'; } },
+  });
+  await drive(clock, Promise.all([
+    client.chat(chatOpts({ route: 'reply' })),
+    client.chat(chatOpts({ route: 'replyAddressed', priority: 0 })),
+  ]));
+  assert.deepEqual(starts, [0, 1000]);
+  await assert.rejects(client.chat(chatOpts({ route: 'vision' })), (e) => e instanceof LlmError && e.kind === 'config' && /désactivée/.test(e.message));
+});
+
+test('A1-bis defaults: reply falls back to ministral-14b, cheap to ministral-8b (zero-quota 429 or tier 403)', async () => {
+  const ZERO = { error: { status: 429, type: 'rate_limited', code: '1300', limitReqMinute: 0 } };
+  const { GlobalConfigSchema } = require('../../src/data/schemas');
+  const { VirtualClock: VC } = require('../../src/core/clock');
+  const { createStubProvider } = require('../../src/llm/providers/stub');
+  const clock = new VC(T0);
+  const stub = createStubProvider({ name: 'mistral', clock, script: [TIER, 'repli', ZERO, 'repli 8b'] });
+  const client = new LlmClient({ cfg: GlobalConfigSchema.parse({ version: 2 }).llm, clock, providers: { mistral: stub }, cache: null });
+  const r = await drive(clock, client.chat(chatOpts({ route: 'reply' })));
+  assert.deepEqual([r.model, r.fallback], ['ministral-14b-latest', true]);
+  const c = await drive(clock, client.chat(chatOpts({ route: 'cheap' })));
+  assert.deepEqual([c.model, c.fallback], ['ministral-8b-latest', true]);
+  assert.deepEqual(stub.calls.map((x) => x.model), ['mistral-large-2512', 'ministral-14b-latest', 'ministral-14b-latest', 'ministral-8b-latest']);
+});
+
+test('A1-bis lanes: a call held back by its lane can be aborted; the lane slot it never used stays free', async () => {
+  const { PriorityLimiter } = require('../../src/llm/queue');
+  const clock = new VirtualClock(T0);
+  const q = new PriorityLimiter({ concurrency: 3, rps: 1000, clock, lanes: { slow: 0.5 } });
+  /** @type {[string, number][]} */
+  const starts = [];
+  /** @param {string} name @param {AbortSignal} [signal] */
+  const go = (name, signal) => q.acquire(1, signal, 'slow').then((release) => { starts.push([name, clock.now() - T0]); release(); });
+  const a = go('a');
+  const ac = new AbortController();
+  const b = go('b', ac.signal);
+  await clock.advanceBy(500);
+  ac.abort();
+  await assert.rejects(b, { kind: 'aborted' });
+  const c = go('c');
+  await clock.advanceBy(1500);
+  await Promise.all([a, c]);
+  // c takes the 2 s slot that b left; nothing else waits or stays armed
+  assert.deepEqual(starts, [['a', 0], ['c', 2000]]);
+  assert.deepEqual(q.stats(), { active: 0, waiting: 0, byPriority: [0, 0, 0, 0, 0] });
+  assert.equal(clock.pending(), 0);
+});
+
 test('abort: a queued call is withdrawn and never reaches the provider', async () => {
   const { client, clock, stub, usage } = makeClient({ llm: { concurrency: 1 }, stub: { latencyMs: 1000 } });
   const ac = new AbortController();

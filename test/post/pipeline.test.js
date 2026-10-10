@@ -172,6 +172,18 @@ test('a majority [rien] is silence; a minority is ignored', async () => {
   assert.equal(empty.kind === 'silence' && empty.reason, 'no-candidate');
 });
 
+test('A7.7: the [rien] majority is over valid candidates only (invalid ones abstain)', async () => {
+  // 1 [rien] + 2 invalid (cut off, empty): the only valid vote is [rien] → silence, not a paid regeneration
+  const cut = { text: 'et puis le truc qui', finish: 'length' };
+  const r = await P.postProcess(['[rien]', cut, '   '], flatCtx());
+  assert.equal(r.kind === 'silence' && r.reason, 'rien');
+  assert.deepEqual(r.meta.candidates.map((c) => c.kind), ['silence', 'invalid', 'invalid']);
+  // 1 [rien] + 1 speaker + 1 invalid: no majority (1 of 2 valid) → the speaker speaks
+  assert.equal((await P.postProcess(['[rien]', 'ouais grave', cut], flatCtx())).kind, 'speak');
+  // all invalid: no vote at all → regenerate
+  assert.equal((await P.postProcess([cut, '   '], flatCtx())).kind, 'regenerate');
+});
+
 test('a majority of reactions reacts; a lone reaction is the fallback when no text survives', async () => {
   const r = await P.postProcess(['[réaction 💀]', '[réaction 💀]', 'ouais'], flatCtx());
   assert.equal(r.kind === 'react' && r.emoji, '💀');
@@ -239,6 +251,29 @@ test('moderation block → next-best candidate (steps 9–12 rerun), then regene
   assert.equal(all.kind, 'regenerate');
   const last = await P.postProcess(['zinzin non'], flatCtx({ moderate, isRegen: true }));
   assert.equal(last.kind === 'silence' && last.reason, 'blocked');
+});
+
+test('A7.7: moderation unavailable → silence at once (no next candidate, no regeneration)', async () => {
+  /** @type {string[]} */
+  const seen = [];
+  const moderate = async (/** @type {string} */ text) => { seen.push(text); return { ok: false, category: 'unavailable' }; };
+  const r = await P.postProcess(['ouais grave', 'franchement je sais pas quoi te dire'], flatCtx({ moderate }));
+  assert.equal(r.kind === 'silence' && r.reason, 'moderation-unavailable');
+  assert.deepEqual(r.meta.blocked, ['moderation:unavailable']);
+  assert.equal(seen.length, 1, 'the next-best candidate is not tried');
+});
+
+test('A7.7: output moderation reads the plain-name text, before mention and emoji resolution', async () => {
+  /** @type {string[]} */
+  const moderated = [];
+  const guildEmojis = new Map([['pepe_triste', { id: '900000000000000501', animated: false }]]);
+  const ctx = flatCtx({
+    plan: makePlan({ parts: 2 }), guildEmojis, mentions: mentionCtx(),
+    moderate: async (text) => { moderated.push(text); return { ok: true }; },
+  });
+  const r = await P.postProcess(['bof :pepe_triste:\n@Alex t’es où'], ctx);
+  assert.deepEqual(speakParts(r).map((p) => p.text), ['bof <:pepe_triste:900000000000000501>', `<@${IDS.alex}> t'es où`]);
+  assert.deepEqual(moderated, ["bof :pepe_triste:\n@Alex t'es où"]);
 });
 
 // ───────────────────────────── on the winner ─────────────────────────────

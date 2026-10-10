@@ -27,13 +27,13 @@ const MIN = 60_000;
 const U = Object.freeze({
   camille: '100000000000000011',
   alex: '100000000000000012',
-  pierrel: '100000000000000013',
+  jeanol: '100000000000000013',
   sam: '100000000000000014',
   noemie: '100000000000000015',
   lea: '100000000000000016',
   cambot: '100000000000000111',
   alexbot: '100000000000000112',
-  pebot: '100000000000000113',
+  jobot: '100000000000000113',
   extbot: '100000000000000201',
   stranger: '100000000000000999',
 });
@@ -46,8 +46,8 @@ function makePeopleFile() {
       { personId: 'camille', firstName: 'Camille', pronoun: 'elle', userIds: [U.camille],
         aliases: [{ a: 'camille', m: 'word' }, { a: 'cam', m: 'word' }], personaId: 'cambot' },
       { personId: 'alex', firstName: 'Alex', pronoun: 'il', userIds: [U.alex], aliases: [{ a: 'alex', m: 'word' }], personaId: 'alexbot' },
-      { personId: 'pierrel', firstName: 'Pierre-Élie', pronoun: 'il', userIds: [U.pierrel],
-        aliases: [{ a: 'pierre-élie', m: 'word' }, { a: 'PE', m: 'case' }], personaId: 'pebot' },
+      { personId: 'jeanol', firstName: 'Jean-Olivier', pronoun: 'il', userIds: [U.jeanol],
+        aliases: [{ a: 'jean-olivier', m: 'word' }, { a: 'JO', m: 'case' }], personaId: 'jobot' },
       { personId: 'sam', firstName: 'Sam', pronoun: 'il', userIds: [U.sam], aliases: [{ a: 'sam', m: 'vocativeOnly' }], personaId: null },
       { personId: 'noemie', firstName: 'Noémie', pronoun: 'elle', userIds: [U.noemie], aliases: [{ a: 'noémie', m: 'word' }], personaId: null },
       { personId: 'lea', firstName: 'Léa', pronoun: 'elle', userIds: [U.lea], aliases: [{ a: 'léa', m: 'word' }], personaId: null },
@@ -62,7 +62,7 @@ function makePersonas() {
   return [
     { id: 'cambot', personId: 'camille', botAliases: ['faux camille'], discord: { botUserId: U.cambot } },
     { id: 'alexbot', personId: 'alex', botAliases: [], discord: { botUserId: U.alexbot } },
-    { id: 'pebot', personId: 'pierrel', botAliases: [], discord: { botUserId: U.pebot } },
+    { id: 'jobot', personId: 'jeanol', botAliases: [], discord: { botUserId: U.jobot } },
   ];
 }
 
@@ -167,14 +167,14 @@ class FakePeople {
 const AUTHORS = Object.freeze(/** @type {const} */ ({
   camille: { id: U.camille, kind: 'human', personId: 'camille', personaId: null },
   alex: { id: U.alex, kind: 'human', personId: 'alex', personaId: null },
-  pierrel: { id: U.pierrel, kind: 'human', personId: 'pierrel', personaId: null },
+  jeanol: { id: U.jeanol, kind: 'human', personId: 'jeanol', personaId: null },
   sam: { id: U.sam, kind: 'human', personId: 'sam', personaId: null },
   noemie: { id: U.noemie, kind: 'human', personId: 'noemie', personaId: null },
   lea: { id: U.lea, kind: 'human', personId: 'lea', personaId: null },
   stranger: { id: U.stranger, kind: 'human', personId: null, personaId: null },
   cambot: { id: U.cambot, kind: 'persona', personId: 'camille', personaId: 'cambot' },
   alexbot: { id: U.alexbot, kind: 'persona', personId: 'alex', personaId: 'alexbot' },
-  pebot: { id: U.pebot, kind: 'persona', personId: 'pierrel', personaId: 'pebot' },
+  jobot: { id: U.jobot, kind: 'persona', personId: 'jeanol', personaId: 'jobot' },
   extbot: { id: U.extbot, kind: 'extbot', personId: null, personaId: null },
 }));
 

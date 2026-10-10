@@ -84,10 +84,10 @@ test('migrateV1Persona: an alias shared by two persons is ambiguous and never pi
 test('migrateV1Persona without people.json: no personId, affinities dropped; ids become env names', () => {
   /** @type {string[]} */
   const notes = [];
-  const p = M.migrateV1Persona({ aiFrequence: null, affinities: { alex: 2 } }, null, { id: 'polish-coww', notes });
+  const p = M.migrateV1Persona({ aiFrequence: null, affinities: { alex: 2 } }, null, { id: 'autre-bot', notes });
   assert.equal(p.personId, null);
   assert.deepEqual(p.affinityOverrides, {});
-  assert.equal(p.discord.tokenEnv, 'DISCORD_TOKEN_POLISH_COWW');
+  assert.equal(p.discord.tokenEnv, 'DISCORD_TOKEN_AUTRE_BOT');
   assert.equal(p.discord.token, null);
   assert.equal(p.scales.speak, 1);
   assert.ok(notes.includes('affinities : 1 non migrées (people.json absent)'));
@@ -106,5 +106,5 @@ test('helpers', () => {
   assert.equal(M.isV2({ version: 1 }), false);
   assert.equal(M.isV2(null), false);
   assert.equal(M.foldKey('  Élodie '), 'elodie');
-  assert.equal(M.tokenEnvFor('roj0jo'), 'DISCORD_TOKEN_ROJ0JO');
+  assert.equal(M.tokenEnvFor('ex3mple'), 'DISCORD_TOKEN_EX3MPLE');
 });

@@ -127,12 +127,19 @@ test('matchNames: vocative positions (§7.1) and vocativeOnly aliases', () => {
   assert.deepEqual(names(p, 'tu viens sam ?'), ['sam@9-12:voc']);
   assert.deepEqual(names(p, 'eh sam tu viens'), ['sam@3-6:voc']);
   assert.deepEqual(names(p, 'bien joué sam mdr'), ['sam@10-13:voc']);
-  assert.deepEqual(names(p, "j'ai vu sam hier"), []);
+  // A7.3: a vocativeOnly alias outside a vocative position is returned too (flag false); addressing filters it
+  assert.deepEqual(names(p, "j'ai vu sam hier"), ['sam@8-11']);
   assert.deepEqual(names(p, "c'est nul. sam t'en penses quoi"), ['sam@11-14:voc']);
   assert.deepEqual(names(p, "j'ai vu alex hier"), ['alex@8-12']);
   assert.deepEqual(names(p, 'alex a dit que non'), ['alex@0-4:voc:3p']);
   assert.deepEqual(names(p, "j'ai vu alex. il dort"), ['alex@8-12']);
   assert.deepEqual(names(p, "j'ai vu alex, il dort"), ['alex@8-12:voc:3p']);
+});
+
+test('matchNames returns every match with its alias mode, so addressing can apply the shared-vocative rule (A7.3)', () => {
+  const p = makePeople();
+  const all = p.matchNames('camille et sam vous venez ?');
+  assert.deepEqual(all.map((m) => [m.personId, m.vocative, m.m]), [['camille', true, 'word'], ['sam', false, 'vocativeOnly']]);
 });
 
 test('names inside a bot alias are not the human; bot aliases include implicit forms', () => {

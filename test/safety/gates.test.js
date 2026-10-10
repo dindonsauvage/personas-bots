@@ -89,3 +89,12 @@ test('factAllowed drops private topics even in an allowed category', () => {
   ];
   for (const [category, text] of dropped) assert.equal(factAllowed({ category, text }), false, `${category} | ${text}`);
 });
+
+test('factAllowed also checks the private-term lists: global and every person\'s (A7.6)', () => {
+  const denylist = { version: /** @type {const} */ (1), global: ['projet secret'], byPerson: { camille: ['surnom privé'], alex: [] } };
+  assert.equal(factAllowed({ category: 'jeux', text: 'appelle Sam par son surnom privé' }, { denylist }), false);
+  assert.equal(factAllowed({ category: 'plans', text: 'bosse sur le projet secret' }, { denylist }), false);
+  assert.equal(factAllowed({ category: 'jeux', text: 'joue beaucoup à Valorant' }, { denylist }), true);
+  // without the denylist, only the generic rules apply
+  assert.equal(factAllowed({ category: 'jeux', text: 'appelle Sam par son surnom privé' }), true);
+});

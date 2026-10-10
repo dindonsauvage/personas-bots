@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "note": "Exemple synthétique. Identités confirmées par un humain (H2) : le pipeline (étape 02) génère identity/people.json à partir de ce fichier et des alias minés dans le corpus.",
+  "persons": [
+    {
+      "personId": "camille",
+      "firstName": "Camille",
+      "pronoun": "elle",
+      "userIds": ["<USER_ID_CAMILLE>"],
+      "personaId": "exemple",
+      "aliases": [{ "a": "cam", "m": "word" }],
+      "rejectAliases": ["ca"]
+    },
+    {
+      "personId": "alex",
+      "firstName": "AX",
+      "pronoun": "il",
+      "userIds": ["<USER_ID_ALEX>"],
+      "personaId": null,
+      "aliases": [{ "a": "AX", "m": "case" }],
+      "note": "sans bot : reste un humain (étiquettes, adressage, relations)"
+    }
+  ],
+  "deletedUserIds": ["<DELETED_USER_PLACEHOLDER_ID>"],
+  "legacyPersonaBotIds": ["<OLD_BOT_ACCOUNT_ID>"],
+  "thirdPartyBotIds": []
+}

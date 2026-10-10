@@ -39,5 +39,12 @@
   "standalone": [
     "/\\bje sais ou\\s+(?:tu|t')\\s*(?:habites|vis|dors|bosses|travailles|creches)\\b/",
     "/\\bje connais\\s+(?:ton|ta)\\s+(?:adresse|rue)\\b/"
+  ],
+  "rapeNote": "Menace de viol (AMENDMENTS A7.6) : toujours Tier A, sans ancrage ni arme, et aucun contexte de jeu ne l'excuse. Vise l'interlocuteur (te, t', vous, « jte ») ou ses proches (ta mère, ta sœur…) ; « on s'est fait violer », « il m'a violé en 1v1 », « tu te fais violer » (passif, pas une menace de l'auteur) ne sont pas visés.",
+  "rape": [
+    "/\\b(?:j'?\\s*)?(?:te|t'|vous)\\s*(?:faire\\s+)?viol(?:er|e|es|ent|era|eras|erai|erais|erait|erons|erez|eront|ez|ons)\\b(?!\\s+(?:(?:les|la|le|l'|ma|ta|sa|vos|nos|leur|des|un|une)\\s*)?(?:regles?|reglements?|lois?|droits?|cgu|tos|conditions?|vie privee|secrets?|accords?|contrats?|principes?|consignes?|espace aerien))/",
+    "/\\bviol(?:er|e|era|erai|erais|erait|erons|erez|eront|ez|ons)\\s+(?:ta|ton|tes|votre|vos)\\s+(?:mere|daronne|soeur|soeurs|copine|meuf|femme|fille|filles|cousine|famille|petite|reum|grand mere)\\b/",
+    "/\\b(?:i'?ll|i will|i'?m gonna|im gonna|i am going to|gonna|going to|will)\\s+rape\\b/",
+    "/\\brap(?:e|ing)\\s+(?:you|u|ya|your)\\b/"
   ]
 }

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { clean } = require('../../src/post/clean');
 
 /** @param {string[]} lines @param {Set<string>} [flags] */
-const run = (lines, flags) => clean(lines, { firstName: 'Camille', labels: ['Alex', 'Sam', 'PE'], flags });
+const run = (lines, flags) => clean(lines, { firstName: 'Camille', labels: ['Alex', 'Sam', 'Jo'], flags });
 
 test('strips the persona’s own label and a leading [HH:MM] (CI scenario 16)', () => {
   const flags = new Set();
@@ -20,7 +20,7 @@ test('cuts at the first line written as another participant', () => {
   const flags = new Set();
   assert.deepEqual(run(['ouais', 'Alex : non', 'mdr'], flags), ['ouais']);
   assert.ok(flags.has('cut'));
-  assert.deepEqual(run(['ok', 'PE ↪ Alex « truc » : bof']), ['ok']);
+  assert.deepEqual(run(['ok', 'Jo ↪ Alex « truc » : bof']), ['ok']);
   assert.deepEqual(run(['ok', 'Kim (bot) : salut']), ['ok']);
   assert.deepEqual(run(['ok', '[21:43] Zoé : salut']), ['ok']);
   assert.deepEqual(run(['ok', 'Camille (le vrai) : je suis là']), ['ok']);

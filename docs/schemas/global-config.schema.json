@@ -202,7 +202,8 @@
                   "default": {
                     "provider": "mistral",
                     "model": "mistral-large-2512",
-                    "fallbackModel": "mistral-small-latest"
+                    "fallbackModel": "ministral-14b-latest",
+                    "rps": 0.4
                   },
                   "type": "object",
                   "properties": {
@@ -220,6 +221,18 @@
                         {
                           "type": "string",
                           "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "rps": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
                         },
                         {
                           "type": "null"
@@ -258,6 +271,18 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "rps": {
+                          "default": null,
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "exclusiveMinimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
@@ -274,8 +299,9 @@
                 "cheap": {
                   "default": {
                     "provider": "mistral",
-                    "model": "mistral-small-latest",
-                    "fallbackModel": null
+                    "model": "ministral-14b-latest",
+                    "fallbackModel": "ministral-8b-latest",
+                    "rps": 0.4
                   },
                   "type": "object",
                   "properties": {
@@ -293,6 +319,18 @@
                         {
                           "type": "string",
                           "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "rps": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
                         },
                         {
                           "type": "null"
@@ -310,7 +348,8 @@
                   "default": {
                     "provider": "mistral",
                     "model": "mistral-embed",
-                    "fallbackModel": null
+                    "fallbackModel": null,
+                    "rps": 0.9
                   },
                   "type": "object",
                   "properties": {
@@ -328,6 +367,18 @@
                         {
                           "type": "string",
                           "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "rps": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
                         },
                         {
                           "type": "null"
@@ -345,7 +396,8 @@
                   "default": {
                     "provider": "mistral",
                     "model": "mistral-moderation-2603",
-                    "fallbackModel": null
+                    "fallbackModel": null,
+                    "rps": 1.5
                   },
                   "type": "object",
                   "properties": {
@@ -363,6 +415,18 @@
                         {
                           "type": "string",
                           "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "rps": {
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
                         },
                         {
                           "type": "null"
@@ -377,10 +441,61 @@
                   "additionalProperties": false
                 },
                 "vision": {
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "provider": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "model": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "fallbackModel": {
+                          "default": null,
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "rps": {
+                          "default": null,
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "exclusiveMinimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "provider",
+                        "model"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "judge": {
                   "default": {
                     "provider": "mistral",
-                    "model": "mistral-small-latest",
-                    "fallbackModel": null
+                    "model": "mistral-large-2512",
+                    "fallbackModel": "ministral-14b-latest",
+                    "rps": 0.4
                   },
                   "type": "object",
                   "properties": {
@@ -403,36 +518,13 @@
                           "type": "null"
                         }
                       ]
-                    }
-                  },
-                  "required": [
-                    "provider",
-                    "model"
-                  ],
-                  "additionalProperties": false
-                },
-                "judge": {
-                  "default": {
-                    "provider": "mistral",
-                    "model": "mistral-medium-latest",
-                    "fallbackModel": null
-                  },
-                  "type": "object",
-                  "properties": {
-                    "provider": {
-                      "type": "string",
-                      "minLength": 1
                     },
-                    "model": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "fallbackModel": {
+                    "rps": {
                       "default": null,
                       "anyOf": [
                         {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "number",
+                          "exclusiveMinimum": 0
                         },
                         {
                           "type": "null"
@@ -1326,6 +1418,11 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 65535
+            },
+            "host": {
+              "default": "127.0.0.1",
+              "type": "string",
+              "minLength": 1
             }
           },
           "additionalProperties": false

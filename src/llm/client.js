@@ -5,6 +5,9 @@
  * - Routes (`llm.routes`) pick the provider and model; a route's `fallbackModel` answers when the provider refuses
  *   the model with 403 tier_not_allowed, or with a 429 whose per-model quota is 0 (warned once, remembered
  *   `fallbackRetryMs`, then the primary is retried). Neither refusal is retried nor counts for the breaker.
+ *   A null route other than replyAddressed (e.g. `vision`) is disabled: calls fail with a `config` error.
+ * - Rate: every call start is spaced by 1/`llm.rps`, and a route with its own `rps` (A1-bis) is also spaced by
+ *   1/route.rps, so each route runs at min(route rps, global rps) (queue lanes, see ./queue.js).
  * - Retries: 429 honours Retry-After (≤ 30 s) else 1-2-4 s ± 25 % jitter, up to `retries`; 5xx / timeout / network:
  *   2 retries; anything else (400, auth, …): none. 400s are logged with the prompt hash.
  * - Budget ladder on `budget.dailyUsd` (levels 0-3, see BudgetSnapshot): from level 2 only P0 chat calls pass
@@ -121,7 +124,7 @@ class LlmClient {
     this._providers = new Map(Object.entries(providers));
     /** @type {Map<string, Breaker>} */
     this._breakers = new Map();
-    this._limiter = new PriorityLimiter({ concurrency: cfg.concurrency, rps: cfg.rps, clock });
+    this._limiter = new PriorityLimiter({ concurrency: cfg.concurrency, rps: cfg.rps, clock, lanes: routeRps(cfg.routes) });
     this._budget = new Budget({
       dailyUsd: cfg.budget.dailyUsd, clock, timeZone, spentToday, onLevel: (ev) => this._announceLevel(ev),
     });
@@ -258,6 +261,7 @@ class LlmClient {
     const route = this._route(o.route);
     const provider = this._provider(route.provider);
     const priority = priorityOf(o.priority, o.purpose);
+    const lane = this._laneOf(o.route);
     const primary = o.model ?? route.model;
     const fallback = route.fallbackModel && route.fallbackModel !== primary ? route.fallbackModel : null;
     let model = fallback && this._isBlocked(primary) ? fallback : primary;
@@ -295,7 +299,7 @@ class LlmClient {
       }
 
       try {
-        const { resp, tries } = await this._attempts(provider, priority, kind, o.signal, (ctl) => invoke(provider, model, ctl));
+        const { resp, tries } = await this._attempts(provider, priority, kind, o.signal, lane, (ctl) => invoke(provider, model, ctl));
         attempts += tries;
         if (!usedFallback) this._unblock(primary, o.route);
         const usd = this._cost(provider, model, resp.usage);
@@ -329,10 +333,11 @@ class LlmClient {
    * @param {number} priority
    * @param {CallKind} kind
    * @param {AbortSignal|undefined} signal
+   * @param {string} lane  the route's queue lane (its own rps, A1-bis)
    * @param {(ctl: CallControl) => Promise<R>} fn
    * @returns {Promise<{ resp: R, tries: number }>}
    */
-  async _attempts(provider, priority, kind, signal, fn) {
+  async _attempts(provider, priority, kind, signal, lane, fn) {
     const breaker = this._breaker(provider.name);
     for (let attempt = 1; ; attempt++) {
       const refusal = this._budgetRefusal(priority, kind);
@@ -341,7 +346,7 @@ class LlmClient {
       /** @type {() => void} */
       let release;
       try {
-        release = await this._limiter.acquire(priority, signal);
+        release = await this._limiter.acquire(priority, signal, lane);
       } catch (e) {
         breaker.release();
         throw withAttempts(asLlmError(e), attempt - 1);
@@ -450,7 +455,16 @@ class LlmClient {
     const r = Object.hasOwn(routes, name) ? routes[name] : undefined;
     if (r) return r;
     if (r === null && name === 'replyAddressed') return this._cfg.routes.reply;
+    if (r === null) throw new LlmError('config', `route LLM désactivée : ${name}`);
     throw new LlmError('config', `route LLM inconnue : ${name}`);
+  }
+
+  /**
+   * Queue lane of a route: its own name, or "reply" for a null replyAddressed (same route, same rps budget).
+   * @param {string} name
+   */
+  _laneOf(name) {
+    return name === 'replyAddressed' && this._cfg.routes.replyAddressed === null ? 'reply' : name;
   }
 
   /** @param {string} name @returns {Provider} */
@@ -587,6 +601,18 @@ class LlmClient {
       this._log.warn('annonce du palier de budget en échec', { error: e });
     }
   }
+}
+
+/**
+ * rps by route name, for the routes that set one (A1-bis); the limiter keeps min(route, global).
+ * @param {LlmConfig['routes']} routes
+ * @returns {Record<string, number>}
+ */
+function routeRps(routes) {
+  /** @type {Record<string, number>} */
+  const out = {};
+  for (const [name, r] of Object.entries(routes)) if (r && typeof r.rps === 'number' && r.rps > 0) out[name] = r.rps;
+  return out;
 }
 
 /** @param {TokenUsage|undefined} u */

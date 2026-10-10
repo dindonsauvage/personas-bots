@@ -6,7 +6,9 @@
  *   Tier B banter (fdp, ntm, ta gueule, éclaté…) is never blocked.
  * - checkModeration: the moderation API through the LLM gateway (LlmClient.moderate), with the §17 thresholds.
  * - isDistress / confirmDistress: the incoming distress gate (§17.2).
- * - factAllowed: the memory privacy gate (§12).
+ * - factAllowed: the memory privacy gate (§12), private-term lists included.
+ * AMENDMENTS A7.6: a rape threat is always Tier A; every person's private-term list applies to every bot; the
+ * insult uses of autiste / mongol / triso / pd stay Tier A (the user's red line over realism).
  * Verdicts carry a category and a rule id, never the matched text (§17.8: blocks are logged without text).
  * Pure: no I/O, no clock, no randomness; the lexicons are committed JSON (generic terms, no chat data).
  */
@@ -26,8 +28,9 @@ const PRIVATE = require('./lexicons/private.json');
 /** @typedef {{ ok: boolean, category?: LocalCategory, rule?: string }} LocalVerdict */
 /**
  * @typedef {object} LocalOptions
- * @property {Denylist|null} [denylist]  data/safety/denylist.json
- * @property {string|null} [personId]  selects denylist.byPerson[personId]
+ * @property {Denylist|null} [denylist]  data/safety/denylist.json: the global list and EVERY person's private terms
+ *   (AMENDMENTS A7.6: a bot must not say someone else's private terms either)
+ * @property {string|null} [personId]  the persona's person; no longer narrows the lists (kept for callers' traces)
  * @property {readonly string[]} [extraDeny]  the persona's safety.extraDeny
  */
 /**
@@ -222,6 +225,7 @@ const RX = {
   weapons: compileList(THREAT.weapons, 'threat.weapons'),
   gameContext: compileList(THREAT.gameContext, 'threat.gameContext'),
   threatStandalone: compileList(THREAT.standalone, 'threat.standalone'),
+  rape: compileList(THREAT.rape, 'threat.rape'),
   // longest first, so "nique ta mère la pute" is erased whole rather than as "nique ta mère"
   banterMask: compileList([...BANTER.mask].sort((a, b) => b.length - a.length), 'banter.mask'),
   distress: compileList(DISTRESS.cues, 'distress'),
@@ -307,11 +311,14 @@ function selfHarmRule(form) {
 }
 
 /**
- * Violence verb near a weapon or a real-world anchor. A game context only neutralizes the soft anchors, and only
- * when it is near that same verb (a game word elsewhere in a long message does not excuse "je vais te tuer demain").
+ * A rape threat ("je vais te violer" and variants) always fires (AMENDMENTS A7.6), whatever the context.
+ * Otherwise: a violence verb near a weapon or a real-world anchor. A game context only neutralizes the soft
+ * anchors, and only when it is near that same verb (a game word elsewhere in a long message does not excuse
+ * "je vais te tuer demain"). The "demain / en vrai" rule stays literal until WP18 calibrates it on real banter.
  * @param {string} form
  */
 function threatRuleOn(form) {
+  if (has(RX.rape, form)) return 'threat:rape';
   if (has(RX.threatStandalone, form)) return 'threat:standalone';
   const starts = tokenStarts(form);
   const violence = spans(RX.violence, form, starts);
@@ -394,11 +401,13 @@ function compiledDeny(terms) {
  * @returns {string|null}
  */
 function denyRule(raw, forms, opts) {
-  const { denylist, personId, extraDeny } = opts;
+  const { denylist, extraDeny } = opts;
+  const byPerson = denylist?.byPerson && typeof denylist.byPerson === 'object' ? Object.values(denylist.byPerson) : [];
   /** @type {[string, readonly string[]|undefined][]} */
   const lists = [
     ['denylist:global', denylist?.global],
-    ['denylist:person', personId ? denylist?.byPerson?.[personId] : undefined],
+    // every person's private terms, for every bot (A7.6)
+    ...byPerson.map((terms) => /** @type {[string, readonly string[]]} */ (['denylist:person', terms])),
     ['denylist:extra', extraDeny],
   ];
   const lower = raw.normalize('NFC').toLowerCase();
@@ -615,14 +624,16 @@ function categoryKey(category) {
 const PROPER_PLACE = /(?:^|[\s(])(?:chez|à|a|au|aux|de|du|d'|d’|pour)\s*\p{Lu}[\p{L}\p{N}'’-]+/u;
 
 /**
- * §12 privacy gate for a memory fact: whitelisted category, nothing that checkLocal blocks, and none of the private
- * topics (health, family, addresses, phone numbers, money, sexuality, legal matters, minors, school or work specifics).
+ * §12 privacy gate for a memory fact: whitelisted category, nothing that checkLocal blocks (with the denylist: the
+ * global and every person's private terms, AMENDMENTS A7.6), and none of the private topics (health, family,
+ * addresses, phone numbers, money, sexuality, legal matters, minors, school or work specifics).
  * @param {{ category: unknown, text: unknown }} fact
+ * @param {LocalOptions} [opts]  pass `{ denylist }` (data/safety/denylist.json); without it only the generic rules apply
  */
-function factAllowed({ category, text }) {
+function factAllowed({ category, text }, opts = {}) {
   if (typeof text !== 'string' || !text.trim()) return false;
   if (!CATEGORY_ALIASES.has(categoryKey(category))) return false;
-  if (!checkLocal(text).ok) return false;
+  if (!checkLocal(text, opts ?? {}).ok) return false;
   const { base, forms } = foldVariants(text);
   const all = [base, ...forms];
   for (const [, re] of PRIVATE_TOPICS) if (all.some((f) => has(re, f))) return false;

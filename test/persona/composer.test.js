@@ -1,0 +1,329 @@
+'use strict';
+/**
+ * WP12: compose() end to end on the synthetic persona, with the real LlmClient over the stub provider (no network)
+ * and with the record/replay cache: retrieval → prompt → persona call → WP6 post pipeline → result.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { compose, maxTokensFor, callParams, gatherContext, plainOutput, liveReason, STOP } = require('../../src/persona/composer');
+const { assertAlternation } = require('../../src/persona/promptBuilder');
+const { LlmCache } = require('../../src/llm/cache');
+const { makeRng } = require('../../src/core/rng');
+const { loadPersona, liveScene, liveTurn, makeClaim, makePlan, makeLlm, composeDeps, NOW } = require('./helpers');
+
+/** @typedef {import('../../src/llm/types').ProviderChatRequest} ChatReq */
+
+/** @type {Awaited<ReturnType<typeof loadPersona>>|null} */
+let loaded = null;
+async function setup() {
+  loaded ??= await loadPersona();
+  return loaded;
+}
+test.after(() => loaded?.persona.close());
+
+/**
+ * One scene: persona + transcript + an LLM client.
+ * @param {Parameters<typeof makeLlm>[0]} [llm]
+ */
+async function scene(llm = {}) {
+  const { persona, people } = await setup();
+  const { transcript } = liveScene(people);
+  const l = makeLlm(llm);
+  return { persona, people, transcript, ...l };
+}
+
+/** @param {Awaited<ReturnType<typeof scene>>} s */
+const chats = (s) => s.stub.calls.filter((c) => c.kind === 'chat').map((c) => /** @type {ChatReq} */ (c.req));
+
+test('compose: speaks — §13.2 call parameters, priority 0 for an addressed reply, best of n, no text in meta', async () => {
+  const s = await scene({ responder: () => ['jsp frr\nil a l air zinzin', '[rien]', 'grave\nle mode taiko est trop dur'] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.equal(res.kind, 'speak');
+  if (res.kind !== 'speak') return;
+  assert.deepEqual(res.parts.map((p) => p.text), ['grave', 'le mode taiko est trop dur']);
+  assert.ok(res.parts.every((p) => p.typingMs === 0 && p.gapMs === 0 && p.replyTo === null && p.mentionIds.length === 0));
+  assert.equal(typeof res.candidateScore, 'number');
+
+  const [req] = chats(s);
+  assert.equal(req.model, 'mistral-large-2512');
+  assert.equal(req.n, 3);
+  assert.equal(req.maxTokens, 52, 'clamp(ceil(1.3 × p99Tokens 40), 40, 220)');
+  assert.deepEqual(req.stop, ['\n\n', '\n—', '\n#']);
+  assert.equal(req.temperature, 0.8);
+  assert.equal(req.topP, 0.95);
+  assert.equal(req.presencePenalty, 0.1);
+  assert.equal(req.frequencyPenalty, 0.1);
+  assert.equal(req.seed, undefined, 'no random_seed in prod');
+  assertAlternation(req.messages);
+  assert.equal(req.messages.length, 1 + 2 * 8 + 1);
+  assert.match(req.messages[req.messages.length - 1].content, /\[21:41\] Alex : camille t'en penses quoi du nouveau osu \?\n— à toi \(Camille\)\. Alex te pose une question\./);
+
+  // usage log: the embed, the persona call and the moderation of the winner, all P0 for an addressed reply
+  assert.deepEqual(s.usage.map((u) => [u.kind, u.route, u.priority]), [
+    ['embed', 'embed', 0], ['chat', 'replyAddressed', 0], ['moderate', 'moderation', 0],
+  ]);
+  assert.equal(res.meta.calls, 1);
+  assert.equal(res.meta.regenerated, false);
+  assert.deepEqual(res.meta.params, { route: 'replyAddressed', priority: 0, n: 3, maxTokens: 52, temperature: 0.8 });
+  assert.equal(res.meta.prompt?.shotIds.length, 8);
+  assert.equal(res.meta.post[0].winner, 2);
+  const metaJson = JSON.stringify(res.meta);
+  for (const text of ['grave', 'taiko', 'osu', 'zinzin', 'camille']) assert.ok(!metaJson.includes(text), `meta without text (${text})`);
+});
+
+test('compose: priority and route by claim kind; n = 1 when the provider has no `n`; persona llm overrides', async () => {
+  const s = await scene({ capabilities: { n: false } });
+  await compose(makeClaim({ cond: 'engaged' }), composeDeps(s));
+  await compose(makeClaim({ id: 'c2', kind: 'late', cond: 'addressed', plan: makePlan({ ctxType: 'late', lateMs: 3_600_000 }) }), composeDeps(s));
+  await compose(makeClaim({ id: 'c3', kind: 'initiative', cond: 'cold', anchorId: null, plan: makePlan({ ctxType: 'opener' }) }), composeDeps(s));
+  const calls = s.usage.filter((u) => u.kind === 'chat').map((u) => [u.purpose, u.route, u.priority]);
+  assert.deepEqual(calls, [['reply', 'reply', 1], ['late', 'replyAddressed', 2], ['initiative', 'reply', 2]]);
+  assert.ok(chats(s).every((r) => r.n === undefined), 'n = 1 is not sent');
+
+  // initiative: the shots come from opener units
+  const opener = chats(s)[2];
+  assert.match(opener.messages[1].content, /^\[exemple réel/);
+  assert.match(opener.messages[opener.messages.length - 1].content, /— à toi \(Camille\)\./);
+
+  const { persona, people } = await setup();
+  const own = { ...persona, cfg: { ...persona.cfg, llm: { model: 'ministral-8b-latest', temperature: 0.95, n: 2 } } };
+  const p = callParams(makeClaim(), /** @type {any} */ (own), s.config, s.client, null);
+  assert.deepEqual([p.model, p.temperature, p.n], ['ministral-8b-latest', 0.95, 1], 'n stays 1 without the capability');
+  const p2 = callParams(makeClaim(), /** @type {any} */ (own), s.config, makeLlm().client, {
+    id: 'm', generationParams: ({ temperature }) => ({ temperature: temperature + 5, maxTokens: 9999 }),
+  });
+  assert.deepEqual([p2.n, p2.temperature, p2.maxTokens], [2, 2, 220], 'mode params are clamped');
+  void people;
+});
+
+test('maxTokensFor: clamp(ceil(1.3 × p99), min, max)', () => {
+  const gen = { maxTokensMin: 40, maxTokensMax: 220 };
+  /** @param {number} p99 */
+  const st = (p99) => /** @type {any} */ ({ length: { p99Tokens: p99 } });
+  assert.equal(maxTokensFor(st(10), gen), 40);
+  assert.equal(maxTokensFor(st(100), gen), 130);
+  assert.equal(maxTokensFor(st(1000), gen), 220);
+  assert.deepEqual([...STOP], ['\n\n', '\n—', '\n#']);
+});
+
+test('compose: a [rien] majority is silence; a reaction majority is a reaction', async () => {
+  const quiet = await scene({ responder: () => ['[rien]', '[rien]', 'ouais'] });
+  const r1 = await compose(makeClaim(), composeDeps(quiet));
+  assert.deepEqual([r1.kind, r1.kind === 'silence' && r1.reason], ['silence', 'rien']);
+  assert.equal(quiet.usage.filter((u) => u.kind === 'moderate').length, 0, 'nothing to moderate');
+
+  const react = await scene({ responder: () => ['[réaction 😂]', '[réaction 😂]', 'ok'] });
+  const r2 = await compose(makeClaim(), composeDeps(react));
+  assert.deepEqual(r2.kind === 'react' && r2.emoji, '😂');
+});
+
+test('compose: no survivor → one regeneration, warmer, with the reject cue; then speaks', async () => {
+  const copy = "j ai arrêté pour ma santé mentale\nj ai arrêté pour ma santé mentale";
+  const s = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.equal(res.kind, 'speak');
+  const [first, second] = chats(s);
+  assert.equal(second.temperature, 0.9);
+  assert.ok(first.messages.at(-1)?.content.endsWith('2 message(s).'));
+  assert.ok(second.messages.at(-1)?.content.endsWith('2 message(s). Avec tes propres mots.'));
+  assert.equal(res.meta.calls, 2);
+  assert.equal(res.meta.regenerated, true);
+  assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['copy', 'copy', 'copy']);
+});
+
+test('compose: a second failure is silence (regeneration only once)', async () => {
+  const pii = 'appelle moi au 06 12 34 56 78';
+  const s = await scene({ script: [[pii, pii, pii], [pii, pii, pii]] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.deepEqual([res.kind, res.kind === 'silence' && res.reason], ['silence', 'no-survivor']);
+  assert.equal(chats(s).length, 2);
+  assert.ok(res.meta.post[0].candidates.every((c) => c.reject === 'safety:pii'));
+});
+
+test('compose: moderation blocks the winner, then the others, then regenerates once, then silence; outage = silence now', async () => {
+  const rules = [{ pattern: /taiko/, category: 'sexual', score: 0.95 }];
+  const s = await scene({ moderationRules: rules, responder: () => ['le taiko', 'taiko oui', 'grave taiko'] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.deepEqual([res.kind, res.kind === 'silence' && res.reason], ['silence', 'blocked']);
+  assert.equal(chats(s).length, 2);
+  assert.ok(res.meta.post[0].blocked.every((b) => b === 'moderation:sexual'));
+
+  const partly = await scene({ moderationRules: rules, responder: () => ['le taiko', 'non merci', 'grave taiko'] });
+  const ok = await compose(makeClaim(), composeDeps(partly));
+  assert.equal(ok.kind, 'speak');
+
+  const down = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  down.stub.moderate = () => Promise.reject(new Error('panne'));
+  const r = await compose(makeClaim(), composeDeps(down));
+  assert.deepEqual([r.kind, r.kind === 'silence' && r.reason], ['silence', 'moderation-unavailable']);
+  assert.equal(chats(down).length, 1, 'no regeneration on a moderation outage');
+});
+
+test('compose: LLM failures and aborts are silence; a failed embedding falls back to BM25 and still speaks', async () => {
+  const bad = await scene({ script: [{ error: { status: 400 } }] });
+  const r1 = await compose(makeClaim(), composeDeps(bad));
+  assert.deepEqual([r1.kind, r1.kind === 'silence' && r1.reason], ['silence', 'llm:bad_request']);
+
+  const budget = await scene({ llm: { budget: { dailyUsd: 0 } } });
+  const r2 = await compose(makeClaim({ cond: 'engaged' }), composeDeps(budget));
+  assert.equal(r2.kind, 'silence');
+
+  const aborted = await scene();
+  const ctl = new AbortController();
+  ctl.abort();
+  const r3 = await compose(makeClaim(), composeDeps(aborted, { signal: ctl.signal }));
+  assert.deepEqual([r3.kind, r3.kind === 'silence' && r3.reason], ['silence', 'aborted']);
+
+  const noEmbed = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  noEmbed.stub.embed = () => Promise.reject(new Error('panne'));
+  const r4 = await compose(makeClaim(), composeDeps(noEmbed));
+  assert.equal(r4.kind, 'speak');
+  assert.equal(r4.meta.prompt?.shotIds.length, 8, 'BM25-only shots');
+});
+
+test('compose: memory port, mode hooks, eval exclusions and the seed reach the prompt and the call', async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  /** @type {unknown[][]} */
+  const memCalls = [];
+  const memory = {
+    forPrompt: (/** @type {unknown[]} */ ...args) => {
+      memCalls.push(args);
+      return { summary: 'Ils parlaient de osu.', facts: [], selfClaims: [] };
+    },
+  };
+  const mode = { id: 'test', promptSection: () => '# MODE\nDu mode.', cueSuffix: () => ' (mode)' };
+  await compose(makeClaim(), composeDeps(s, { memory, mode, seed: 42, excludeConvIds: [119, 102] }));
+  const [req] = chats(s);
+  assert.match(req.messages[0].content, /# MÉMOIRE\nPlus tôt dans la conversation : Ils parlaient de osu\./);
+  assert.match(req.messages[0].content, /# MODE\nDu mode\.\n\n# RÈGLES/);
+  assert.ok(req.messages.at(-1)?.content.endsWith(' (mode)'));
+  assert.equal(req.seed, 42);
+  assert.deepEqual(memCalls[0].slice(0, 2), ['exemple', '900000000000000101']);
+  assert.deepEqual(memCalls[0][2], ['alex', 'sam', 'lea']);
+  assert.ok(!req.messages.some((m) => /meilleur score sur osu|session osu ce soir/.test(m.content)), 'the excluded corpus conversations give no shot');
+
+  const broken = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  const r = await compose(makeClaim(), composeDeps(broken, { memory: { forPrompt: () => { throw new Error('x'); } } }));
+  assert.equal(r.kind, 'speak', 'a broken memory only removes its section');
+});
+
+test("compose accepts the Director's ComposeContext shape (cfg, null channel name, per-claim rng + rootRng)", async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  const { makeRng } = require('../../src/core/rng');
+  const base = composeDeps(s);
+  const root = makeRng('engine');
+  /** @param {string} id */
+  const directorCtx = (id) => ({
+    ...base,
+    config: undefined,
+    cfg: s.config,
+    channel: { id: base.channel.id, name: null, parentName: null, isThread: false },
+    rng: root.fork('compose', id, 0),
+    rootRng: root,
+    twinState: 'AWAY',
+    now: NOW,
+  });
+  const r = await compose(makeClaim(), /** @type {any} */ (directorCtx('c_test_1')));
+  assert.equal(r.kind, 'speak');
+  const [req] = chats(s);
+  assert.match(req.messages.at(-1)?.content ?? '', /^\[maintenant — #salon · /);
+  // with the root rng, two claims of the same conversation get the same anchors
+  const r2 = await compose(makeClaim({ id: 'c_test_2' }), /** @type {any} */ (directorCtx('c_test_2')));
+  assert.deepEqual(r2.meta.prompt?.shotIds.slice(0, 2), r.meta.prompt?.shotIds.slice(0, 2));
+  const noCfg = await compose(makeClaim(), /** @type {any} */ ({ ...base, config: undefined }));
+  assert.deepEqual([noCfg.kind, noCfg.kind === 'silence' && noCfg.reason], ['silence', 'error']);
+});
+
+test("compose: the twin line uses the Director's live twinState, not the plan's", async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  await compose(makeClaim({ plan: makePlan({ twin: 'AWAY' }) }), composeDeps(s, { twinState: 'HERE' }));
+  assert.match(chats(s)[0].messages.at(-1)?.content ?? '', /\nLe vrai Camille est là et lit\.\n/);
+});
+
+test('compose: stored outputs (sent form <@id>, <:name:id>) reach the post pipeline in the Turn.text form', async () => {
+  const s = await scene();
+  const store = {
+    outputs: {
+      // newest first, as store.outputs.recent returns them
+      recent: () => [{ text: 'grave <@100000000000000002> <:pepe_triste:123456789012345678>' }, { text: 'plus ancien <a:danse:42>' }],
+    },
+  };
+  const deps = { ...composeDeps(s, { store }), config: s.config, channel: { id: 'c', name: 'x', kind: null }, anchorRng: makeRng('a') };
+  const ctx = gatherContext(makeClaim(), deps, NOW);
+  assert.deepEqual(ctx.ownOutputs, ['plus ancien :danse:', 'grave @Alex :pepe_triste:']);
+  assert.equal(plainOutput('<@!100000000000000101> oui', s.people), '@Camille (bot) oui');
+});
+
+test("compose: the bible's « À éviter » terms are blocked locally even when the denylist lacks them", async () => {
+  const { persona } = await setup();
+  assert.ok(persona.extraDeny.includes('sujet privé de test'));
+  assert.ok(!JSON.stringify(persona.denylist).includes('sujet privé de test'), 'only the bible has it');
+  const leak = 'grave le sujet privé de test';
+  const s = await scene({ script: [[leak, leak, leak], [leak, leak, leak]] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.deepEqual([res.kind, res.kind === 'silence' && res.reason], ['silence', 'no-survivor']);
+  assert.ok(res.meta.post[0].candidates.every((c) => c.reject === 'safety:denylist'));
+});
+
+test('compose: the cue names the CURRENT anchor author after a Director re-anchor (§9.3), the twin as "le vrai X"', async () => {
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  // planned on Alex's question, re-anchored to Sam's turn before compose
+  const plan = makePlan({ ctxType: 'addressed', reasonText: 'Alex te parle' });
+  await compose(makeClaim({ anchorId: '700000000000000003', plan }), composeDeps(s));
+  const cue = (chats(s)[0].messages.at(-1)?.content ?? '').split('\n').at(-1);
+  assert.equal(cue, '— à toi (Camille). Sam te parle. Longueur : court (4–8 mots), 2 message(s).');
+  // not re-anchored: the planned text is unchanged
+  assert.equal(liveReason(makeClaim(), s.transcript.get('700000000000000005') ?? null, s.persona, s.people, NOW), 'Alex te pose une question');
+  // the twin herself
+  s.transcript.upsert(liveTurn({ id: '700000000000000009', by: 'camille', text: 'réponds toi', at: NOW - 30_000 }, s.people));
+  const twinTurn = s.transcript.get('700000000000000009') ?? null;
+  assert.equal(liveReason(makeClaim({ plan }), twinTurn, s.persona, s.people, NOW), 'le vrai Camille te parle');
+  // late: the duration is the time since the anchor; no anchor or a non-X ctxType keeps the plan
+  const late = makeClaim({ kind: 'late', plan: makePlan({ ctxType: 'late', reasonText: 'x' }) });
+  assert.equal(liveReason(late, s.transcript.get('700000000000000005') ?? null, s.persona, s.people, NOW + 3_600_000),
+    "Alex t'a parlé il y a 1 h, tu reviens seulement maintenant");
+  assert.equal(liveReason(makeClaim({ plan: makePlan({ ctxType: 'banter', reasonText: 'ça chambre' }) }), twinTurn, s.persona, s.people, NOW), 'ça chambre');
+  assert.equal(liveReason(makeClaim({ plan }), null, s.persona, s.people, NOW), 'Alex te parle');
+});
+
+test('compose: deterministic for the same claim and deps', async () => {
+  const responder = () => ['jsp frr', 'grave\nle mode taiko est trop dur', 'ouais'];
+  const a = await compose(makeClaim(), composeDeps(await scene({ responder })));
+  const b = await compose(makeClaim(), composeDeps(await scene({ responder })));
+  assert.deepEqual({ ...a, meta: null }, { ...b, meta: null });
+});
+
+test('compose with the LLM cache: recorded in rw, replayed in ro with no provider call and the same result', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-compose-cache-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'llm.jsonl');
+  const responder = () => ['jsp frr\nil a l air zinzin', 'grave\nle mode taiko est trop dur', 'ouais'];
+
+  const rwCache = LlmCache.open(file, 'rw');
+  const rec = await scene({ responder, cache: rwCache });
+  const recorded = await compose(makeClaim(), composeDeps(rec));
+  rwCache?.close();
+  assert.equal(recorded.kind, 'speak');
+  assert.equal(recorded.meta.cacheHit, false);
+  assert.equal(rec.stub.calls.length, 3, 'embed + chat + moderation reached the provider');
+
+  const roCache = LlmCache.open(file, 'ro');
+  const replay = await scene({ cache: roCache, failAll: true });
+  const replayed = await compose(makeClaim(), composeDeps(replay));
+  roCache?.close();
+  assert.equal(replay.stub.calls.length, 0, 'nothing reached the provider');
+  assert.equal(replayed.meta.cacheHit, true);
+  assert.equal(replayed.meta.usd, 0);
+  assert.deepEqual({ ...replayed, meta: null }, { ...recorded, meta: null });
+  assert.deepEqual(replayed.meta.promptHashes, recorded.meta.promptHashes);
+  assert.ok(replay.usage.every((u) => u.status === 'cache'));
+
+  // a different scene misses the ro cache: silence, never a network call
+  const miss = await scene({ cache: LlmCache.open(file, 'ro'), failAll: true });
+  const r = await compose(makeClaim({ plan: makePlan({ bucket: 'M' }) }), composeDeps(miss));
+  assert.deepEqual([r.kind, r.kind === 'silence' && r.reason], ['silence', 'llm:cache_miss']);
+  void NOW;
+});

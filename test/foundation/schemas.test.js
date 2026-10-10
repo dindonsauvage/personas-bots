@@ -14,16 +14,20 @@ const FIXTURES = path.join(ROOT, 'test', 'fixtures', 'data');
 /** @param {string} file */
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
-test('a minimal global config gets every default, with the AMENDMENTS A1 routes and prices', () => {
+test('a minimal global config gets every default, with the AMENDMENTS A1/A1-bis routes and prices', () => {
   const g = S.GlobalConfigSchema.parse({ version: 2 });
   assert.equal(g.enabled, true);
   assert.equal(g.dryRun, false);
-  assert.deepEqual(g.llm.routes.reply, { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'mistral-small-latest' });
-  assert.equal(g.llm.routes.cheap.model, 'mistral-small-latest');
-  assert.equal(g.llm.routes.embed.model, 'mistral-embed');
-  assert.equal(g.llm.routes.moderation.model, 'mistral-moderation-2603');
-  assert.equal(g.llm.routes.judge.model, 'mistral-medium-latest');
+  // A1-bis: free tier — Large with a ministral fallback, ministral for the cheap calls, vision off, per-route rps
+  assert.deepEqual(g.llm.routes.reply, { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'ministral-14b-latest', rps: 0.4 });
+  assert.deepEqual(g.llm.routes.cheap, { provider: 'mistral', model: 'ministral-14b-latest', fallbackModel: 'ministral-8b-latest', rps: 0.4 });
+  assert.deepEqual(g.llm.routes.embed, { provider: 'mistral', model: 'mistral-embed', fallbackModel: null, rps: 0.9 });
+  assert.deepEqual(g.llm.routes.moderation, { provider: 'mistral', model: 'mistral-moderation-2603', fallbackModel: null, rps: 1.5 });
+  assert.deepEqual(g.llm.routes.judge, { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'ministral-14b-latest', rps: 0.4 });
+  assert.equal(g.llm.routes.vision, null);
   assert.equal(g.llm.routes.replyAddressed, null);
+  assert.equal(g.llm.rps, 2);
+  assert.deepEqual(g.health, { port: 8080, host: '127.0.0.1' });
   assert.deepEqual(g.llm.prices['mistral-large-2512'], [0.5, 1.5, 0.05]);
   assert.deepEqual(g.llm.prices['mistral-moderation-2603'], [0, 0, 0]);
   assert.equal(g.llm.fallbackRetryMs, 3_600_000);
@@ -38,6 +42,23 @@ test('a minimal global config gets every default, with the AMENDMENTS A1 routes 
   g2.ignoreChannels.push('x');
   assert.equal(S.GlobalConfigSchema.parse({ version: 2 }).llm.prices['mistral-embed'][0], 0.1);
   assert.equal(S.GlobalConfigSchema.parse({ version: 2 }).ignoreChannels.length, 1);
+});
+
+test('routes: an explicit route has no rps unless set (global only); rps must be positive; vision needs a route', () => {
+  const g = S.GlobalConfigSchema.parse({ version: 2, llm: { routes: { cheap: { provider: 'mistral', model: 'mistral-small-latest' } } } });
+  assert.deepEqual(g.llm.routes.cheap, { provider: 'mistral', model: 'mistral-small-latest', fallbackModel: null, rps: null });
+  assert.equal(g.llm.routes.reply.rps, 0.4, 'the routes left out keep their defaults');
+  assert.throws(() => S.parseOrThrow(S.GlobalConfigSchema, { version: 2, llm: { routes: { embed: { provider: 'mistral', model: 'mistral-embed', rps: 0 } } } }, 'c'), /rps/);
+  assert.throws(() => S.parseOrThrow(S.GlobalConfigSchema, { version: 2, vision: { enabled: true } }, 'c'), /vision\.enabled demande une route/);
+  const vision = { provider: 'mistral', model: 'ministral-14b-latest' };
+  assert.equal(S.GlobalConfigSchema.parse({ version: 2, vision: { enabled: true }, llm: { routes: { vision } } }).llm.routes.vision?.model, 'ministral-14b-latest');
+});
+
+test('PersonStats: the optional fatigue denominator (§8.1) is kept when present and must be positive', () => {
+  const stats = F.makePersonStats();
+  assert.equal(S.PersonStatsSchema.parse(stats).fatigue, undefined);
+  assert.deepEqual(S.PersonStatsSchema.parse({ ...stats, fatigue: { p90Per10Min: 4.5 } }).fatigue, { p90Per10Min: 4.5 });
+  assert.throws(() => S.parseOrThrow(S.PersonStatsSchema, { ...stats, fatigue: { p90Per10Min: 0 } }, 'stats'), /fatigue/);
 });
 
 test('config errors name the path, never the value', () => {
@@ -100,6 +121,9 @@ test('persona config: defaults, and an enabled persona needs a personId', () => 
 
 test('committed *.example files are valid v2 files', () => {
   S.parseOrThrow(S.GlobalConfigSchema, readJson(path.join(ROOT, 'data', 'config.json.example')), 'config.json.example');
+  // A1-bis: the pipeline / eval profile has its own, higher budget and never runs the bots
+  const pipeline = S.parseOrThrow(S.GlobalConfigSchema, readJson(path.join(ROOT, 'data', 'config-pipeline.json.example')), 'config-pipeline.json.example');
+  assert.deepEqual([pipeline.llm.budget.dailyUsd, pipeline.enabled, pipeline.dryRun], [10, false, true]);
   S.parseOrThrow(S.PeopleFileSchema, readJson(path.join(ROOT, 'data', 'identity', 'people.json.example')), 'people.json.example');
   const personas = fs.readdirSync(path.join(ROOT, 'data', 'personas')).filter((f) => f.endsWith('.json.example'));
   assert.ok(personas.length >= 1);

@@ -238,16 +238,24 @@ const lg = (p) => Math.log(Math.max(EPS, Math.min(1, p)));
 /** @param {number[]} xs */
 const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
 
+/** Floor of the GIF rate in the GIF-only featLL (A7.7), so a person with no measured GIF is not −∞. */
+const GIF_RATE_FLOOR = 0.005;
+
 /**
  * Sum of six log-likelihood terms; line-level features are averaged over lines so a 3-part reply is not
  * penalised three times.
+ * A GIF-only candidate (AMENDMENTS A7.7) scores log(max(rates.gif, 0.005)): a GIF must not beat a text answer just
+ * because it has no text to judge. In a media or banter context (where a GIF is a natural answer) it scores 0.
  * @param {string[]} lines
  * @param {PersonStats} stats
  * @param {Plan|null} [plan]
  */
 function featLL(lines, stats, plan) {
   const texts = lines.filter((l) => !isGifSlot(l));
-  if (texts.length === 0) return 0;
+  if (texts.length === 0) {
+    if (lines.length === 0 || plan?.ctxType === 'media' || plan?.ctxType === 'banter') return 0;
+    return Math.log(Math.max(stats.rates?.gif ?? 0, GIF_RATE_FLOOR));
+  }
   const bucket = bucketOf(texts.reduce((s, l) => s + countWords(l), 0));
   const bi = bucketIndex(bucket);
   const byCtx = plan ? stats.length.byCtx[plan.ctxType] : undefined;
@@ -418,6 +426,7 @@ module.exports = {
   bucketProbsFromQuantiles,
   DEFAULT_ASSISTANTESE,
   WEIGHTS,
+  GIF_RATE_FLOOR,
   BOS,
   EOS,
   UNK,

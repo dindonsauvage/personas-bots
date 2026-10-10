@@ -8,8 +8,9 @@
  *   the persona list and the global `initiative.channels` must each match when non-empty).
  *
  * threadPolicy picks the name a thread is judged by: "self" (default, the v1 behaviour: the thread's own
- * name), "parent" (its parent channel's name; unknown parent → not allowed), "either" (allowed if the
- * thread's own name or its parent's name is allowed).
+ * name), "parent" (its parent channel's name; unknown parent → not allowed), "either" (AMENDMENTS A7.4:
+ * allowed if the thread's own name or its parent's name is allowed; each name is judged on its own with the
+ * usual rule, ignore wins, so a thread whose own name is ignored is still allowed under an allowed parent).
  */
 
 /**

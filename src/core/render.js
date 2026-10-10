@@ -1,12 +1,12 @@
 'use strict';
 /**
  * Transcript rendering (SPEC §6.3): one shared, labelled, timestamped French script, written for a viewer
- * persona and placed inside the final user message. Live bot lines are labels ("Julien (toi)"), never
+ * persona and placed inside the final user message. Live bot lines are labels ("Camille (toi)"), never
  * `assistant` turns. The header and twin line around it are the prompt builder's (§10.3): see headerLine.
  *
  *   — 25 min plus tard —
- *   [21:17] Hatem : qqn a vu le trailer du dlc
- *   [21:20] PE ↪ Hatem « [lien youtube : « Silksong… » » : ça a l'air éclaté   (réactions : 💀×2)
+ *   [21:17] Alex : qqn a vu le trailer du dlc
+ *   [21:20] Sam ↪ Alex « [lien youtube : « Silksong… » » : ça a l'air éclaté   (réactions : 💀×2)
  *
  * - `↪ Cible « extrait »` only when the reply target is not the turn immediately before;
  * - reactions only on turns from the last 30 min with ≥ 2 reactions in total;
@@ -172,7 +172,7 @@ function reactionsSuffix(t, o) {
 }
 
 /**
- * " ↪ Hatem « extrait »" (empty when nothing is known about the target).
+ * " ↪ Alex « extrait »" (empty when nothing is known about the target).
  * @param {TurnReplyRef} ref
  * @param {LineOptions} o
  */

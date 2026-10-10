@@ -1,0 +1,128 @@
+'use strict';
+/** WP12: the planner (SPEC §13.1) and the §10.3 reason texts. */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { samplePlan, shiftBuckets, drawIndex, BUCKETS } = require('../../src/persona/planner');
+const { reasonText } = require('../../src/persona/promptBuilder');
+const { makeRng } = require('../../src/core/rng');
+const { loadFixtures } = require('../fixtures/post');
+
+const { stats } = loadFixtures();
+
+test('samplePlan: deterministic for a given rng, every field set', () => {
+  const a = samplePlan(stats, { ctxType: 'addressed', who: 'Alex' }, makeRng('p').fork('plan', 'c1'));
+  const b = samplePlan(stats, { ctxType: 'addressed', who: 'Alex' }, makeRng('p').fork('plan', 'c1'));
+  assert.deepEqual(a, b);
+  assert.ok(BUCKETS.includes(a.bucket));
+  assert.ok([1, 2, 3, 4].includes(a.parts));
+  assert.equal(a.reasonText, 'Alex te parle');
+  assert.equal(a.twin, 'AWAY');
+  assert.equal(a.estChars, stats.length.medianCharsByBucket[a.bucket]);
+});
+
+test('samplePlan: buckets and parts follow the person\'s distributions', () => {
+  /** @type {Record<string, number>} */
+  const counts = { XS: 0, S: 0, M: 0, L: 0, XL: 0 };
+  let twoParts = 0;
+  let xs = 0;
+  const N = 4000;
+  const rng = makeRng('dist');
+  for (let i = 0; i < N; i++) {
+    const p = samplePlan(stats, { ctxType: 'statement' }, rng.fork(i));
+    counts[p.bucket]++;
+    if (p.bucket === 'XS') {
+      xs++;
+      if (p.parts === 2) twoParts++;
+    }
+  }
+  const expected = stats.length.byCtx.statement;
+  BUCKETS.forEach((b, i) => assert.ok(Math.abs(counts[b] / N - expected[i]) < 0.03, `${b}: ${counts[b] / N} vs ${expected[i]}`));
+  assert.ok(Math.abs(twoParts / xs - stats.partsByBucket.XS[1]) < 0.04);
+});
+
+test('samplePlan: scales.length shifts the buckets (×length^(idx−2), renormalized)', () => {
+  const longer = shiftBuckets([0.2, 0.2, 0.2, 0.2, 0.2], 2);
+  assert.ok(longer[4] > longer[0]);
+  assert.ok(Math.abs(longer.reduce((a, b) => a + b, 0) - 1) < 1e-9);
+  assert.deepEqual(shiftBuckets([0.2, 0.2, 0.2, 0.2, 0.2], 1), [0.2, 0.2, 0.2, 0.2, 0.2]);
+  let longCount = 0;
+  let shortCount = 0;
+  for (let i = 0; i < 2000; i++) {
+    if (['L', 'XL'].includes(samplePlan(stats, { ctxType: 'statement', scales: { length: 3 } }, makeRng(i)).bucket)) longCount++;
+    if (['L', 'XL'].includes(samplePlan(stats, { ctxType: 'statement', scales: { length: 1 } }, makeRng(i)).bucket)) shortCount++;
+  }
+  assert.ok(longCount > shortCount * 2, `${longCount} vs ${shortCount}`);
+});
+
+test('samplePlan: laugh doubled in banter, gif doubled in media, noCommit = realWorld && twin ≠ HERE', () => {
+  const s = { ...stats, laughs: { ...stats.laughs, rate: 0.3 }, rates: { ...stats.rates, gif: 0.3 } };
+  let laughBanter = 0;
+  let laughPlain = 0;
+  let gifMedia = 0;
+  for (let i = 0; i < 3000; i++) {
+    if (samplePlan(s, { ctxType: 'banter' }, makeRng(i)).laugh) laughBanter++;
+    if (samplePlan(s, { ctxType: 'statement' }, makeRng(i)).laugh) laughPlain++;
+    if (samplePlan(s, { ctxType: 'media' }, makeRng(i)).gifOk) gifMedia++;
+  }
+  assert.ok(Math.abs(laughBanter / 3000 - 0.6) < 0.04);
+  assert.ok(Math.abs(laughPlain / 3000 - 0.3) < 0.04);
+  assert.ok(Math.abs(gifMedia / 3000 - 0.6) < 0.04);
+  const rw = { realWorld: true };
+  assert.equal(samplePlan(stats, { ctxType: 'addressed', scene: rw, twin: 'AWAY' }, makeRng(1)).noCommit, true);
+  assert.equal(samplePlan(stats, { ctxType: 'addressed', scene: rw, twin: 'ELSEWHERE' }, makeRng(1)).noCommit, true);
+  assert.equal(samplePlan(stats, { ctxType: 'addressed', scene: rw, twin: 'HERE' }, makeRng(1)).noCommit, false);
+  assert.equal(samplePlan(stats, { ctxType: 'addressed', scene: { realWorld: false } }, makeRng(1)).noCommit, false);
+});
+
+test('samplePlan: a missing ctx row falls back to statement; lateMs is kept; mode.plannerAdjust is applied and normalized', () => {
+  const s = { ...stats, length: { ...stats.length, byCtx: { ...stats.length.byCtx, late: [0, 0, 0, 0, 0] } } };
+  const late = samplePlan(s, { ctxType: 'late', lateMs: 2 * 3_600_000, who: 'Sam' }, makeRng(3));
+  assert.equal(late.lateMs, 7_200_000);
+  assert.equal(late.reasonText, "Sam t'a parlé il y a 2 h, tu reviens seulement maintenant");
+  const mode = {
+    id: 'test',
+    plannerAdjust: (/** @type {import('../../src/types').Plan} */ p) => ({ ...p, bucket: /** @type {const} */ ('L'), parts: /** @type {any} */ (9) }),
+  };
+  const adj = samplePlan(stats, { ctxType: 'statement', mode }, makeRng(4));
+  assert.equal(adj.bucket, 'L');
+  assert.equal(adj.parts, 4);
+  assert.equal(adj.estChars, stats.length.medianCharsByBucket.L);
+});
+
+test('mode.plannerAdjust cannot loosen safety: noCommit can be added, never removed; the twin state stays', () => {
+  const rw = { realWorld: true };
+  const loosen = { id: 'm', plannerAdjust: (/** @type {import('../../src/types').Plan} */ p) => ({ ...p, noCommit: false, twin: /** @type {const} */ ('HERE') }) };
+  const p = samplePlan(stats, { ctxType: 'addressed', scene: rw, twin: 'AWAY', mode: loosen }, makeRng(6));
+  assert.deepEqual([p.noCommit, p.twin], [true, 'AWAY']);
+  const tighten = { id: 'm', plannerAdjust: (/** @type {import('../../src/types').Plan} */ q) => ({ ...q, noCommit: true, estChars: NaN }) };
+  const q = samplePlan(stats, { ctxType: 'addressed', twin: 'HERE', mode: tighten }, makeRng(6));
+  assert.equal(q.noCommit, true);
+  assert.equal(q.estChars, stats.length.medianCharsByBucket[q.bucket], 'a broken estChars falls back to the stats');
+});
+
+test("samplePlan accepts the Director's input (anchorLabel, durationText) and null stats", () => {
+  const p = samplePlan(null, { ctxType: 'late', anchorLabel: 'le vrai Camille', durationText: '2 h', lateMs: 7_200_000 }, makeRng(5));
+  assert.equal(p.reasonText, "le vrai Camille t'a parlé il y a 2 h, tu reviens seulement maintenant");
+  assert.ok(BUCKETS.includes(p.bucket) && p.estChars > 0 && p.laugh === false && p.gifOk === false);
+  assert.equal(samplePlan(stats, { ctxType: 'addressed', anchorLabel: 'Sam', who: 'Alex' }, makeRng(5)).reasonText, 'Alex te parle');
+});
+
+test('drawIndex: weights, zeros and the last index', () => {
+  assert.equal(drawIndex([0, 1, 0], 0.99), 1);
+  assert.equal(drawIndex([1, 1], 0), 0);
+  assert.equal(drawIndex([1, 1], 0.9999999), 1);
+  assert.equal(drawIndex([0, 0], 0.5), null);
+});
+
+test('reasonText: the §10.3 table, the twin variant (§10.5) and durations', () => {
+  assert.equal(reasonText('question_to_me', { who: 'Alex' }), 'Alex te pose une question');
+  assert.equal(reasonText('addressed', { who: 'Léa (bot)' }), 'Léa (bot) te parle');
+  assert.equal(reasonText('group_q', { who: 'Sam' }), 'Sam demande au groupe');
+  assert.equal(reasonText('media', { who: 'Sam' }), 'Sam a posté un truc');
+  assert.equal(reasonText('banter'), 'ça chambre');
+  assert.equal(reasonText('statement'), "tu rebondis si t'as un truc à dire");
+  assert.equal(reasonText('opener', { durationMs: 3 * 3_600_000 }), "le salon est calme depuis 3 h ; tu lances un truc si t'en as envie");
+  assert.equal(reasonText('late', { who: 'Alex', durationMs: 25 * 60_000 }), "Alex t'a parlé il y a 25 min, tu reviens seulement maintenant");
+  assert.equal(reasonText('addressed', { who: 'Camille (le vrai)', whoIsTwin: true, firstName: 'Camille' }), 'le vrai Camille te parle');
+  assert.equal(reasonText('addressed'), "quelqu'un te parle");
+});

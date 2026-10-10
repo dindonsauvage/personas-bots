@@ -37,33 +37,34 @@
       "reply": {
         "provider": "mistral",
         "model": "mistral-large-2512",
-        "fallbackModel": "mistral-small-latest"
+        "fallbackModel": "ministral-14b-latest",
+        "rps": 0.4
       },
       "replyAddressed": null,
       "cheap": {
         "provider": "mistral",
-        "model": "mistral-small-latest",
-        "fallbackModel": null
+        "model": "ministral-14b-latest",
+        "fallbackModel": "ministral-8b-latest",
+        "rps": 0.4
       },
       "embed": {
         "provider": "mistral",
         "model": "mistral-embed",
-        "fallbackModel": null
+        "fallbackModel": null,
+        "rps": 0.9
       },
       "moderation": {
         "provider": "mistral",
         "model": "mistral-moderation-2603",
-        "fallbackModel": null
+        "fallbackModel": null,
+        "rps": 1.5
       },
-      "vision": {
-        "provider": "mistral",
-        "model": "mistral-small-latest",
-        "fallbackModel": null
-      },
+      "vision": null,
       "judge": {
         "provider": "mistral",
-        "model": "mistral-medium-latest",
-        "fallbackModel": null
+        "model": "mistral-large-2512",
+        "fallbackModel": "ministral-14b-latest",
+        "rps": 0.4
       }
     },
     "prices": {
@@ -267,7 +268,8 @@
     "controlChannel": "bot-control"
   },
   "health": {
-    "port": 8080
+    "port": 8080,
+    "host": "127.0.0.1"
   },
   "log": {
     "level": "info",

@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Addressing rules (SPEC §7.1, §7.2) on synthetic French chat lines: vocative vs reference, the case-sensitive
- * alias "PE", twin-aware resolution, mentions, replies, bot aliases, continuity, anchors. Every case runs against
+ * alias "JO", twin-aware resolution, mentions, replies, bot aliases, continuity, anchors. Every case runs against
  * the FakePeople double and against the real People (core/people.js).
  */
 const test = require('node:test');
@@ -80,21 +80,21 @@ const NAME_CASES = /** @type {const} */ ([
   ['merci alex à plus', 'alex', 0.7],
   ['alex à table !', 'alex', 0.7],
   ['alex a plus de vies que toi', 'alex', 0.3],
-  // the case-sensitive alias "PE"
-  ['PE ?', 'pierrel', 0.7],
-  ['PE est en retard', 'pierrel', 0.3],
-  ["t'as vu PE hier", 'pierrel', 0.3],
-  ['Pierre-Élie viens voir', 'pierrel', 0.7],
+  // the case-sensitive alias "JO"
+  ['JO ?', 'jeanol', 0.7],
+  ['JO est en retard', 'jeanol', 0.3],
+  ["t'as vu JO hier", 'jeanol', 0.3],
+  ['Jean-Olivier viens voir', 'jeanol', 0.7],
   // a vocativeOnly alias
   ['sam tu viens ?', 'sam', 0.7],
 ]);
 
 /** [text, personId] — not a name of that person at all. */
 const NOT_NAMES = /** @type {const} */ ([
-  ['pe ?', 'pierrel'],
-  ['Pe tu viens', 'pierrel'],
-  ['super, à plus', 'pierrel'],
-  ['le pépé de ma voisine', 'pierrel'],
+  ['jo ?', 'jeanol'],
+  ['Jo tu viens', 'jeanol'],
+  ['super, à plus', 'jeanol'],
+  ['le joujou de ma voisine', 'jeanol'],
   ["j'ai vu sam hier", 'sam'],
   ['@Alex tu viens ?', 'alex'],
   ['on se fait une partie de camembert', 'camille'],
@@ -115,6 +115,15 @@ for (const [implName, makePeople] of IMPLS) {
     assert.deepEqual(weights(say(people, 'alex et camille vous venez ?').humans), { alex: 0.7, camille: 0.7 });
     assert.deepEqual(weights(say(people, 'alex et camille sont nuls').humans), { alex: 0.3, camille: 0.3 });
     assert.deepEqual(weights(say(people, "j'ai vu alex et camille").humans), { alex: 0.3, camille: 0.3 });
+  });
+
+  test(`${implName}: A7.3 shared vocative — a vocativeOnly alias joined by "et" to a vocative name is addressed`, () => {
+    const people = makePeople();
+    assert.deepEqual(weights(say(people, 'camille et sam vous venez ?').humans), { camille: 0.7, sam: 0.7 });
+    assert.deepEqual(weights(say(people, 'sam et camille vous venez ?').humans), { camille: 0.7, sam: 0.7 });
+    // at a reference position the vocativeOnly alias is dropped, the word alias stays a reference
+    assert.deepEqual(weights(say(people, 'camille et sam sont nuls').humans), { camille: 0.3 });
+    assert.deepEqual(weights(say(people, "j'ai vu camille et sam").humans), { camille: 0.3 });
   });
 
   test(`${implName}: twin-aware name resolution (§7.2)`, () => {
@@ -244,7 +253,7 @@ for (const [implName, makePeople] of IMPLS) {
     const [m1, m2, m3] = burst.turns.map((t) => t.id);
     assert.equal(A.anchorFor.cambot, m2, 'the message addressing the persona');
     assert.equal(A.anchorFor.alexbot, m3, 'else the last question');
-    assert.equal(anchorOf(A, 'pebot'), m3);
+    assert.equal(anchorOf(A, 'jobot'), m3);
     assert.notEqual(m1, m3);
     const noQuestion = run(people, [], [{ by: 'lea', text: "c'est quoi ce jeu ?" }, { by: 'lea', text: 'bref' }]);
     assert.equal(anchorOf(noQuestion.A, 'cambot'), noQuestion.burst.turns[0].id);
@@ -313,16 +322,16 @@ for (const [implName, makePeople] of IMPLS) {
   });
 
   test(`${implName}: deterministic`, () => {
-    const make = () => run(makePeople(), [{ by: 'alexbot', text: 'ouais' }], [{ by: 'lea', text: "PE t'en penses quoi ?" }, { by: 'lea', text: 'tu dis rien' }], { twin: 'AWAY' }).A;
+    const make = () => run(makePeople(), [{ by: 'alexbot', text: 'ouais' }], [{ by: 'lea', text: "JO t'en penses quoi ?" }, { by: 'lea', text: 'tu dis rien' }], { twin: 'AWAY' }).A;
     assert.deepEqual(make(), make());
   });
 }
 
-test('a People that ignores case still cannot match "pe" for the case alias "PE"', () => {
+test('a People that ignores case still cannot match "jo" for the case alias "JO"', () => {
   const sloppy = new FakePeople(makePeopleFile(), makePersonas(), { caseInsensitive: true });
-  assert.equal(sloppy.matchNames('pe ?').length, 1, 'the double does match it');
-  assert.equal(say(sloppy, 'pe ?').humans.pierrel, undefined);
-  assert.equal(say(sloppy, 'PE ?').humans.pierrel?.w, 0.7);
+  assert.equal(sloppy.matchNames('jo ?').length, 1, 'the double does match it');
+  assert.equal(say(sloppy, 'jo ?').humans.jeanol, undefined);
+  assert.equal(say(sloppy, 'JO ?').humans.jeanol?.w, 0.7);
 });
 
 test('namePosition on folded text', () => {

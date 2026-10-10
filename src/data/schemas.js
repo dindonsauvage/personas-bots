@@ -183,6 +183,8 @@ const PersonStatsSchema = z.object({
     pileSame: Prob,
   }),
   affinity: z.record(z.string(), NonNeg),
+  /** §8.1 fatigue denominator: P's p90 of own turns per 10 min in a channel (pipeline step 05); absent = 3. */
+  fatigue: z.object({ p90Per10Min: z.number().positive() }).optional(),
   initiative: z.object({ openerRatePerHour: PerHow, quietGapMinMedian: NonNeg, pingRate: Prob }),
   aliasesUsedFor: z.record(z.string(), z.array(z.string())),
 }).meta({ id: 'PersonStats', title: 'data/stats/<personId>.json (§20)' });
@@ -316,12 +318,17 @@ const ProviderSchema = z.strictObject({
 const RouteSchema = z.strictObject({
   provider: Id,
   model: Id,
-  // AMENDMENTS A1: used when the provider answers 403 tier_not_allowed for `model`.
+  // AMENDMENTS A1: used when the provider refuses `model` (403 tier_not_allowed, or a 429 with a zero quota).
   fallbackModel: Id.nullable().default(null),
+  /** AMENDMENTS A1-bis: max call starts per second on this route; the client keeps min(route, llm.rps). null = llm.rps only. */
+  rps: z.number().positive().nullable().default(null),
 });
 
-/** @param {string} model @param {string|null} [fallbackModel] */
-const route = (model, fallbackModel = null) => RouteSchema.prefault({ provider: 'mistral', model, fallbackModel });
+/**
+ * A route with its A1-bis defaults (used only when the route is absent from the config).
+ * @param {string} model @param {string|null} fallbackModel @param {number|null} rps
+ */
+const route = (model, fallbackModel, rps) => RouteSchema.prefault({ provider: 'mistral', model, fallbackModel, rps });
 
 /** USD per 1M tokens: [input, output] or [input, output, cachedInput]. */
 const PriceSchema = z.array(NonNeg).min(2).max(3);
@@ -348,14 +355,20 @@ const LlmSchema = z.strictObject({
       capabilities: { n: true, penalties: true, seed: true, moderation: true, jsonObject: true },
     },
   })),
+  /**
+   * AMENDMENTS A1-bis (free tier, measured 2026-10-10: small and medium have a zero quota, Large is tier-blocked,
+   * ministral-14b 30 req/min, ministral-8b 188, embed 60, moderation 100). The fallbacks answer until the plan is
+   * upgraded; nothing else changes then. `replyAddressed` null = the reply route; `vision` null = disabled.
+   */
   routes: section({
-    reply: route('mistral-large-2512', 'mistral-small-latest'),
+    reply: route('mistral-large-2512', 'ministral-14b-latest', 0.4),
     replyAddressed: RouteSchema.nullable().default(null),
-    cheap: route('mistral-small-latest'),
-    embed: route('mistral-embed'),
-    moderation: route('mistral-moderation-2603'),
-    vision: route('mistral-small-latest'),
-    judge: route('mistral-medium-latest'),
+    cheap: route('ministral-14b-latest', 'ministral-8b-latest', 0.4),
+    embed: route('mistral-embed', null, 0.9),
+    moderation: route('mistral-moderation-2603', null, 1.5),
+    vision: RouteSchema.nullable().default(null),
+    // the real judging goes through the A5 Claude agents; the fallback shares ministral-14b's 30 req/min
+    judge: route('mistral-large-2512', 'ministral-14b-latest', 0.4),
   }),
   prices: z.record(z.string(), PriceSchema).default(() => structuredClone(DEFAULT_PRICES)),
   /** How long a tier-blocked primary model is skipped before it is retried (A1: 1 h). */
@@ -534,7 +547,14 @@ const GlobalConfigSchema = z.strictObject({
     ownerIds: z.array(Id).default(() => []),
     controlChannel: z.string().min(1).default('bot-control'),
   }),
-  health: section({ port: z.number().int().min(0).max(65535).default(8080) }),
+  /**
+   * src/obs/health.js. port 0 disables the endpoint. Loopback by default (AMENDMENTS A7.9): enough for a Docker
+   * HEALTHCHECK run inside the container; "0.0.0.0" lets a monitor outside the container reach it.
+   */
+  health: section({
+    port: z.number().int().min(0).max(65535).default(8080),
+    host: z.string().min(1).default('127.0.0.1'),
+  }),
   log: section({
     level: z.enum(['error', 'warn', 'info', 'debug']).default('info'),
     traceRetentionDays: PosInt.default(14),
@@ -543,6 +563,10 @@ const GlobalConfigSchema = z.strictObject({
     /** channel-name regexes never mined (§11.1) */
     excludeChannels: z.array(RegexPattern).default(() => []),
   }),
+}).superRefine((g, ctx) => {
+  if (g.vision.enabled && g.llm.routes.vision === null) {
+    ctx.addIssue({ code: 'custom', message: 'vision.enabled demande une route llm.routes.vision', path: ['llm', 'routes', 'vision'] });
+  }
 }).meta({ id: 'GlobalConfig', title: 'data/config.json, version 2 (§19.1)' });
 
 // ───────────────────────────── §19.2 persona config ─────────────────────────────

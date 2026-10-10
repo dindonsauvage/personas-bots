@@ -1,0 +1,301 @@
+'use strict';
+/**
+ * Persona bible (SPEC §20 format, §10.2 use): `data/bibles/<personaId>.md`, French, written offline and reviewed (H4).
+ *
+ *   ---                                  front matter (BibleFrontmatterSchema)
+ *   personaId: exemple
+ *   …
+ *   ---
+ *   ## Noyau / ## Voix / ## Humour / ## Ne fait jamais / ## Méta      free text
+ *   ## Opinions     - sujet [mots-clés: a, b] : position (époque)
+ *   ## Intérêts     - sujet [mots-clés: …]
+ *   ## Relations    ### <personId> + text
+ *   ## Lore         ### titre [mots-clés: …] [personnes: …] + text
+ *   ## À éviter     - terme ou sujet privé (never injected: it feeds the denylist)
+ *
+ * Headings are matched without case or accents, and a trailing note in parentheses is ignored
+ * ("## Noyau (≤200 mots)"). Unknown sections are ignored.
+ * selectBible picks what the prompt injects for the current window: ≤ 4 opinions and ≤ 4 lore entries whose
+ * keywords occur in the window (lore about the people present first), and the relations of the people present.
+ * Pure: the text comes from the injected loader (AMENDMENTS A7.2).
+ */
+const { BibleFrontmatterSchema, parseOrThrow } = require('../data/schemas');
+const { foldText } = require('../core/normalize');
+const { estimateTokens } = require('../core/render');
+
+/** @typedef {import('../types').Bible} Bible */
+/** @typedef {import('../types').PersonId} PersonId */
+/** @typedef {Bible['opinions'][number]} Opinion */
+/** @typedef {Bible['lore'][number]} LoreEntry */
+
+/** §10.2 limits. */
+const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 4, relationTokens: 50 });
+
+/** Folded heading → section key. */
+const SECTION_KEYS = /** @type {const} */ ({
+  noyau: 'noyau',
+  voix: 'voix',
+  humour: 'humour',
+  'ne fait jamais': 'neFaitJamais',
+  opinions: 'opinions',
+  interets: 'interets',
+  relations: 'relations',
+  lore: 'lore',
+  meta: 'meta',
+  'a eviter': 'aEviter',
+});
+
+/** @typedef {typeof SECTION_KEYS[keyof typeof SECTION_KEYS]} SectionKey */
+
+/** "[mots-clés: a, b]" / "[mots clés : …]" / "[personnes: …]" tags. */
+const TAG_RE = /\[\s*(mots?[\s-]*cl[ée]s|personnes)\s*:\s*([^\]]*)\]/giu;
+
+/** @param {string} msg */
+function bibleError(msg) {
+  const err = new Error(`bible : ${msg}`);
+  err.name = 'ConfigError';
+  return err;
+}
+
+/**
+ * Minimal YAML front matter: `key: value` lines, optional quotes, `#` comments.
+ * @param {string} block
+ * @returns {Record<string, string>}
+ */
+function parseFrontmatter(block) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const raw of block.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    let v = m[2].trim();
+    const q = /^(["'])(.*)\1(?:\s+#.*)?$/.exec(v);
+    if (q) v = q[2];
+    else v = v.replace(/\s+#.*$/, '').trim();
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+/** @param {string} heading text after "## " */
+function sectionKeyOf(heading) {
+  const k = foldText(heading.replace(/\(.*\)\s*$/u, '')).replace(/[^a-z ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return /** @type {Record<string, SectionKey>} */ (SECTION_KEYS)[k] ?? null;
+}
+
+/** @param {string} s */
+const splitList = (s) => s.split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+
+/**
+ * Removes the tags from a line and returns them.
+ * @param {string} s
+ * @returns {{ rest: string, keywords: string[], persons: string[] }}
+ */
+function takeTags(s) {
+  /** @type {string[]} */
+  const keywords = [];
+  /** @type {string[]} */
+  const persons = [];
+  const rest = s.replace(TAG_RE, (_, kind, list) => {
+    (foldText(kind).startsWith('personnes') ? persons : keywords).push(...splitList(list));
+    return ' ';
+  });
+  return { rest: rest.replace(/\s+/g, ' ').trim(), keywords, persons };
+}
+
+/** @param {string[]} lines */
+const textOf = (lines) => lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+/** "- item" lines (continuation lines are appended to the previous item). @param {string[]} lines */
+function listItems(lines) {
+  /** @type {string[]} */
+  const items = [];
+  for (const l of lines) {
+    const m = /^\s*[-*•]\s+(.*)$/.exec(l);
+    if (m) items.push(m[1].trim());
+    else if (l.trim() && items.length) items[items.length - 1] += ` ${l.trim()}`;
+  }
+  return items.filter(Boolean);
+}
+
+/**
+ * "sujet [mots-clés: a, b] : position (époque)".
+ * @param {string} item
+ * @returns {Opinion|null}
+ */
+function parseOpinion(item) {
+  const { rest, keywords } = takeTags(item);
+  const m = /^(.*?)\s*:\s+(.*)$/su.exec(rest) ?? /^(.*?)\s*:(.*)$/su.exec(rest);
+  const subject = (m ? m[1] : rest).trim();
+  let position = (m ? m[2] : '').trim();
+  /** @type {string|null} */
+  let era = null;
+  const e = /\s*\(([^()]*)\)\s*$/u.exec(position);
+  if (e && e.index > 0) {
+    era = e[1].trim() || null;
+    position = position.slice(0, e.index).trim();
+  }
+  if (!subject) return null;
+  return { subject, keywords: keywords.length ? keywords : [subject], position, era };
+}
+
+/**
+ * "### heading" blocks inside a section.
+ * @param {string[]} lines
+ * @returns {{ heading: string, lines: string[] }[]}
+ */
+function subsections(lines) {
+  /** @type {{ heading: string, lines: string[] }[]} */
+  const out = [];
+  for (const l of lines) {
+    const m = /^###\s+(.*)$/.exec(l.trim());
+    if (m) out.push({ heading: m[1].trim(), lines: [] });
+    else if (out.length) out[out.length - 1].lines.push(l);
+  }
+  return out;
+}
+
+/**
+ * Parses a bible file (front matter validated with the §20 schema).
+ * @param {string} md
+ * @returns {Bible}
+ */
+function parseBible(md) {
+  const text = String(md ?? '').replace(/^﻿/, '').replace(/\r\n?/g, '\n');
+  const fm = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
+  if (!fm) throw bibleError('front matter « --- » absent');
+  const front = parseOrThrow(BibleFrontmatterSchema, parseFrontmatter(fm[1]), 'bible (front matter)');
+
+  /** @type {Partial<Record<SectionKey, string[]>>} */
+  const sections = {};
+  /** @type {string[]|null} */
+  let cur = null;
+  for (const line of text.slice(fm[0].length).split('\n')) {
+    const h = /^##(?!#)\s*(.*)$/.exec(line.trim());
+    if (h) {
+      const key = sectionKeyOf(h[1]);
+      cur = key ? (sections[key] ??= []) : null;
+      continue;
+    }
+    cur?.push(line);
+  }
+  const lines = (/** @type {SectionKey} */ k) => sections[k] ?? [];
+
+  /** @type {Record<PersonId, string>} */
+  const relations = {};
+  for (const s of subsections(lines('relations'))) {
+    const id = s.heading.replace(/\(.*\)\s*$/u, '').trim().toLowerCase();
+    const body = textOf(s.lines);
+    if (id && body) relations[id] = body;
+  }
+
+  return {
+    front,
+    noyau: textOf(lines('noyau')),
+    voix: textOf(lines('voix')),
+    humour: textOf(lines('humour')),
+    neFaitJamais: textOf(lines('neFaitJamais')),
+    opinions: listItems(lines('opinions')).map(parseOpinion).filter((o) => o !== null),
+    interets: listItems(lines('interets')).map((item) => {
+      const { rest, keywords } = takeTags(item);
+      const subject = rest.replace(/\s*:.*$/su, '').trim();
+      return { subject, keywords: keywords.length ? keywords : [subject] };
+    }).filter((i) => i.subject),
+    relations,
+    lore: subsections(lines('lore')).map((s) => {
+      const { rest, keywords, persons } = takeTags(s.heading);
+      return { title: rest, keywords, persons: persons.map((p) => p.toLowerCase()), text: textOf(s.lines) };
+    }).filter((l) => l.title && l.text),
+    meta: textOf(lines('meta')),
+    aEviter: listItems(lines('aEviter')),
+  };
+}
+
+// ───────────────────────────── selection for the prompt ─────────────────────────────
+
+/** @type {Map<string, RegExp>} */
+const KEYWORD_RES = new Map();
+
+/** Whole-word test of a keyword (folded) in folded text. @param {string} keyword @returns {RegExp|null} */
+function keywordRe(keyword) {
+  const k = foldText(keyword).trim();
+  if (k.length < 2) return null;
+  let re = KEYWORD_RES.get(k);
+  if (!re) {
+    const src = k.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&').replace(/\s+/g, '\\s+');
+    re = new RegExp(`(?<![\\p{L}\\p{N}])${src}(?![\\p{L}\\p{N}])`, 'u');
+    KEYWORD_RES.set(k, re);
+  }
+  return re;
+}
+
+/**
+ * Number of distinct keywords present in the folded window.
+ * @param {readonly string[]} keywords
+ * @param {string} windowFolded
+ */
+function keywordHits(keywords, windowFolded) {
+  let n = 0;
+  for (const k of new Set(keywords)) if (keywordRe(k)?.test(windowFolded)) n++;
+  return n;
+}
+
+/**
+ * Cuts a text to about `maxTokens` (chars / 3.6) on a word boundary.
+ * @param {string} s
+ * @param {number} maxTokens
+ */
+function clipTokens(s, maxTokens) {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  if (estimateTokens(flat) <= maxTokens) return flat;
+  const cut = flat.slice(0, Math.floor(maxTokens * 3.6) - 1);
+  const sp = cut.lastIndexOf(' ');
+  return `${(sp > cut.length / 2 ? cut.slice(0, sp) : cut).replace(/[\s,;:.]+$/u, '')}…`;
+}
+
+/**
+ * @typedef {object} BibleSelection
+ * @property {Opinion[]} opinions  ≤ 4, by keyword hits
+ * @property {{ personId: PersonId, text: string }[]} relations  ≤ 6, in `peopleInWindow` order, ≤ 50 tokens each
+ * @property {LoreEntry[]} lore  ≤ 4, keyword match required, entries about the people present first
+ */
+
+/**
+ * §10.2: what the prompt injects for this window.
+ * @param {Bible} bible
+ * @param {{ peopleInWindow: readonly PersonId[], windowFolded: string }} o  people present, addressee first
+ * @returns {BibleSelection}
+ */
+function selectBible(bible, { peopleInWindow, windowFolded }) {
+  const folded = foldText(windowFolded ?? '');
+  const present = new Set(peopleInWindow);
+
+  const opinions = bible.opinions
+    .map((o, i) => ({ o, i, hits: keywordHits(o.keywords, folded) }))
+    .filter((x) => x.hits > 0)
+    .sort((a, b) => b.hits - a.hits || a.i - b.i)
+    .slice(0, LIMITS.opinions)
+    .map((x) => x.o);
+
+  /** @type {{ personId: PersonId, text: string }[]} */
+  const relations = [];
+  for (const pid of peopleInWindow) {
+    if (relations.length >= LIMITS.relations) break;
+    if (pid === bible.front.personId || relations.some((r) => r.personId === pid)) continue;
+    const text = bible.relations[pid];
+    if (text) relations.push({ personId: pid, text: clipTokens(text, LIMITS.relationTokens) });
+  }
+
+  const lore = bible.lore
+    .map((l, i) => ({ l, i, hits: keywordHits(l.keywords, folded), people: l.persons.filter((p) => present.has(p)).length }))
+    .filter((x) => x.hits > 0)
+    .sort((a, b) => Number(b.people > 0) - Number(a.people > 0) || b.hits - a.hits || b.people - a.people || a.i - b.i)
+    .slice(0, LIMITS.lore)
+    .map((x) => x.l);
+
+  return { opinions, relations, lore };
+}
+
+module.exports = { parseBible, selectBible, parseFrontmatter, keywordHits, clipTokens, LIMITS };

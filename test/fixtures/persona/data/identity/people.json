@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "persons": [
+    {
+      "personId": "camille",
+      "firstName": "Camille",
+      "pronoun": "elle",
+      "userIds": [
+        "100000000000000001"
+      ],
+      "aliases": [
+        {
+          "a": "camille",
+          "m": "word"
+        },
+        {
+          "a": "cam",
+          "m": "word"
+        }
+      ],
+      "personaId": "exemple"
+    },
+    {
+      "personId": "alex",
+      "firstName": "Alex",
+      "pronoun": "il",
+      "userIds": [
+        "100000000000000002"
+      ],
+      "aliases": [
+        {
+          "a": "alex",
+          "m": "word"
+        },
+        {
+          "a": "AX",
+          "m": "case"
+        }
+      ],
+      "personaId": null
+    },
+    {
+      "personId": "sam",
+      "firstName": "Sam",
+      "pronoun": "il",
+      "userIds": [
+        "100000000000000003"
+      ],
+      "aliases": [
+        {
+          "a": "sam",
+          "m": "vocativeOnly"
+        }
+      ],
+      "personaId": null
+    },
+    {
+      "personId": "lea",
+      "firstName": "Léa",
+      "pronoun": "elle",
+      "userIds": [
+        "100000000000000004"
+      ],
+      "aliases": [
+        {
+          "a": "léa",
+          "m": "word"
+        }
+      ],
+      "personaId": "lea-bot"
+    }
+  ],
+  "thirdPartyBotIds": [],
+  "legacyPersonaBotIds": []
+}

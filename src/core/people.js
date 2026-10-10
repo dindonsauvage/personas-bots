@@ -37,7 +37,8 @@ const { compileLexicons } = require('./lexicons');
  * @property {PersonId} personId
  * @property {number} start  index in foldText(input)
  * @property {number} end  exclusive
- * @property {boolean} vocative  start or end of a sentence, or right before "," "?" "!" (§7.1)
+ * @property {boolean} vocative  start or end of a sentence, or right before "," "?" "!" (§7.1); a hint only,
+ *   addressing applies its own position rules
  * @property {boolean} thirdPerson  followed by third-person grammar (il, elle, a, est, avait…): a reference
  * @property {'word'|'case'|'vocativeOnly'} m  mode of the alias that matched
  */
@@ -47,13 +48,13 @@ const WORD_CHAR = /[\p{L}\p{N}]/u;
 const MAX_REMEMBERED = 5000;
 const DAY_MS = 86_400_000;
 
-/** Words that may precede a vocative name at the start of a sentence ("eh julien", "oh bah julien"). */
+/** Words that may precede a vocative name at the start of a sentence ("eh camille", "oh bah camille"). */
 const LEAD_INTERJECTIONS = new Set([
   'yo', 'wesh', 'eh', 'he', 'oh', 'ho', 'hey', 'ah', 'bah', 'ben', 'bon', 'mais', 'oui', 'ouais', 'non', 'nan', 'merci',
   'stp', 'svp', 'dis', 'tiens', 'ok', 'okay', 'salut', 'slt', 'coucou', 'cc', 'bonjour', 'bjr', 'bonsoir', 'bsr', 'allo',
   'alors', 'allez', 'aller', 'hello', 're', 'ptn', 'putain', 'frero', 'gros', 'mec', 'ow', 'oe', 'et', 'toi',
 ]);
-/** Words that may follow a vocative name at the end of a message ("viens julien stp", "bien joué julien mdr"). */
+/** Words that may follow a vocative name at the end of a message ("viens camille stp", "bien joué camille mdr"). */
 const TAIL_INTERJECTIONS = new Set(['stp', 'svp', 'pls', 'merci', 'frero', 'frere', 'gros', 'mec', 'wesh', 'quoi', 'hein', 'la', 'non', 'oh']);
 const THIRD_PERSON = /^\s*,?\s*(?:il|elle|a|est|avait|etait|va|fait|dit|sera|serait|aurait)(?![\p{L}\p{N}])/u;
 
@@ -74,7 +75,7 @@ const INVISIBLE = new RegExp(`[${[[0x00, 0x1f], [0x7f, 0x7f], [0x200b, 0x200f], 
 /**
  * Display name as it may appear in a label: no control or zero-width characters, no markup or
  * characters of the transcript format, at most 24 characters. Parentheses go too, so that a nickname
- * cannot pose as a label suffix ("Julien (le vrai)", "Léa (bot)").
+ * cannot pose as a label suffix ("Camille (le vrai)", "Léa (bot)").
  * @param {string|null|undefined} s
  */
 function sanitizeName(s) {
@@ -102,7 +103,7 @@ function isVocative(folded, start, end) {
   const sentence = folded.slice(0, start).split(/[.!?\n]/).pop() ?? '';
   const lead = words(sentence);
   if (lead.length === 0 || (lead.length <= 2 && lead.every((w) => LEAD_INTERJECTIONS.has(w)))) return true;
-  // A "." does not end the vocative zone: "j'ai vu julien. il…" is a reference.
+  // A "." does not end the vocative zone: "j'ai vu camille. il…" is a reference.
   const tail = words(after.split(/[!?\n]/)[0]);
   return tail.length <= 2 && tail.every((w) => TAIL_INTERJECTIONS.has(w) || LEX.isLaughToken(w));
 }
@@ -365,10 +366,13 @@ class People {
   // ───────────── names in text ─────────────
 
   /**
-   * Plain aliases of persons in a text (§7.1). `m:'case'` aliases (e.g. "PE") need the case: pass the
+   * Plain aliases of persons in a text (§7.1). `m:'case'` aliases (e.g. "JO") need the case: pass the
    * normalized text itself, or an already folded text plus `caseKept`, the same text folded without
-   * lowercasing (same length, char for char). `vocativeOnly` aliases are returned only at a vocative
-   * position. Spans covered by a bot alias ("faux julien", "julien (bot)") are not names of the human.
+   * lowercasing (same length, char for char). Spans covered by a bot alias ("faux camille", "camille (bot)")
+   * are not names of the human.
+   * Every match is returned, `vocativeOnly` aliases included, with this module's `vocative` hint
+   * (AMENDMENTS A7.3): filtering is the caller's job (core/addressing.js keeps a `vocativeOnly` alias only at a
+   * vocative position by its own rules, e.g. names joined by "et" share one: "camille et sam vous venez ?").
    * @param {string} text
    * @param {string} [caseKept]
    * @returns {NameMatch[]} positions in foldText(text)
@@ -385,9 +389,7 @@ class People {
       const hay = al.m === 'case' ? cased : folded;
       for (const { start, end } of occurrences(hay, folded, al.m === 'case' ? al.cased : al.folded)) {
         if (botSpans.some((s) => start < s.end && end > s.start)) continue;
-        const vocative = isVocative(folded, start, end);
-        if (al.m === 'vocativeOnly' && !vocative) continue;
-        found.push({ personId: al.personId, start, end, vocative, thirdPerson: THIRD_PERSON.test(folded.slice(end)), m: al.m });
+        found.push({ personId: al.personId, start, end, vocative: isVocative(folded, start, end), thirdPerson: THIRD_PERSON.test(folded.slice(end)), m: al.m });
       }
     }
     return pruneOverlaps(found, (m) => m.personId);
@@ -414,7 +416,7 @@ class People {
   }
 
   /**
-   * "@Name" written by a persona → the Discord user to mention (§14 step 11). "Julien (bot)" or a bot alias
+   * "@Name" written by a persona → the Discord user to mention (§14 step 11). "Camille (bot)" or a bot alias
    * gives the persona's bot account; a first name or alias gives the human. Ambiguous or unknown → null.
    * @param {string} name
    * @returns {{ userId: string, kind: 'human'|'persona' } | null}

@@ -26,7 +26,7 @@ const IMAGE = [{ kind: /** @type {const} */ ('image'), label: '[image]' }];
 
 test('question: "?", interrogative starts (after interjections or laughs), never inside placeholders or URLs', () => {
   for (const text of [
-    'PE ?', 'tu viens ce soir', 'est-ce que qqn a vu le match', 'bah pourquoi il a fait ça', 'mdr qui a fait ça',
+    'JO ?', 'tu viens ce soir', 'est-ce que qqn a vu le match', 'bah pourquoi il a fait ça', 'mdr qui a fait ça',
     "c'est quoi ce jeu", 'vous faites quoi', 'qqn chaud pour une game', 'chaud pour une game', "ok. y'a qui ce soir",
   ]) assert.equal(info(text).question, true, text);
   for (const text of ["j'ai mangé des pâtes", 'celui qui perd paye', 'il est nul camille', 'bien joué']) {
@@ -131,7 +131,7 @@ test('commands, deleted, system and external-bot messages are not speech', () =>
 });
 
 test('isTrivialTurn (§9.3): laugh-only, emoji-only or ≤ 2 tokens, never with media', () => {
-  for (const text of ['ouais grave', 'mdr', '😂', 'ok', '?', 'PE ?']) assert.equal(isTrivialTurn(turn({ text })), true, text);
+  for (const text of ['ouais grave', 'mdr', '😂', 'ok', '?', 'JO ?']) assert.equal(isTrivialTurn(turn({ text })), true, text);
   for (const text of ['ok je vois ce que tu veux dire', 'non mais sérieux']) assert.equal(isTrivialTurn(turn({ text })), false, text);
   assert.equal(isTrivialTurn(turn({ text: '[image]', media: IMAGE })), false);
 });

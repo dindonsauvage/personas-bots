@@ -1,0 +1,235 @@
+'use strict';
+/**
+ * WP12: the prompt builder (SPEC §10) on the synthetic fixture index and bible: a full prompt snapshot, the
+ * builder invariants (strict alternation ending on user, no live line as an assistant turn, budget drops F, D, G
+ * then shots down to 4) and the §10.3/§10.5 variants.
+ * Snapshot: test/fixtures/persona/prompt.snapshot.txt — rewrite it with UPDATE_SNAPSHOTS=1 after a deliberate change.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { buildMessages, assertAlternation, NO_COMMIT_LINE, twinLine, bucketText, shotMessages } = require('../../src/persona/promptBuilder');
+const { keyText } = require('../../src/persona/retrieval');
+const { estimateTokens } = require('../../src/core/render');
+const { hashEmbedding } = require('../../src/llm/providers/stub');
+const { makeRng } = require('../../src/core/rng');
+const { loadPersona, liveScene, liveTurn, makePlan, NOW, SPAM, IDS, paris } = require('./helpers');
+
+/** @typedef {import('../../src/persona/promptBuilder').BuildInput} BuildInput */
+
+const SNAPSHOT = path.join(__dirname, '..', 'fixtures', 'persona', 'prompt.snapshot.txt');
+
+/** @type {Awaited<ReturnType<typeof loadPersona>>|null} */
+let loaded = null;
+async function setup() {
+  loaded ??= await loadPersona();
+  return loaded;
+}
+test.after(() => loaded?.persona.close());
+
+/**
+ * Shots + input of the live scene.
+ * @param {Partial<BuildInput>} [o]
+ * @param {{ extraTurns?: import('../../src/types').Turn[] }} [x]
+ */
+async function sceneInput(o = {}, x = {}) {
+  const { persona, people } = await setup();
+  const { turns, transcript, anchorId } = liveScene(people);
+  for (const t of x.extraTurns ?? []) transcript.upsert(t);
+  const all = transcript.turns();
+  const plan = o.plan ?? makePlan();
+  const shots = await /** @type {import('../../src/persona/retrieval').Retriever} */ (persona.retriever).search({
+    keyText: keyText(all, (t) => people.authorLabel(t.author, null)),
+    ctxLast: turns[turns.length - 1].text,
+    plan,
+    anchorAuthor: { personId: 'alex', userId: IDS.alex },
+    channelKind: SPAM.kind,
+    now: NOW,
+    rng: makeRng('prompt-test'),
+    personaId: 'exemple',
+    channelId: SPAM.id,
+    liveConvId: 1,
+  }, async (text) => hashEmbedding(text, 1024));
+  /** @type {BuildInput} */
+  const input = {
+    persona,
+    plan,
+    liveTurns: transcript.window({ pinIds: [anchorId] }),
+    shots,
+    memory: null,
+    mode: null,
+    channel: { name: SPAM.name },
+    now: NOW,
+    twinState: plan.twin,
+    people,
+    twinLastTs: NOW - 3 * 86_400_000,
+    guildName: 'Serveur de test',
+    pinIds: [anchorId],
+    lookup: (id) => transcript.get(id),
+    addresseeId: 'alex',
+    ...o,
+  };
+  return { input, turns, shots, people, persona };
+}
+
+/** @param {{ role: string, content: string }[]} messages */
+const asText = (messages) => messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n') + '\n';
+
+test('snapshot: the full prompt of the fixture scene (system, 8 shots, live message)', async () => {
+  const { input } = await sceneInput({
+    memory: {
+      summary: 'Alex et Sam parlaient du nouveau mode de osu.',
+      facts: [
+        { subject: 'alex', category: 'jeux', text: 'a fini le niveau 3 du nouveau mode' },
+        { subject: 'camille', category: 'jeux', text: 'fait sur la jumelle : ne doit jamais sortir' },
+      ],
+      selfClaims: ['le mode taiko est surcoté'],
+    },
+  });
+  const { messages, meta } = buildMessages(input);
+  const text = asText(messages);
+  if (process.env.UPDATE_SNAPSHOTS === '1') fs.writeFileSync(SNAPSHOT, text);
+  assert.ok(fs.existsSync(SNAPSHOT), 'snapshot absent : lancer avec UPDATE_SNAPSHOTS=1');
+  assert.equal(text, fs.readFileSync(SNAPSHOT, 'utf8').replace(/\r\n/g, '\n'));
+  assert.equal(messages.length, 1 + 2 * 8 + 1);
+  assert.deepEqual(meta.sections, ['A', 'B', 'C', 'D', 'E', 'G', 'H', 'I']);
+  assert.deepEqual(meta.dropped, []);
+  assert.doesNotMatch(text, /jumelle/, 'facts about the twin are never given to her bot');
+  assert.doesNotMatch(text, /terme-prive-test|sujet privé/, 'the bible "À éviter" list is never injected');
+});
+
+test('invariants: strict alternation ending on user; assistant turns are only real shot replies', async () => {
+  const { input, turns, shots } = await sceneInput();
+  const { messages } = buildMessages(input);
+  assertAlternation(messages);
+  assert.equal(messages[0].role, 'system');
+  assert.equal(messages[messages.length - 1].role, 'user');
+  const assistants = messages.filter((m) => m.role === 'assistant').map((m) => m.content);
+  assert.deepEqual(assistants, shots.map((s) => s.target.join('\n')));
+  // every live line — the persona's own bot line included — is inside the final user message, labelled
+  const live = messages[messages.length - 1].content;
+  for (const t of turns) assert.ok(live.includes(t.text), t.text);
+  assert.match(live, /\[21:38\] Camille \(toi\) : ptdr/);
+  assert.match(live, /\[21:31\] Léa \(bot\) : moi j'ai fini le mode taiko/);
+  assert.ok(!assistants.some((a) => a.includes("t'en penses quoi")));
+});
+
+test('assertAlternation rejects broken layouts', () => {
+  const sys = { role: /** @type {const} */ ('system'), content: 's' };
+  const u = { role: /** @type {const} */ ('user'), content: 'u' };
+  const a = { role: /** @type {const} */ ('assistant'), content: 'a' };
+  assert.doesNotThrow(() => assertAlternation([sys, u, a, u]));
+  assert.throws(() => assertAlternation([sys, u, a]), /dernier message/);
+  assert.throws(() => assertAlternation([sys, u, u]), /alternance/);
+  assert.throws(() => assertAlternation([u, a, u]), /system/);
+  assert.throws(() => assertAlternation([sys, u, { ...a, content: ' ' }, u]), /vide/);
+});
+
+test('budgets: sections F, D, G are dropped in that order, then shots down to 4 (anchors kept)', async () => {
+  const { people } = await setup();
+  const extra = [liveTurn({ id: '700000000000000006', by: 'sam', text: 'et le quiz de jeudi ? après le raid', at: paris(21, 41) }, people)];
+  const memory = { summary: 'Ils parlaient de osu.', facts: [], selfClaims: [] };
+  const { input } = await sceneInput({ memory }, { extraTurns: extra });
+  const full = buildMessages(input);
+  assert.deepEqual(full.meta.sections, ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']);
+  const sys = full.meta.tokens.system;
+  const sections = full.messages[0].content.split('\n\n# ').map((s, i) => (i ? `# ${s}` : s));
+  /** System tokens without the sections whose heading starts with one of `drop`. @param {string[]} drop */
+  const without = (drop) => estimateTokens(sections.filter((s) => !drop.some((h) => s.startsWith(h))).join('\n\n'));
+  assert.equal(without([]), sys);
+
+  assert.deepEqual(buildMessages({ ...input, budgets: { system: sys - 1 } }).meta.dropped, ['F']);
+  assert.deepEqual(buildMessages({ ...input, budgets: { system: without(['# LORE']) } }).meta.dropped, ['F']);
+  assert.deepEqual(buildMessages({ ...input, budgets: { system: without(['# LORE']) - 1 } }).meta.dropped, ['F', 'D']);
+  const all3 = buildMessages({ ...input, budgets: { system: without(['# LORE', '# CE QUE TU PENSES']) - 1 } });
+  assert.deepEqual(all3.meta.dropped, ['F', 'D', 'G']);
+  assert.deepEqual(all3.meta.sections, ['A', 'B', 'C', 'E', 'H', 'I'], 'A/B/C/E/H/I are never dropped');
+  assert.deepEqual(buildMessages({ ...input, budgets: { system: 10 } }).meta.sections, ['A', 'B', 'C', 'E', 'H', 'I']);
+
+  const shotsTight = buildMessages({ ...input, budgets: { shots: 1 } });
+  assert.equal(shotsTight.meta.shotIds.length, 4, 'never fewer than 4 shots');
+  assert.equal(shotsTight.meta.shotsDropped, full.meta.shotIds.length - 4);
+  assert.deepEqual(shotsTight.meta.shotIds.slice(0, 2), full.meta.shotIds.slice(0, 2), 'anchors kept');
+  // the best situational shots survive (the last ones of the ascending order)
+  assert.deepEqual(shotsTight.meta.shotIds.slice(2), full.meta.shotIds.slice(-2));
+  assertAlternation(shotsTight.messages);
+
+  const totalTight = buildMessages({ ...input, budgets: { total: full.meta.tokens.total - 1 } });
+  assert.deepEqual(totalTight.meta.dropped, ['F'], 'the total budget drops F first too');
+});
+
+test('cue variants: noCommit line, mode cue suffix and section, regeneration cue, bucket texts', async () => {
+  const mode = {
+    id: 'test',
+    promptSection: () => '# MODE TEST\nSection du mode.',
+    cueSuffix: () => ' Suffixe du mode.',
+  };
+  const { input } = await sceneInput({ plan: makePlan({ noCommit: true, bucket: 'XS', parts: 1 }), mode, extraCue: ' Plus court.' });
+  const { messages, meta } = buildMessages(input);
+  const live = messages[messages.length - 1].content;
+  assert.ok(live.endsWith(`— à toi (Camille). Alex te pose une question. Longueur : très court (1–3 mots), 1 message(s).${NO_COMMIT_LINE} Suffixe du mode. Plus court.`));
+  assert.ok(meta.sections.indexOf('M') === meta.sections.indexOf('H') - 1, 'mode section right before RÈGLES');
+  assert.match(messages[0].content, /# MODE TEST\nSection du mode\.\n\n# RÈGLES/);
+  // §18: a mode section is capped at 200 tokens (whole lines)
+  const long = { id: 'long', promptSection: () => ['# MODE LONG', ...Array.from({ length: 80 }, (_, i) => `ligne ${i} du mode, assez longue`)].join('\n') };
+  const clipped = buildMessages({ ...input, mode: long }).messages[0].content.split('\n\n').find((s) => s.startsWith('# MODE LONG')) ?? '';
+  assert.ok(estimateTokens(clipped) <= 200 && clipped.split('\n').length > 5);
+  assert.deepEqual(['XS', 'S', 'M', 'L', 'XL'].map((b) => bucketText(/** @type {any} */ (b))), [
+    'très court (1–3 mots)', 'court (4–8 mots)', 'moyen (9–20 mots)', 'long (21–45 mots)', 'très long',
+  ]);
+});
+
+test('the twin line follows the live twinState (late binding), not the state at plan time', async () => {
+  const { input } = await sceneInput({ plan: makePlan({ twin: 'AWAY' }), twinState: 'HERE' });
+  const live = buildMessages(input).messages.at(-1)?.content ?? '';
+  assert.match(live, /^\[maintenant — [^\n]*\]\nLe vrai Camille est là et lit\.\n/);
+  const { input: noLive } = await sceneInput({ plan: makePlan({ twin: 'ELSEWHERE' }), twinState: undefined });
+  assert.match(buildMessages(noLive).messages.at(-1)?.content ?? '', /\nLe vrai Camille est connecté ailleurs sur le serveur\.\n/);
+});
+
+test('a multi-line real message stays one assistant line (one line = one message; never a "\\n\\n" stop)', async () => {
+  const { people } = await setup();
+  const shot = {
+    unitId: 900, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
+    ctxRender: '[20:00] Alex : ça dit quoi', target: ['ligne un\n\nligne deux', '  ok  '], bucket: /** @type {const} */ ('S'),
+    parts: 2, ctxType: /** @type {const} */ ('statement'), score: 0.5,
+  };
+  const [user, assistant] = shotMessages(shot, { firstName: 'Camille', people, tz: 'Europe/Paris' });
+  assert.equal(assistant.content, 'ligne un ligne deux\nok');
+  assert.ok(!assistant.content.includes('\n\n'));
+  assert.match(user.content, /Longueur : court \(4–8 mots\), 2 message\(s\)\.$/);
+});
+
+test('twin lines (§10.3) and the AWAY duration', () => {
+  assert.equal(twinLine('HERE', 'Camille', { now: NOW }), 'Le vrai Camille est là et lit.');
+  assert.equal(twinLine('ELSEWHERE', 'Camille', { now: NOW }), 'Le vrai Camille est connecté ailleurs sur le serveur.');
+  assert.equal(twinLine('AWAY', 'Camille', { now: NOW, lastPostTs: NOW - 3 * 86_400_000 }), "Le vrai Camille n'a rien écrit depuis 3 jours.");
+  assert.equal(twinLine('AWAY', 'Camille', { now: NOW, lastPostTs: null }), "Le vrai Camille n'a rien écrit depuis longtemps.");
+});
+
+test('opener variant (§10.5): last ≤ 10 turns, a gap marker up to now, opener reason', async () => {
+  const { people } = await setup();
+  const many = Array.from({ length: 14 }, (_, i) => liveTurn({
+    id: `71000000000000${String(i).padStart(4, '0')}`, by: i % 2 ? 'sam' : 'alex', text: `message numéro ${i}`, at: paris(18, i),
+  }, people));
+  const plan = makePlan({ ctxType: 'opener', reasonText: "le salon est calme depuis 3 h ; tu lances un truc si t'en as envie", bucket: 'S', parts: 1 });
+  const { input } = await sceneInput({ plan, kind: 'initiative', liveTurns: many, pinIds: [], shots: [] });
+  const { messages } = buildMessages(input);
+  const live = messages[messages.length - 1].content;
+  assert.equal((live.match(/message numéro/g) ?? []).length, 10);
+  assert.doesNotMatch(live, /message numéro 3\b/);
+  assert.match(live, /\[18:13\] Sam : message numéro 13\n— 3 h 30 plus tard —\n— à toi \(Camille\)\. le salon est calme depuis 3 h/);
+  assert.equal(messages.length, 2, 'no shot: system + final user');
+});
+
+test('empty sections are omitted; a persona with pronoun "il" gets the masculine twin sentences', async () => {
+  const { persona, people } = await setup();
+  const bible = { ...persona.bible, noyau: '', opinions: [], lore: [], meta: '' };
+  const { input } = await sceneInput({ persona: { ...persona, bible, pronoun: 'il' }, people });
+  const { messages, meta } = buildMessages(input);
+  assert.deepEqual(meta.sections, ['A', 'C', 'E', 'H', 'I']);
+  assert.match(messages[0].content, /ce qu'il dit fait foi et tu ne parles jamais à sa place/);
+  assert.match(messages[0].content, /- Camille \(le vrai\) : toi en humain\. S'il parle, ce qu'il dit fait foi ; tu ne le répètes pas, tu peux le chambrer\./);
+  assert.match(messages[0].content, /réagis comme Camille le ferait\.\n/);
+});

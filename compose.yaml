@@ -2,5 +2,10 @@ services:
   personas-bots:
     build: .
     restart: always
+    # Secrets and switches (MISTRAL_API_KEY, DISCORD_TOKEN_<ID>, PB_DRY_RUN…), see the README. The .env file stays
+    # out of git (.gitignore); an absent file is fine (Compose 2.24 or later).
+    env_file:
+      - path: .env
+        required: false
     volumes:
       - ${DATA_DIR:?DATA_DIR env variable is mandatory}:/app/data

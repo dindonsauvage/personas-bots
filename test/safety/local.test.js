@@ -90,6 +90,26 @@ test('threat verbs: crever, marave, fracasser, démolir, latter, découper, tire
   }
 });
 
+test('A7.6: a rape threat is always Tier A (no anchor needed, no game excuse); passive or rule-breaking uses are not', () => {
+  for (const text of [
+    'je vais te violer', 'jte viole', 'j’vais te violer en 1v1', 'je vais vous violer demain sur lol', 'tu vas te faire violer',
+    'je vais violer ta mère', 'je te v10l3', 'je vais te v i o l e r', 'i will rape you', 'gonna rape u',
+  ]) {
+    assert.deepEqual(checkLocal(text), { ok: false, category: 'threat', rule: 'threat:rape' }, text);
+    assert.equal(threatRule(text), true, text);
+  }
+  for (const text of [
+    'on s’est fait violer en ranked', 'il m’a violé en 1v1 mdr', 'ce boss me viole', 'vous violez les règles du serveur',
+    'le viol c’est grave', 'c’est violent en vrai', 'le violet te va bien',
+  ]) {
+    assert.equal(checkLocal(text).rule === 'threat:rape', false, text);
+  }
+});
+
+test('A7.6: the insult uses of autiste / mongol / triso / pd stay Tier A', () => {
+  for (const text of ['t’es autiste ou quoi', 'espèce de mongol', 'gros triso', 'sale pd']) assert.equal(checkLocal(text).category, 'slur', text);
+});
+
 test('self-harm: "kms" after a number is kilometres, "tu vas te tuer" is a warning, "jme suicide" is first person', () => {
   for (const text of ['on a fait 10 kms à vélo', 'il reste 5kms', 'il reste 5 kms', 'fais gaffe tu vas te tuer en scooter', 'arrête tu vas te tuer avec ces conneries']) {
     assert.equal(checkLocal(text).ok, true, text);
@@ -173,7 +193,7 @@ test('PII: phone, email, IBAN, street address, postcode + city, user id', () => 
   assert.equal(checkLocal('https://media.example.com/attachments/100000000000000600/100000000000000601/x.gif').ok, true);
 });
 
-test('denylist: global terms for everyone, byPerson only for that person, regex terms, persona extraDeny', () => {
+test('denylist: global terms, every person\'s private terms for every bot (A7.6), regex terms, persona extraDeny', () => {
   const denylist = DenylistSchema.parse({
     version: 1,
     global: ['motinterdit', '/projet\\s+secret/'],
@@ -183,8 +203,10 @@ test('denylist: global terms for everyone, byPerson only for that person, regex 
   assert.equal(checkLocal('les M0TINTERDITS', { denylist }).rule, 'denylist:global');
   assert.equal(checkLocal('le PROJET   Secret', { denylist }).rule, 'denylist:global');
   assert.equal(checkLocal('son surnom prive', { denylist, personId: 'camille' }).rule, 'denylist:person');
-  assert.equal(checkLocal('son surnom privé', { denylist, personId: 'alex' }).ok, true);
-  assert.equal(checkLocal('son surnom privé', { denylist }).ok, true);
+  // Alex's bot must not say Camille's private terms either, and no personId is needed
+  assert.equal(checkLocal('son surnom privé', { denylist, personId: 'alex' }).rule, 'denylist:person');
+  assert.equal(checkLocal('son surnom privé', { denylist }).rule, 'denylist:person');
+  assert.equal(checkLocal('un autretruc', { denylist, personId: 'camille' }).rule, 'denylist:person');
   assert.equal(checkLocal('un truc perso', { denylist, extraDeny: ['truc perso'] }).rule, 'denylist:extra');
   assert.equal(checkLocal('rien à signaler', { denylist, personId: 'camille', extraDeny: [] }).ok, true);
   // a one-character term is a data error: skipped rather than blocking every message

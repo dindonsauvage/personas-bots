@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "settleByUserId": {},
+  "convGapMinByChannel": {},
+  "serverMeans": {},
+  "inlineEmojiMap": {
+    ":joy:": "😂",
+    ":skull:": "💀"
+  }
+}

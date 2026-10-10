@@ -14,12 +14,26 @@ const { makeRng } = require('../../src/core/rng');
 const T0 = Date.UTC(2026, 9, 9, 12, 0, 0);
 
 /**
- * A validated `global.llm` with defaults (mistral routes and A1 prices), overridden by `llm`.
+ * The A1 routes these tests were written against, pinned so that later default changes (A1-bis) keep their meaning.
+ * No per-route rps: the timings below follow the global rps only (lanes have their own test).
+ */
+const TEST_ROUTES = Object.freeze({
+  reply: { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'mistral-small-latest' },
+  cheap: { provider: 'mistral', model: 'mistral-small-latest' },
+  embed: { provider: 'mistral', model: 'mistral-embed' },
+  moderation: { provider: 'mistral', model: 'mistral-moderation-2603' },
+  vision: { provider: 'mistral', model: 'mistral-small-latest' },
+  judge: { provider: 'mistral', model: 'mistral-medium-latest' },
+});
+
+/**
+ * A validated `global.llm` (A1 prices, TEST_ROUTES), overridden by `llm` (`llm.routes` merged route by route).
  * @param {Record<string, unknown>} [llm]
  * @returns {LlmConfig}
  */
 function makeCfg(llm = {}) {
-  return GlobalConfigSchema.parse({ version: 2, llm: { rps: 1000, ...llm } }).llm;
+  const routes = { ...TEST_ROUTES, .../** @type {object} */ (llm.routes ?? {}) };
+  return GlobalConfigSchema.parse({ version: 2, llm: { rps: 1000, ...llm, routes } }).llm;
 }
 
 /** Logger that keeps every line. */
@@ -80,4 +94,4 @@ function makeClient(o = {}) {
 /** @param {string} content */
 const userMsg = (content) => [{ role: /** @type {const} */ ('user'), content }];
 
-module.exports = { T0, makeCfg, captureLog, drive, makeClient, userMsg };
+module.exports = { T0, TEST_ROUTES, makeCfg, captureLog, drive, makeClient, userMsg };

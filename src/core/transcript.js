@@ -7,7 +7,10 @@
  * - `upsert` tells a real edit (raw content changed) from an `embedOnly` update (Discord resolving a link
  *   embed later): the latter refreshes text and media silently.
  * - A deleted turn keeps an empty shell in RAM (staleness rules need `deleted`), is purged from the store at
- *   once (C14), and its text is also removed from the reply excerpts that quoted it.
+ *   once (C14: a text-free tombstone, never resurrected), and its text is also removed from the reply excerpts that
+ *   quoted it. Given the whole Store, the same delete also drops the facts derived from it and marks the summaries
+ *   that may contain it stale (A7.9, Store.purgeMessage).
+ * - `seq` restarts from the store's `maxSeq(channelId)` at load (A7.10), so it survives retention and restarts.
  * - Turns returned by these methods are the stored objects: callers treat them as read-only.
  */
 const { estimateTokens, isRenderable } = require('./render');
@@ -17,16 +20,20 @@ const { nullLogger } = require('../obs/log');
 /** @typedef {import('../types').Logger} Logger */
 
 /**
- * Persistence port over the `turns` table (implemented by the store package; an in-memory fake in tests).
+ * Persistence port over the `turns` table (implemented by src/store/repos.js TurnRepo; an in-memory fake in tests).
  * Synchronous like node:sqlite. A write that throws is kept and retried by flush().
  * @typedef {object} TurnRepo
- * @property {(turn: Turn, o?: { anchorOnly?: boolean }) => unknown} upsert  insert or replace by id
- * @property {(id: string, channelId?: string) => unknown} purge  remove the text of a deleted message (and the
- *   reply excerpts quoting it)
+ * @property {(turn: Turn, o?: { anchorOnly?: boolean }) => unknown} upsert  insert or replace by id; ignored for a
+ *   deleted message (its tombstone stays: no resurrection)
+ * @property {(id: string, channelId?: string) => unknown} purge  a message was deleted (AMENDMENTS A7.9): its row
+ *   becomes a text-free tombstone (ids, author, times and seq kept; text, media, mentions and reactions wiped), the
+ *   reply excerpts quoting it are blanked, and any later upsert of that id (late edit, re-fetch) is ignored, so the
+ *   text can never come back. Deleting a row outright would let a late edit resurrect it.
  * @property {(channelId: string, o: { limit: number, sinceTs: number }) => Turn[]} recent
- *   the newest `limit` live non-anchor turns of the channel with ts ≥ sinceTs, in ascending seq
+ *   the newest `limit` live (non-deleted) non-anchor turns of the channel with ts ≥ sinceTs, in ascending seq
  * @property {(channelId: string) => number} [maxSeq]  highest seq the channel ever had (deleted or expired
- *   turns included), so that seq never goes back after a restart
+ *   turns included, kept by retention as a floor), read at load so that seq never goes back after a restart, even
+ *   when every turn of a quiet channel has aged out (A7.10)
  */
 
 /**
@@ -84,6 +91,34 @@ function compareIds(a, b) {
 /** @param {Turn} a @param {Turn} b */
 function byTsThenId(a, b) {
   return a.ts - b.ts || compareIds(a.id, b.id);
+}
+
+/**
+ * @typedef {object} StorePorts  what TranscriptStore reads from the store (src/store/repos.js Store, or a fake)
+ * @property {TurnRepo|null} [turns]
+ * @property {LastSeenRepo|null} [channels]
+ * @property {(id: string, channelId: string|null) => unknown} [purgeMessage]  the store's full delete (A7.9): tombstone,
+ *   facts derived from the message, stale summaries
+ */
+
+/**
+ * The transcript's persistence port: the store's `turns`, except that a delete goes through `purgeMessage` when the
+ * store has it, so that every delete path drops the derived facts and marks the summaries stale (§5, §12, A7.9),
+ * not only the paths that remember to call the store themselves.
+ * @param {StorePorts|null} store
+ * @returns {TurnRepo|null}
+ */
+function turnPort(store) {
+  const turns = store?.turns ?? null;
+  const purgeMessage = store?.purgeMessage;
+  if (!turns || typeof purgeMessage !== 'function') return turns;
+  const maxSeq = turns.maxSeq;
+  return {
+    upsert: (turn, o) => turns.upsert(turn, o),
+    purge: (id, channelId) => purgeMessage.call(store, id, channelId ?? null),
+    recent: (channelId, o) => turns.recent(channelId, o),
+    ...(typeof maxSeq === 'function' ? { maxSeq: (/** @type {string} */ channelId) => maxSeq.call(turns, channelId) } : {}),
+  };
 }
 
 class ChannelTranscript {
@@ -429,19 +464,19 @@ class ChannelTranscript {
 class TranscriptStore {
   /**
    * @param {{
-   *   store?: { turns?: TurnRepo|null, channels?: LastSeenRepo|null }|null,
+   *   store?: StorePorts|null,
    *   cfg?: Partial<TranscriptCfg>,
    *   now?: () => number,
    *   convGapMin?: (channelId: string) => number|undefined,
    *   log?: Logger,
    * }} [o]
-   *   store: the store's repositories (`store.turns`, optionally `store.channels` for lastSeenId); null keeps
-   *     everything in RAM (sim, tests).
+   *   store: the store's repositories (`store.turns`, optionally `store.channels` for lastSeenId), or the whole Store,
+   *     whose `purgeMessage` then handles deletes (see turnPort); null keeps everything in RAM (sim, tests).
    *   now: the injected clock's now(), to load only turns younger than keepDays.
    *   convGapMin: per-channel conversation gap (stats/_global.json convGapMinByChannel), default 30 min.
    */
   constructor({ store = null, cfg = {}, now, convGapMin, log = nullLogger } = {}) {
-    this.repo = store?.turns ?? null;
+    this.repo = turnPort(store);
     this.seen = store?.channels ?? null;
     this.cfg = { ...DEFAULT_CFG, ...cfg };
     this.now = now;
