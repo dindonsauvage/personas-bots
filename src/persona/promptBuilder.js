@@ -17,8 +17,8 @@
  */
 const { render, estimateTokens, headerLine, gapMarker, frDuration } = require('../core/render');
 const { foldText } = require('../core/normalize');
-const { countWords, bucketOf, formOfLines, formOfPlan } = require('../post/text');
-const { selectBible, RECENT_TURNS } = require('./bible');
+const { countWords, bucketOf, formOfLines, formOfPlan, emojiTokens } = require('../post/text');
+const { selectBible, RECENT_TURNS, TOPIC_TURNS } = require('./bible');
 const { EMOJI_MIN_P } = require('../post/idiolect');
 
 /** @typedef {import('../types').Plan} Plan */
@@ -109,9 +109,10 @@ const FORM_TEXT = Object.freeze({
   gif: 'Réponds par un GIF : [gif: description courte], seul ou avec un petit message.',
 });
 
-/** GIF favourites listed in a GIF cue; emote favourites listed in an emote cue. */
+/** GIF favourites listed in a GIF cue; emote favourites listed in an emote cue, and in the cue of a drawn emoji (G7). */
 const GIF_FAVOURITES = 6;
 const EMOTE_FAVOURITES = 6;
+const EMOJI_CUE_FAVOURITES = 4;
 
 /**
  * The person's most used emotes (their repertoire, as idiolect keeps it: p ≥ EMOJI_MIN_P), listed in the live emote
@@ -154,14 +155,43 @@ function gifFavourites(bank, n = GIF_FAVOURITES) {
 }
 
 /**
- * "— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), 2 message(s)." — or, for an emote alone / a GIF,
- * the form instead of the length.
+ * "— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), 2 messages." — or, for an emote alone / a GIF,
+ * the form instead of the length. G7 (G6 REPORT P1 item 5): "un seul message" when the plan asks for one (the model
+ * built "setup then punchline" replies in several messages under "1 message(s)"); `emoji`: the plan drew an emoji in a
+ * reply with words — " Avec un emote." (shots), or with the person's favourites (live).
  * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
  * @param {import('../post/text').ReplyForm} [form]
+ * @param {{ emoji?: boolean, emotes?: readonly string[], focus?: { who: string, text: string }|null }} [o]  `focus`: the
+ *   message answered, quoted after the reason (live cue only, focusText)
  */
-function cueLine(firstName, reason, bucket, parts, form = 'text') {
-  const how = form === 'text' ? `Longueur : ${bucketText(bucket)}, ${parts} message(s).` : FORM_TEXT[form];
-  return `— à toi (${firstName}). ${reason}. ${how}`;
+function cueLine(firstName, reason, bucket, parts, form = 'text', o = {}) {
+  const how = form === 'text' ? `Longueur : ${bucketText(bucket)}, ${partsText(parts)}.` : FORM_TEXT[form];
+  const emoji = o.emoji && form !== 'emote'
+    ? (o.emotes?.length ? ` Avec un de tes emotes (${o.emotes.join(' · ')}).` : ' Avec un emote.')
+    : '';
+  return `— à toi (${firstName}). ${reason}.${focusText(o.focus, reason)} ${how}${emoji}`;
+}
+
+/** "un seul message", "2 messages". @param {number} parts */
+const partsText = (parts) => (parts <= 1 ? 'un seul message' : `${parts} messages`);
+
+/** Words of the answered message quoted in the cue (G7 `focus`). */
+const FOCUS_WORDS = 20;
+
+/**
+ * G7 (G6 REPORT P1 item 7: replies off the thread, mixed topics, the wrong person): the message the reply answers,
+ * quoted at the end of the cue with its author — " Son message : « … »." when the reason already names the author,
+ * else " Dernier message, de Alex : « … »." ('' without words to quote).
+ * @param {{ who: string, text: string }|null|undefined} focus
+ * @param {string} reason  the cue's reason
+ */
+function focusText(focus, reason) {
+  if (!focus) return '';
+  const words = oneLine(String(focus.text ?? '')).split(' ').filter(Boolean);
+  if (!words.some((w) => /[\p{L}\p{N}]/u.test(w))) return '';
+  const quote = words.length > FOCUS_WORDS ? `${words.slice(0, FOCUS_WORDS).join(' ')}…` : words.join(' ');
+  const named = Boolean(focus.who) && reason.includes(focus.who);
+  return named ? ` Son message : « ${quote} ».` : ` Dernier message, de ${focus.who || "quelqu'un"} : « ${quote} ».`;
 }
 
 // ───────────────────────────── system sections ─────────────────────────────
@@ -394,7 +424,10 @@ function shotMessages(shot, { firstName, people, tz }) {
   const parts = Math.max(1, Math.min(4, target.length));
   const where = shot.channelName ? `#${shot.channelName}, ` : '';
   const reason = reasonText(shot.ctxType, { who: interlocutorLabel(shot.interlocutor, people) });
-  const user = [`[exemple réel — ${where}${monthYear(shot.ts, tz)}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, formOfLines(target))]
+  const form = formOfLines(target);
+  // G7: the cue says what the real reply had (an emoji in a reply with words), as the live cue says what the plan drew
+  const emoji = form === 'text' && target.some((l) => emojiTokens(l).length > 0);
+  const user = [`[exemple réel — ${where}${monthYear(shot.ts, tz)}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, form, { emoji })]
     .filter(Boolean).join('\n');
   return [{ role: 'user', content: user }, { role: 'assistant', content: target.join('\n') }];
 }
@@ -462,6 +495,8 @@ function recentFoldedOf(turns, selfPersonaId, n = RECENT_TURNS) {
  * @property {number} [maxTokens]  transcript.promptTokens
  * @property {number} [gapMarkerMin]
  * @property {PersonId|null} [addresseeId]  the anchor author's person (relations first)
+ * @property {{ who: string, text: string }|null} [focus]  G7: the message the reply answers and its author's label (the
+ *   composer's anchor, else the last turn of someone else), quoted in the cue
  * @property {string} [extraCue]  regeneration cue suffix (post pipeline)
  * @property {Partial<PromptBudgets>} [budgets]
  */
@@ -491,7 +526,15 @@ function buildMessages(input) {
   const liveTurns = [...input.liveTurns];
   const present = peopleInWindow(liveTurns, { addresseeId: input.addresseeId ?? null, selfPersonId: persona.personId });
   const windowFolded = windowFoldedOf(liveTurns);
-  const selection = selectBible(persona.bible, { peopleInWindow: present, windowFolded, recentFolded: recentFoldedOf(liveTurns, persona.id) });
+  // G7 (G6 REPORT P1 item 7: old topics recalled, topics mixed): opinions and lore come from the current topic — the
+  // last TOPIC_TURNS turns (lore: the others' lines only, as the [rare] rule) — not from the whole window
+  const selection = selectBible(persona.bible, {
+    peopleInWindow: present,
+    windowFolded,
+    recentFolded: recentFoldedOf(liveTurns, persona.id),
+    topicFolded: windowFoldedOf(liveTurns.filter((t) => !t.deleted && !t.isCommand).slice(-TOPIC_TURNS)),
+    loreFolded: recentFoldedOf(liveTurns, persona.id, TOPIC_TURNS),
+  });
 
   // final user message
   const header = headerLine(input.channel.name, now, tz);
@@ -499,7 +542,11 @@ function buildMessages(input) {
   const form = formOfPlan(plan);
   const favourites = form === 'gif' ? gifFavourites(persona.gifs).map((d) => `[gif: ${d}]`)
     : form === 'emote' ? emoteFavourites(persona.stats) : [];
-  const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts, form)
+  // G7: an emoji drawn in a reply with words names the person's favourite emotes (the post pipeline adds one otherwise)
+  const emoji = form !== 'emote' && plan.emoji === true;
+  const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts, form, {
+    emoji, emotes: emoji ? emoteFavourites(persona.stats, EMOJI_CUE_FAVOURITES) : [], focus: input.focus ?? null,
+  })
     + (favourites.length ? ` Tes ${form === 'gif' ? 'GIF' : 'emotes'} habituels : ${favourites.join(' · ')}.` : '')
     + (plan.noCommit ? NO_COMMIT_LINE : '')
     + (input.mode?.cueSuffix?.(modeCtx) ?? '')

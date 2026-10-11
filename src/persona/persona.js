@@ -18,9 +18,11 @@ const { renderStyleCard } = require('./styleCard');
 const { Retriever } = require('./retrieval');
 const { realRates } = require('../post/repetition');
 const { realEchoShare } = require('../post/echo');
+const { styleRates, planStats } = require('../post/forms');
 const { fold, escapeRe } = require('../post/text');
 
 /** @typedef {import('../post/repetition').RealRates} RealRates */
+/** @typedef {import('../post/forms').StyleRates} StyleRates */
 
 /** @typedef {import('../types').PersonaConfig} PersonaConfig */
 /** @typedef {import('../types').PersonStats} PersonStats */
@@ -128,7 +130,10 @@ function quotaLexiconOf(lexicon, tics, retriever, personId) {
     lines: /** @type {Retriever} */ (retriever).target(u).filter((l) => l.trim()),
   }));
   const total = weighted.reduce((s, u) => s + u.w * u.lines.length, 0);
-  const extra = tics.map((t) => {
+  // G7 review: a formula of step 15 (`mode` set: the strict quota of the whole history) is never replaced by a bible
+  // formula of the same id (the 40-output rule, one always allowed): the bible one is left out instead
+  const formulaIds = new Set((lexicon?.tics ?? []).filter((t) => t.mode).map((t) => fold(t.id)));
+  const extra = tics.filter((t) => !formulaIds.has(fold(t.id))).map((t) => {
     const regex = bibleTicRegex(t.forms);
     const re = new RegExp(regex, 'i');
     const hits = weighted.reduce((s, u) => s + u.w * u.lines.filter((l) => re.test(l)).length, 0);
@@ -136,23 +141,54 @@ function quotaLexiconOf(lexicon, tics, retriever, personId) {
   });
   const ids = new Set(extra.map((t) => fold(t.id)));
   return {
+    // the rest of the lexicon as is (G7: the step-15 `dates` rates of the invented-date cap)
+    ...(lexicon ?? {}),
     personId: lexicon?.personId ?? personId,
     terms: lexicon?.terms ?? [],
-    tics: [...(lexicon?.tics ?? []).filter((t) => !ids.has(fold(t.id))), ...extra],
+    tics: [...(lexicon?.tics ?? []).filter((t) => t.mode || !ids.has(fold(t.id))), ...extra],
   };
 }
 
 /**
- * The person's real rates on the index units: reply forms and short replies (A11.1), and the echo share (REPORT2 P1
- * item 8: content words taken from the turn answered, reply units only).
+ * The person's real rates on the index units: reply forms and short replies (A11.1), the echo share (REPORT2 P1 item
+ * 8: content words taken from the turn answered, reply units only), and since G7 the recent reply style (post/forms.js
+ * styleRates: laughs, emojis, several messages, words, casing), whose multi-message share and laugh positions also go
+ * into the rates the post pipeline reads.
  * @param {Retriever} retriever
- * @returns {RealRates}
+ * @returns {{ rates: RealRates, style: StyleRates|null }}
  */
 function measureRealRates(retriever) {
-  const rates = realRates(retriever.units.map((u) => ({ lines: retriever.target(u), ctxType: u.ctxType, ts: u.ts || null })));
+  const replies = retriever.units.map((u) => ({ lines: retriever.target(u), ctxType: u.ctxType, ts: u.ts || null, kind: u.kind, id: u.id }));
+  const rates = realRates(replies);
   const lasts = retriever.lastTexts();
-  const echo = realEchoShare(retriever.units.filter((u) => u.kind === 'reply').map((u) => ({ lines: retriever.target(u), last: lasts.get(u.id) })));
-  return echo.n ? { ...rates, echo: echo.share } : rates;
+  const echo = realEchoShare(replies.filter((u) => u.kind === 'reply').map((u) => ({ lines: u.lines, last: lasts.get(u.id) })));
+  const style = styleRates(replies);
+  /** @type {RealRates} */
+  const out = {
+    ...rates,
+    ...(echo.n ? { echo: echo.share } : {}),
+    ...(style ? { multi: style.multi, laughAt: style.laughAt } : {}),
+  };
+  return { rates: out, style };
+}
+
+/**
+ * `stats.replyForms`: the A11.1 forms (an emote alone, a GIF) and, with the style rates, the G7 laugh / emoji shares of
+ * text replies, overall and per ctxType.
+ * @param {RealRates} rates
+ * @param {StyleRates|null} style
+ */
+function replyFormsOf(rates, style) {
+  /** @type {Record<string, { n?: number, emoteOnly?: number, gif?: number, laugh?: number, emoji?: number }>} */
+  const byCtx = {};
+  for (const [k, c] of Object.entries(rates.byCtx)) byCtx[k] = { ...c };
+  for (const [k, c] of Object.entries(style?.byCtx ?? {})) byCtx[k] = { ...(byCtx[k] ?? {}), laugh: c.laugh, emoji: c.emoji };
+  return {
+    emoteOnly: rates.emoteOnly,
+    gif: rates.gif,
+    ...(style ? { laugh: style.laugh, emoji: style.emoji } : {}),
+    byCtx,
+  };
 }
 
 class PersonaRuntime {
@@ -178,6 +214,7 @@ class PersonaRuntime {
     this.firstName = o.firstName;
     this.pronoun = o.pronoun;
     const retriever = o.retriever ?? null;
+    const measured = retriever ? measureRealRates(retriever) : null;
     /**
      * A11.1: the person's real reply rates (an emote alone, a GIF, each short reply), measured once on the index units
      * (their real replies; the eval index holds the train split only); null without an index. The emote-only and GIF
@@ -185,15 +222,23 @@ class PersonaRuntime {
      * (live: the Director's samplePlan) draws `plan.emoteOnly` and `plan.gifOk`.
      * @type {RealRates|null}
      */
-    this.realRates = retriever ? measureRealRates(retriever) : null;
+    this.realRates = measured?.rates ?? null;
+    /**
+     * G7: the person's recent reply style (post/forms.js styleRates, index units, half-life 90 days); null without an
+     * index. It moves the plan's distributions (length.byCtx, partsByBucket) and the casing to the person as they write
+     * now (planStats), and gives the planner its laugh / emoji draws (`replyForms`).
+     * @type {StyleRates|null}
+     */
+    this.styleRates = measured?.style ?? null;
     // (`rates.emoteOnly` and `replyForms` are not in src/types.js PersonStats yet: requested diff). `replyForms`: the
-    // emote-alone and GIF reply rates overall and per ctxType, where the planner draws `plan.emoteOnly` / `plan.gifOk`
+    // emote-alone and GIF reply rates (A11.1) and the laugh / emoji shares of text replies (G7) overall and per
+    // ctxType, where the planner draws `plan.emoteOnly`, `plan.gifOk`, `plan.laugh` and `plan.emoji`
     /** @type {PersonStats} */
     this.stats = this.realRates
       ? /** @type {PersonStats} */ ({
-        ...o.stats,
+        ...planStats(o.stats, this.styleRates),
         rates: /** @type {PersonStats['rates']} */ ({ ...o.stats.rates, emoteOnly: this.realRates.emoteOnly }),
-        replyForms: { emoteOnly: this.realRates.emoteOnly, gif: this.realRates.gif, byCtx: this.realRates.byCtx },
+        replyForms: replyFormsOf(this.realRates, this.styleRates),
       })
       : o.stats;
     this.bible = o.bible;
@@ -219,6 +264,13 @@ class PersonaRuntime {
     this.extraDeny = Object.freeze([...new Set(o.cfg.safety?.extraDeny ?? [])]);
     /** §10.2 style card, computed once */
     this.styleCard = renderStyleCard(this.stats, this.lexicon);
+    /**
+     * G7 review: formula id → recent `tic-quota` rejections of this persona's candidates (decayed; in memory, per
+     * process). The composer names the formulas the model keeps writing first in its "évite : …" hint (composer.js
+     * formulaHint): the static lexicon order left 1 in 4 first-call formula rejects of the DEV replay unnamed.
+     * @type {Map<string, number>}
+     */
+    this.formulaPressure = new Map();
   }
 
   /** Index meta `threshold` (unused: threshold_P is stats.scoreThreshold, A8.5). */

@@ -331,7 +331,9 @@ module.exports = {
   resampleEndPunct,
   setApostrophes,
   LAUGH_SRC,
+  LAUGH_EMOJI_SRC,
   laughRe,
   laughReFor,
+  isLoudForm,
   EMOJI_MIN_P,
 };

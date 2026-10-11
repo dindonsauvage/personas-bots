@@ -185,3 +185,13 @@ test('emoteCapReached: the A11.1 emote-alone cap, as repetitionCheck applies it'
   assert.equal(repetitionCheck([':ok_hand:'], { ownOutputs: [...filler, ':chat:', ':pepe:'], realRates: rates }).reject, 'repeat');
   assert.equal(emoteCapReached([], null), false, 'one is always allowed');
 });
+
+test('G7 repair 1: a GIF with an emote is a GIF reply — neither an emote alone in the real rates nor under the emote / short caps', () => {
+  const r = realRates([['[gif: chat]', '😂'], [':kek:'], ['ok'], ['ouais grave']]);
+  assert.equal(r.emoteOnly, 0.25, 'only the emote without a GIF');
+  assert.equal(r.gif, 0.25);
+  assert.deepEqual([...r.short.keys()].sort(), ['ok', 'ouais grave'], 'no short key for the GIF caption emote');
+  const rates = { n: 100, emoteOnly: 0, gif: 0.1, byCtx: {}, short: new Map() };
+  assert.equal(repetitionCheck(['[gif: chat]', '😂'], { ownOutputs: ['😂'], realRates: rates }).reject, undefined);
+  assert.equal(repetitionCheck(['😂'], { ownOutputs: ['😂'], realRates: rates }).reject, 'repeat', 'an emote alone is still capped');
+});

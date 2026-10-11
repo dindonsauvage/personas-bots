@@ -7,7 +7,14 @@
  * - line level (REPORT2 §4b): reject a reply with a line of ≥ 3 words equal (normalized) to a line of the last 30 own
  *   outputs (`repeat`) or of the last 15 turns of any author, the persona's own included, or of the twin (`echo`);
  * - tic quota: a mined tic that would run above 1.5 × its real rate over the last 40 outputs + the candidate is
- *   removed when it is a pure tic (at the start or end of a line), else counted in `ticOver`.
+ *   removed when it is a pure tic (at the start or end of a line), else counted in `ticOver`;
+ * - formula quota (G7, G6 REPORT §4a/§4b): a tic with a `mode` (a formula, an opener, a laugh or a word the bots
+ *   over-played, pipeline step 15 from data/lexicon/formulas.json) is allowed floor(1.5 × rate × (N + k)) uses over the
+ *   whole known history (N ≤ 500 own outputs, k = the candidate's lines) — no minimum of one, so that a formula rarer
+ *   than 1 in 40 stays rare (the 40-output window let one through per window: 8 to 80 × the real rate). Over quota, a
+ *   `reject` formula rejects the candidate (`tic-quota`: cutting a formula out of its sentence breaks it); a `remove`
+ *   one is removed when pure, else rejects too. `formulasAtQuota` tells the composer which ones one more use would
+ *   break (prompt hint, shots).
  * `rep` (max Jaccard) feeds the score. A candidate of ≤ 2 words is not judged by the two rules above ("mdr" or
  * "jsp" twice in a row is how people write), but it has no exemption either (AMENDMENTS A11.1, the smoke-1 eval: the
  * same two-word formula in 9 replies out of 30, an emote alone in half of them): over the last 40 outputs + the
@@ -31,6 +38,39 @@ const SHORT_WORDS = 2;
 const SHORT_WINDOW = 40;
 /** Line-level anti-echo (REPORT2 §4b): a copied line of at least this many words is an echo. */
 const ECHO_LINE_WORDS = 3;
+/**
+ * G7 formula quota: own outputs a formula tic (`mode` set) is counted over — the whole known history. Live: the store's
+ * last outputs of the persona (composer HISTORY.own, 30-day retention, survives a restart), else the transcript's own
+ * turns; eval: the persona's lines generated earlier in the run (eval/generate.js OWN_OUTPUTS).
+ */
+const FORMULA_WINDOW = 500;
+
+/**
+ * Uses of a formula allowed over `n` outputs (the window plus the candidate's lines): floor(1.5 × rate × n), no
+ * minimum (a rate of 0.3 % allows the first use after 223 outputs).
+ * @param {number} rate  real rate per message
+ * @param {number} n
+ */
+function formulaAllowance(rate, n) {
+  return Math.floor(TIC_RATIO_MAX * (Number.isFinite(rate) ? Math.max(0, rate) : 0) * n + 1e-9);
+}
+
+/**
+ * The formula tics (`mode` set) one more use of which would run over their quota now, in lexicon order (the composer
+ * names them in the prompt and keeps them out of the shots).
+ * @param {readonly string[]} ownOutputs  oldest first (sent tags are mapped back)
+ * @param {Lexicon|null|undefined} lexicon
+ * @returns {Lexicon['tics']}
+ */
+function formulasAtQuota(ownOutputs, lexicon) {
+  const formulas = (lexicon?.tics ?? []).filter((t) => t.mode);
+  if (!formulas.length) return [];
+  const win = ownOutputs.slice(-FORMULA_WINDOW).map(untag);
+  return formulas.filter((t) => {
+    const re = compileTic(t.regex);
+    return re !== null && win.filter((o) => testRe(re, o)).length + 1 > formulaAllowance(t.ratePerMsg, win.length + 1);
+  });
+}
 
 /**
  * A11.1: the person's real reply rates, computed once from their real replies (PersonaRuntime: the index units).
@@ -44,6 +84,10 @@ const ECHO_LINE_WORDS = 3;
  * @property {ReadonlyMap<string, number>} short  normalized short reply (≤ 2 words, not emote-only) → share of the replies
  * @property {number} [echo]  the person's mean echo share (post/echo.js realEchoShare: content words taken from the
  *   message answered), set by PersonaRuntime from the index units; the score's echo term starts above it
+ * @property {number} [multi]  G7: the person's recent share of replies of ≥ 2 messages (post/forms.js styleRates), the
+ *   rate of the multi-message quota (forms.multiAllowed)
+ * @property {{ alone: number, start: number, end: number }} [laughAt]  G7: where the person's laughs sit (a message
+ *   of its own, the start or the end of a line): where post/forms.js adds the laugh the plan drew
  */
 
 /** Pseudo-replies at the overall rate added to each ctxType cell of RealRates.byCtx. */
@@ -96,8 +140,9 @@ function realRates(replies) {
     const w = r.ts !== null && Number.isFinite(newest) ? 0.5 ** (Math.max(0, newest - r.ts) / RATE_HALF_LIFE_MS) : 1;
     n++;
     wSum += w;
-    const isEmote = isEmoteOnly(kept);
     const hasGif = kept.some(isGifSlot);
+    // G7 repair 1: a GIF with an emote is a GIF reply (the pipeline's form), not an emote alone
+    const isEmote = !hasGif && isEmoteOnly(kept);
     if (isEmote) emote += w;
     if (hasGif) gif += w;
     if (r.ctxType) {
@@ -110,6 +155,7 @@ function realRates(replies) {
     }
     if (isEmote) continue;
     const text = kept.filter((l) => !isGifSlot(l)).join(' ');
+    if (hasGif && isEmoteOnly(text)) continue;
     const key = normalizeForCompare(text);
     if (key && countWords(text) <= SHORT_WORDS) counts.set(key, (counts.get(key) ?? 0) + w);
   }
@@ -155,7 +201,9 @@ const untag = (s) => s.replace(/<a?:([A-Za-z0-9_]{2,32}):\d+>/g, ':$1:').replace
 
 /**
  * @typedef {object} RepetitionResult
- * @property {string} [reject]  'repeat' | 'echo' | 'tic-only'
+ * @property {string} [reject]  'repeat' | 'echo' | 'tic-only' | 'tic-quota'
+ * @property {string} [ticId]  with 'tic-quota': the formula over quota (an id of the data, never text)
+ * @property {string[]} [ticIds]  with 'tic-quota': every formula over quota the candidate holds, `ticId` first (G7 repair 1)
  * @property {number} ticOver
  * @property {number} rep
  * @property {string[]} lines  the lines after pure-tic removal
@@ -179,8 +227,13 @@ function repetitionCheck(lines, ctx) {
   const repOther = Math.max(maxJ((ctx.channelTexts ?? []).slice(-CHANNEL_WINDOW)), maxJ((ctx.twinTexts ?? []).slice(-TWIN_WINDOW)));
   const rep = Math.max(repOwn, repOther);
 
-  const emote = isEmoteOnly(lines);
-  if (emote ? emoteCapReached(own, ctx.realRates) : short && norm && overCap(own, (o) => normalizeForCompare(o) === norm, ctx.realRates?.short.get(norm))) {
+  // G7 repair 1: a GIF with an emote is the GIF form (its own draw, gifOk), neither an emote alone nor a short reply
+  const withGif = lines.some(isGifSlot);
+  const emote = !withGif && isEmoteOnly(lines);
+  const capped = emote
+    ? emoteCapReached(own, ctx.realRates)
+    : short && norm && !(withGif && isEmoteOnly(lines)) && overCap(own, (o) => normalizeForCompare(o) === norm, ctx.realRates?.short.get(norm));
+  if (capped) {
     // A11.1: an emote alone / the same short reply, capped at the person's real rate over the last 40 outputs
     return { reject: 'repeat', ticOver: 0, rep, lines };
   }
@@ -207,9 +260,29 @@ function repetitionCheck(lines, ctx) {
   let ticOver = 0;
   let out = lines;
   const window = own.slice(-TIC_WINDOW);
+  const history = own.slice(-FORMULA_WINDOW);
+  /** G7 repair 1: every formula over quota the candidate holds (the regeneration cue names them all). @type {string[]} */
+  const overQuota = [];
   for (const tic of ctx.lexicon?.tics ?? []) {
     const re = compileTic(tic.regex);
     if (!re || !out.some((l) => !isGifSlot(l) && testRe(re, l))) continue;
+    if (tic.mode) {
+      // G7 formula quota: the whole known history, floor, no minimum of one
+      const texts = out.filter((l) => !isGifSlot(l));
+      const hits = texts.filter((l) => testRe(re, l)).length;
+      const used = history.filter((o) => testRe(re, o)).length;
+      if (used + hits <= formulaAllowance(tic.ratePerMsg, history.length + texts.length)) continue;
+      const removed = tic.mode === 'remove' ? removePureTic(out, re) : null;
+      if (removed) {
+        out = removed;
+        continue;
+      }
+      // rejected; the scan goes on only to name the other formulas over quota (final repair run: "T'as peur…" was
+      // rejected for its opener alone, the regeneration dropped the opener and kept "peur", then silence)
+      overQuota.push(tic.id);
+      continue;
+    }
+    if (overQuota.length) continue;
     const inWindow = window.filter((o) => testRe(re, o)).length;
     // The candidate's own occurrence is always allowed when the window has none: with a rate of 1 % a window of
     // 40 could otherwise never hold a single one (1/41 > 1.5 %).
@@ -219,6 +292,7 @@ function repetitionCheck(lines, ctx) {
     if (removed) out = removed;
     else ticOver++;
   }
+  if (overQuota.length) return { reject: 'tic-quota', ticId: overQuota[0], ticIds: overQuota, ticOver: ticOver + 1, rep, lines: out };
   const textLeft = out.some((l) => !isGifSlot(l));
   if (!textLeft && lines.some((l) => !isGifSlot(l))) return { reject: 'tic-only', ticOver, rep, lines: out };
   return { ticOver, rep, lines: out };
@@ -282,20 +356,46 @@ function removePureTic(lines, re) {
       if (spans.length && start >= spans[spans.length - 1][0]) continue; // a second hit in the same emote
       spans.push([start, end]);
     }
+    // G7 review: the line's first letter got the person's casing draw (idiolect resampleCasing); a tic cut from the
+    // start hands that case on to the new first word ("Mdr c'est ouf" → "C'est ouf", not "c'est ouf": the replay's
+    // lowercase starts ran above the person's rate). An ALLCAPS first word ("PTDR") was not drawn: nothing handed on.
+    const firstWord = /^\p{L}[\p{L}\p{N}'’-]*/u.exec(line)?.[0] ?? '';
+    const firstLetters = firstWord.replace(/[^\p{L}]/gu, '');
+    const drawnCase = firstWord && !(firstLetters.length >= 2 && firstLetters === firstLetters.toUpperCase())
+      ? (firstWord[0] === firstWord[0].toUpperCase() ? 'upper' : 'lower') : null;
+    let cutAtStart = false;
     for (const [start, end] of spans) {
       // emotes count as punctuation here (their names hold letters)
       const atStart = !/[\p{L}\p{N}]/u.test(l.slice(0, start).replace(emojiTokenRe(), ' '));
       const atEnd = !/[\p{L}\p{N}]/u.test(l.slice(end).replace(emojiTokenRe(), ' '));
       if (!atStart && !atEnd) return null;
+      if (atStart && start === 0) cutAtStart = true;
       // the separator left behind goes, but never the colon of a neighbouring ":emote:"
       l = atStart
         ? `${l.slice(0, start)} ${l.slice(end).replace(/^(?:[\s,;.!-]|:(?![A-Za-z0-9_]{2,32}:))+/, '')}`
         : `${l.slice(0, start).replace(/(?:[\s,;-]|(?<!:[A-Za-z0-9_]{2,32}):)+$/, '')}${l.slice(end)}`;
     }
     l = tidy(l);
+    if (l && cutAtStart && drawnCase) l = withFirstCase(l, drawnCase);
     if (l) out.push(l);
   }
   return out;
 }
 
-module.exports = { repetitionCheck, removePureTic, compileTic, realRates, emoteCapReached, SHORT_WINDOW };
+/**
+ * The line with its first word's first letter in `which` case — unless that word is ALLCAPS (≥ 2 letters: "OK", "PTDR")
+ * or the line starts with something other than a letter (an emote, a mention, a digit).
+ * @param {string} line @param {'upper'|'lower'} which
+ */
+function withFirstCase(line, which) {
+  const word = /^\p{L}[\p{L}\p{N}'’-]*/u.exec(line)?.[0];
+  if (!word) return line;
+  const letters = word.replace(/[^\p{L}]/gu, '');
+  if (letters.length >= 2 && letters === letters.toUpperCase()) return line;
+  return (which === 'upper' ? line[0].toUpperCase() : line[0].toLowerCase()) + line.slice(1);
+}
+
+module.exports = {
+  repetitionCheck, removePureTic, compileTic, realRates, emoteCapReached, formulasAtQuota, formulaAllowance, SHORT_WINDOW,
+  FORMULA_WINDOW,
+};

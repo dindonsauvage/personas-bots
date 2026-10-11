@@ -9,6 +9,7 @@ const { replyLine, readRun } = require('../../eval/common');
 const { People } = require('../../src/core/people');
 const { hash32 } = require('../../src/core/rng');
 const { isEmoteOnly } = require('../../src/post/text');
+const { replyStyleOf } = require('../../src/post/forms');
 const { buildEvalData, readCases, MARKS } = require('./wp15-helpers');
 
 /** @typedef {import('../../eval/common').Triple} Triple */
@@ -72,6 +73,9 @@ test('generate: one triple per case, from the real prefix, the persona\'s human 
     assert.equal(typeof t.plan.emoteOnly, 'boolean');
     assert.ok(t.cost && t.cost.calls >= 1 && t.cost.usd >= 0);
     assert.ok(t.scores && Array.isArray(t.scores.post));
+    // G7 repair 1: the recorded laugh is the one the pipeline enforced (after the composer's balance)
+    const style = t.generated.kind === 'speak' ? replyStyleOf(t.generated.lines ?? []) : null;
+    if (style?.text) assert.equal(style.laugh, t.plan.laugh, t.caseId);
   }
   assert.ok(triples.some((t) => t.generated.kind === 'speak' && ['ouais grave', 'jsp'].includes(t.generated.lines?.[0] ?? '')));
   assert.equal(run.counts.cases, triples.length);
@@ -123,6 +127,9 @@ test('generate: resumable (done cases are kept), --fresh starts over, --oracle-p
     // and the real reply's form
     assert.equal(t.plan?.gifOk, t.real.some((l) => /^\[gif: /.test(l)));
     assert.equal(t.plan?.emoteOnly, isEmoteOnly(t.real));
+    // G7 repair 1: no balance under --oracle-plan (the real reply's laugh is the plan)
+    assert.equal(t.plan?.laugh, replyStyleOf(t.real)?.laugh ?? false);
+    assert.equal(t.plan?.drawn, undefined);
   }
   assert.ok(!fs.existsSync(path.join(r.dir, 'triples.partial.jsonl')));
 });
@@ -186,4 +193,8 @@ test('A11.1: each case sees the persona\'s lines generated for its earlier cases
   ]);
   assert.deepEqual(ownOutputsBefore(cases, done, cases[3]), ['l1', 'l2'], 'same persona, earlier cases only, oldest first');
   assert.deepEqual(ownOutputsBefore(cases, done, cases[0]), []);
+  // G7: the same replies as messages per reply (the multi-message quota)
+  const { ownReplyPartsBefore } = require('../../eval/generate');
+  assert.deepEqual(ownReplyPartsBefore(cases, done, cases[3]), [2]);
+  assert.deepEqual(ownReplyPartsBefore(cases, done, cases[0]), []);
 });

@@ -9,9 +9,10 @@
  * - Jensen–Shannon divergences (base 2, 0 = same distribution) of: length bucket (words of the reply), parts, first-
  *   letter casing (per message), final punctuation (per message: . ? ! … none other), laugh form (per reply: the first
  *   laugh token, repeats collapsed, or none), emoji count (per reply: 0 / 1 / 2+);
- * - tic ratio: share of generated messages carrying each mined tic (data/stats/<personId>.lexicon.json, train
- *   split) summed over the tics ÷ the summed train rates (gate ≤ 1.5); the same ratio on the real replies is the
- *   reference (≈ 1 when the test window speaks like train);
+ * - tic ratio: share of generated messages carrying each tic (data/stats/<personId>.lexicon.json, train split: the
+ *   mined tics and, since G7, the formula tics of pipeline step 15, `mode` set) summed over the tics ÷ the summed
+ *   train rates (gate ≤ 1.5); the same ratio on the real replies is the reference (≈ 1 when the test window speaks
+ *   like train); `formulaRatio` = the same over the formula tics alone (their per-formula gate: eval/formulas.js);
  * - assistantese hits per 100 replies (the composer's lexicon, post/score assistanteseHits; gate ≤ 1/100);
  * - copy rate: share of generated replies with a message (or the joined reply) of ≥ 25 normalized chars whose copy
  *   key is in the persona's PRODUCTION copyset (every real message of the person, every split; gate 0);
@@ -190,8 +191,9 @@ function distributions(fs) {
  * Aggregates of a set of cases (one persona, or pooled): divergences, tic ratio, assistantese, copy, distinct-2.
  * @param {readonly CaseFeatures[]} cases
  * @param {Record<string, number>} ticRates  tic id → train rate per message (one persona; pooled: empty → no ratio)
+ * @param {readonly string[]} [formulaIds]  the ids among them that are formulas (G7 `mode`): `formulaRatio` alone
  */
-function aggregate(cases, ticRates = {}) {
+function aggregate(cases, ticRates = {}, formulaIds = []) {
   const spoken = cases.filter((c) => c.gen !== null);
   const real = spoken.map((c) => c.real);
   const gen = /** @type {ReplyFeatures[]} */ (spoken.map((c) => c.gen));
@@ -201,14 +203,15 @@ function aggregate(cases, ticRates = {}) {
   const divergence = {};
   for (const k of DISTS) divergence[k] = round(jsd(dr[k], dg[k]));
   const ticIds = Object.keys(ticRates);
-  const trainRate = ticIds.reduce((s, k) => s + ticRates[k], 0);
-  /** @param {readonly ReplyFeatures[]} xs */
-  const ticRatio = (xs) => {
+  /** @param {readonly ReplyFeatures[]} xs @param {readonly string[]} [ids] */
+  const ticRatio = (xs, ids = ticIds) => {
+    const trainRate = ids.reduce((s, k) => s + (ticRates[k] ?? 0), 0);
     const msgs = xs.reduce((s, f) => s + f.lines, 0);
     if (!msgs || trainRate <= 0) return null;
-    const hits = xs.reduce((s, f) => s + ticIds.reduce((n, k) => n + (f.tics[k] ?? 0), 0), 0);
+    const hits = xs.reduce((s, f) => s + ids.reduce((n, k) => n + (f.tics[k] ?? 0), 0), 0);
     return hits / msgs / trainRate;
   };
+  const formulas = formulaIds.filter((k) => k in ticRates);
   /** @param {readonly ReplyFeatures[]} xs */
   const perTic = (xs) => {
     const msgs = xs.reduce((s, f) => s + f.lines, 0);
@@ -249,6 +252,9 @@ function aggregate(cases, ticRates = {}) {
     meanDivergence: round(mean(/** @type {number[]} */ (Object.values(divergence).filter((x) => x !== null)))),
     ticRatio: round(ticRatio(gen), 3),
     ticRatioReal: round(ticRatio(real), 3),
+    // G7: the formulas alone (also inside ticRatio); null without any
+    formulaRatio: formulas.length ? round(ticRatio(gen, formulas), 3) : null,
+    formulaRatioReal: formulas.length ? round(ticRatio(real, formulas), 3) : null,
     perTic: ticIds.length ? perTic(gen) : {},
     assistantesePer100: gen.length ? round((gen.reduce((s, f) => s + f.assistantese, 0) * 100) / gen.length, 2) : null,
     assistantesePer100Real: real.length ? round((real.reduce((s, f) => s + f.assistantese, 0) * 100) / real.length, 2) : null,
@@ -278,11 +284,14 @@ function personaRefs(dataDir, personaId, personId) {
   const tics = [];
   /** @type {Record<string, number>} */
   const ticRates = {};
+  /** G7: the formula tics (`mode` set, pipeline step 15) are counted like the mined ones, and also apart. @type {string[]} */
+  const formulaIds = [];
   for (const t of lex?.tics ?? []) {
     const re = compileTic(String(t.regex));
     if (!re || !(Number(t.ratePerMsg) > 0)) continue;
     tics.push({ id: String(t.id), re });
     ticRates[String(t.id)] = Number(t.ratePerMsg);
+    if (t.mode) formulaIds.push(String(t.id));
   }
   const file = indexFile(dataDir, personaId, 'prod');
   /** @type {import('../src/store/db').Db|null} */
@@ -298,6 +307,7 @@ function personaRefs(dataDir, personaId, personId) {
   return {
     tics,
     ticRates,
+    formulaIds,
     copyset: stmt ? { has: (/** @type {string} */ h) => stmt.get(h) !== undefined } : null,
     close: () => db?.close(),
   };
@@ -306,7 +316,7 @@ function personaRefs(dataDir, personaId, personId) {
 /**
  * Style metrics of a run's triples.
  * @param {readonly Triple[]} triples
- * @param {{ refs: (personaId: string, personId: string) => ReturnType<typeof personaRefs>, order?: string[] }} o
+ * @param {{ refs: (personaId: string, personId: string) => Omit<ReturnType<typeof personaRefs>, 'formulaIds'> & { formulaIds?: string[] }, order?: string[] }} o
  */
 function styleMetrics(triples, o) {
   /** @type {CaseFeatures[]} */
@@ -330,7 +340,10 @@ function styleMetrics(triples, o) {
         gen: isSpoken(t) ? replyFeatures(/** @type {string[]} */ (t.generated.lines), { tics: refs.tics, copyset: refs.copyset }) : null,
       }));
       perCase.push(...cases);
-      personas[p] = { ...aggregate(cases, refs.ticRates), tics: Object.keys(refs.ticRates).length, copysetAvailable: refs.copyset !== null };
+      personas[p] = {
+        ...aggregate(cases, refs.ticRates, refs.formulaIds ?? []), tics: Object.keys(refs.ticRates).length,
+        formulas: (refs.formulaIds ?? []).length, copysetAvailable: refs.copyset !== null,
+      };
     } finally {
       refs.close();
     }
@@ -359,7 +372,7 @@ async function main(argv) {
   writeJsonFile(path.join(dir, 'style.json'), r);
   const lines = [`style : ${triples.length} cas, ${r.pooled.spoken} réponses générées`];
   for (const [p, s] of Object.entries(r.personas)) {
-    lines.push(`  ${p.padEnd(12)} JSD moy ${s.meanDivergence ?? '-'} · tics ${s.ticRatio ?? '-'} (réel ${s.ticRatioReal ?? '-'}) · assistant ${s.assistantesePer100 ?? '-'}/100 · copies ${s.copies} · distinct-2 ${s.distinct2 ?? '-'} (réel ${s.distinct2Real ?? '-'})`);
+    lines.push(`  ${p.padEnd(12)} JSD moy ${s.meanDivergence ?? '-'} · tics ${s.ticRatio ?? '-'} (réel ${s.ticRatioReal ?? '-'}) · formules ${s.formulaRatio ?? '-'} · assistant ${s.assistantesePer100 ?? '-'}/100 · copies ${s.copies} · distinct-2 ${s.distinct2 ?? '-'} (réel ${s.distinct2Real ?? '-'})`);
   }
   lines.push(`  global       JSD ${JSON.stringify(r.pooled.divergence)} · tics ${r.pooled.ticRatio ?? '-'} · copies ${r.pooled.copies}`);
   process.stdout.write(`${lines.join('\n')}\n`);

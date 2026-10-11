@@ -206,7 +206,18 @@ const GlobalStatsSchema = z.object({
 const LexiconSchema = z.object({
   personId: PersonIdStr,
   terms: z.array(z.object({ t: z.string().min(1), z: z.number() })).max(300),
-  tics: z.array(z.object({ id: z.string().min(1), regex: RegexPattern, ratePerMsg: NonNeg })),
+  tics: z.array(z.object({
+    id: z.string().min(1),
+    regex: RegexPattern,
+    ratePerMsg: NonNeg,
+    /** G7 (pipeline step 15): a formula under the quota of the whole known history; absent = a mined tic */
+    mode: z.enum(['remove', 'reject']).optional(),
+    kind: z.enum(['formula', 'opener', 'laugh', 'word']).optional(),
+    /** short label the composer may name in the prompt (data, never committed) */
+    label: z.string().min(1).max(80).optional(),
+  })),
+  /** G7 (step 15): shares of the person's train messages naming a year / a clock time (invented-date cap) */
+  dates: z.object({ year: Prob, clock: Prob }).optional(),
 }).meta({ id: 'Lexicon', title: 'data/stats/<personId>.lexicon.json (§20)' });
 
 const CharLmSchema = z.object({

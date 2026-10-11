@@ -45,6 +45,27 @@
               "ratePerMsg": {
                 "type": "number",
                 "minimum": 0
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "remove",
+                  "reject"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "formula",
+                  "opener",
+                  "laugh",
+                  "word"
+                ]
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
               }
             },
             "required": [
@@ -54,6 +75,26 @@
             ],
             "additionalProperties": false
           }
+        },
+        "dates": {
+          "type": "object",
+          "properties": {
+            "year": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "clock": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "required": [
+            "year",
+            "clock"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

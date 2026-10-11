@@ -4,7 +4,12 @@
  *
  *   bucket  ~ stats.length.byCtx[ctxType], shifted by scales.length (probs × length^(idx−2), renormalized)
  *   parts   ~ stats.partsByBucket[bucket]
- *   laugh   ~ Bernoulli(laughs.rate × (banter ? 2 : 1))     informational (idiolect maps laughs)
+ *           (G7: PersonaRuntime moves length.byCtx and partsByBucket to the person's recent replies, post/forms.js)
+ *   laugh   ~ Bernoulli(replyForms.byCtx[ctxType].laugh), the person's share of text replies with a laugh (G7: the post
+ *           pipeline cuts a laugh the plan did not draw and adds one it drew, post/forms.js); without it
+ *           laughs.rate × (banter ? 2 : 1)
+ *   emoji   ~ Bernoulli(replyForms.byCtx[ctxType].emoji) unless emoteOnly (G7, own fork): same enforcement; absent
+ *           without a measured rate
  *   gifOk   ~ Bernoulli(replyForms.byCtx[ctxType].gif)   the person's rate of replies with a GIF in this ctxType
  *           (PersonaRuntime, the index units); without it rates.gif × (media ? 2 : 1). true → the cue asks for a GIF
  *           and the selection prefers one; false → a GIF is dropped
@@ -27,11 +32,13 @@ const { reasonText } = require('./promptBuilder');
 /** @typedef {import('../types').Mode} Mode */
 /** @typedef {import('../types').ModeContext} ModeContext */
 /** @typedef {import('../types').Rng} Rng */
-/** The plan with the A11.1 `emoteOnly` draw (to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
+/** The plan with the A11.1 `emoteOnly` and G7 `emoji` draws (both in src/types.js Plan). @typedef {Plan} PlanA11 */
 /**
  * `stats.replyForms` (PersonaRuntime, to move into src/types.js PersonStats): the person's real rates of an emote
- * alone and of a reply with a GIF, overall and per ctxType.
- * @typedef {{ emoteOnly: number, gif: number, byCtx?: Record<string, { n?: number, emoteOnly: number, gif: number }> }} ReplyForms
+ * alone and of a reply with a GIF (A11.1), and, since G7, of a text reply with a laugh and with an emoji (post/forms.js
+ * styleRates), overall and per ctxType.
+ * @typedef {{ emoteOnly: number, gif: number, laugh?: number, emoji?: number,
+ *   byCtx?: Record<string, { n?: number, emoteOnly?: number, gif?: number, laugh?: number, emoji?: number }> }} ReplyForms
  */
 
 /** @type {readonly Bucket[]} */
@@ -114,8 +121,10 @@ function samplePlan(stats, o, rng) {
   const partsRow = stats?.partsByBucket?.[bucket];
   const partsProbs = Array.isArray(partsRow) && partsRow.some((p) => p > 0) ? partsRow : FALLBACK_PARTS_PROBS;
   const parts = /** @type {1|2|3|4} */ ((drawIndex(partsProbs, rng.fork('parts').u()) ?? 0) + 1);
-  const laughRate = Math.min(1, (stats?.laughs?.rate ?? 0) * (ctxType === 'banter' ? 2 : 1));
   const forms = replyFormRates(stats, ctxType);
+  // G7: the share of the person's (text) replies with a laugh in this ctxType when the index measured it, else the
+  // per-message rate × 2 in banter (per message, it under-drew the replies of several messages)
+  const laughRate = forms.laugh ?? Math.min(1, (stats?.laughs?.rate ?? 0) * (ctxType === 'banter' ? 2 : 1));
   const gifRate = forms.gif ?? Math.min(1, (stats?.rates?.gif ?? 0) * (ctxType === 'media' ? 2 : 1));
   const twin = o.twin ?? 'AWAY';
   const durationMs = o.durationMs ?? (ctxType === 'late' ? o.lateMs ?? null : null);
@@ -146,6 +155,12 @@ function samplePlan(stats, o, rng) {
       plan = { ...plan, bucket: 'XS', parts: 1, estChars: stats?.length?.medianCharsByBucket?.XS ?? DEFAULT_EST_CHARS.XS };
     }
   }
+  // G7: an emoji in a reply with words, at the person's real share (own fork); the cue names their emotes and the post
+  // pipeline adds or drops one to match (post/forms.js). No measured rate: no draw, the reply keeps what it has
+  if (forms.emoji !== null) {
+    const u = rng.fork('emoji').u();
+    /** @type {PlanA11} */ (plan).emoji = !/** @type {PlanA11} */ (plan).emoteOnly && u < forms.emoji;
+  }
   if (o.mode?.plannerAdjust) plan = normalizePlan(o.mode.plannerAdjust({ ...plan }, o.modeCtx ?? {}), plan, stats);
   return plan;
 }
@@ -164,17 +179,23 @@ function emoteOnlyRate(stats) {
  * The person's real rates of the two non-text reply forms for this ctxType (`stats.replyForms`, PersonaRuntime: the
  * index units — an emote alone, a reply with a GIF; per ctxType, shrunk toward the overall rate): null each when
  * unknown (no index), then the planner falls back to `rates.emoteOnly` and to the message GIF rate (× 2 in media).
+ * G7: likewise the shares of text replies with a laugh and with an emoji (post/forms.js styleRates).
  * @param {PersonStats|null} stats
  * @param {CtxType} ctxType
- * @returns {{ emoteOnly: number|null, gif: number|null }}
+ * @returns {{ emoteOnly: number|null, gif: number|null, laugh: number|null, emoji: number|null }}
  */
 function replyFormRates(stats, ctxType) {
   const f = /** @type {{ replyForms?: ReplyForms }|null} */ (stats)?.replyForms;
-  if (!f) return { emoteOnly: null, gif: null };
+  if (!f) return { emoteOnly: null, gif: null, laugh: null, emoji: null };
   const cell = f.byCtx?.[ctxType];
   /** @param {unknown} x */
   const ok = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : null);
-  return { emoteOnly: ok(cell?.emoteOnly) ?? ok(f.emoteOnly), gif: ok(cell?.gif) ?? ok(f.gif) };
+  return {
+    emoteOnly: ok(cell?.emoteOnly) ?? ok(f.emoteOnly),
+    gif: ok(cell?.gif) ?? ok(f.gif),
+    laugh: ok(cell?.laugh) ?? ok(f.laugh),
+    emoji: ok(cell?.emoji) ?? ok(f.emoji),
+  };
 }
 
 /**

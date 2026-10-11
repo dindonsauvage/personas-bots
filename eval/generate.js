@@ -30,7 +30,7 @@
  * else the v1 `mistralApiKey` of data/config.json, read by code and never printed.
  *
  * Own outputs (AMENDMENTS A11.1): a case is composed with the persona's lines generated for its earlier cases of the
- * run (case order, ≤ 50) as `ownOutputs`, as live; a persona's cases therefore run one after the other, and
+ * run (case order, ≤ 500) as `ownOutputs`, as live; a persona's cases therefore run one after the other, and
  * `--concurrency` personas at a time.
  * Resumable: a case already in triples.jsonl with a result other than `error` is kept (`--fresh` starts over), as long
  * as the run parameters are the same (params.json).
@@ -51,8 +51,10 @@ const { createStubProvider } = require('../src/llm/providers/stub');
 const { PersonaRuntime } = require('../src/persona/persona');
 const { compose } = require('../src/persona/composer');
 const { samplePlan } = require('../src/persona/planner');
+const { replyStyleOf } = require('../src/post/forms');
 const { createLogger } = require('../src/obs/log');
 const { countWords, bucketOf, formOfLines } = require('../src/post/text');
+const { FORMULA_WINDOW } = require('../src/post/repetition');
 const { rowToTurn, TURN_COLUMNS } = require('../scripts/pipeline/lib/corpus');
 const { readJsonl, readJsonIfExists } = require('../scripts/pipeline/lib/common');
 const { channelKindSource, assertNetworkAllowed } = require('../scripts/pipeline/persona/shared');
@@ -269,12 +271,15 @@ function toTurn(corpus, r) {
   return rowToTurn(r, { guildId: corpus.guildId, parentId: corpus.channels.get(String(r.channel_id))?.parentId ?? null });
 }
 
-/** Own outputs a case's composer sees (the live composer reads the last 50, persona/composer.js). */
-const OWN_OUTPUTS = 50;
+/**
+ * Own outputs a case's composer sees: as live (persona/composer.js HISTORY.own), the whole known history the G7
+ * formula quota counts over (post/repetition.js FORMULA_WINDOW, 500); the other rules slice their own windows.
+ */
+const OWN_OUTPUTS = FORMULA_WINDOW;
 
 /**
  * AMENDMENTS A11.1: what the persona "already said" when it composes a case: the lines it generated for its EARLIER
- * cases of the run (case order), oldest first, ≤ 50 — as live, where the repetition caps, the tic quota and the
+ * cases of the run (case order), oldest first, ≤ 500 — as live, where the repetition caps, the tic quota and the
  * retrieval's own-copy filter read the bot's recent outputs. Without them every case was composed as the bot's first
  * message ever, and the smoke-1 eval measured none of its repetition.
  * @param {readonly EvalCase[]} cases  every case of the run, in order
@@ -295,15 +300,37 @@ function ownOutputsBefore(cases, done, kase) {
 }
 
 /**
+ * G7: the same earlier replies as messages per reply, oldest first (≤ 500): the multi-message quota (post/forms.js
+ * multiAllowed), as live (persona/composer.js: the store's outputs grouped by claim).
+ * @param {readonly EvalCase[]} cases
+ * @param {ReadonlyMap<string, Triple>} done
+ * @param {EvalCase} kase
+ * @returns {number[]}
+ */
+function ownReplyPartsBefore(cases, done, kase) {
+  /** @type {number[]} */
+  const out = [];
+  for (const c of cases) {
+    if (c.caseId === kase.caseId) break;
+    if (c.personaId !== kase.personaId) continue;
+    const g = done.get(c.caseId)?.generated;
+    if (g?.kind === 'speak' && g.lines?.length) out.push(Math.min(4, g.lines.length));
+  }
+  return out.slice(-OWN_OUTPUTS);
+}
+
+/**
  * Composes one case. Never throws: a failure is an `error` triple (its reason is an error name, no text).
  * @param {EvalCase} kase
  * @param {Awaited<ReturnType<typeof personaWorld>>} world
  * @param {{ corpus: SimCorpus, global: GlobalConfig, llm: any, seed: string, oraclePlan: boolean, guildEmojis: Map<string, any>,
  *   kinds: ReturnType<typeof compileChannelKinds>, log: Logger }} env
  * @param {readonly string[]} [ownOutputs]  the persona's previous generated lines (ownOutputsBefore), oldest first
+ * @param {readonly number[]|null} [ownReplyParts]  G7: the same replies as messages per reply (ownReplyPartsBefore);
+ *   null → the composer falls back to the transcript's own turns
  * @returns {Promise<Triple>}
  */
-async function composeCase(kase, world, env, ownOutputs = []) {
+async function composeCase(kase, world, env, ownOutputs = [], ownReplyParts = null) {
   const { corpus, global, log } = env;
   const { p, people, runtime, relabel } = world;
   const t0 = Date.now();
@@ -364,12 +391,14 @@ async function composeCase(kase, world, env, ownOutputs = []) {
     }, rng.fork('plan', kase.caseId));
     plan = { ...plan, twin: 'AWAY' };
     if (env.oraclePlan) {
-      // the real reply's length, parts and form (an emote alone, a GIF, text)
+      // the real reply's length, parts and form (an emote alone, a GIF, text), and since G7 its laugh and emoji
       const words = kase.realReply.reduce((s, l) => s + countWords(l), 0);
       const form = formOfLines(kase.realReply);
+      const style = replyStyleOf(kase.realReply);
       plan = {
         ...plan, bucket: bucketOf(words), parts: /** @type {1|2|3|4} */ (Math.min(4, Math.max(1, kase.realReply.length))), gifOk: form === 'gif',
         ...('emoteOnly' in plan ? { emoteOnly: form === 'emote' } : {}),
+        ...(style ? { laugh: style.laugh, ...('emoji' in plan ? { emoji: style.emoji } : {}) } : {}),
       };
     }
 
@@ -386,6 +415,10 @@ async function composeCase(kase, world, env, ownOutputs = []) {
       rng: rng.fork('compose', claim.id, 0), rootRng: rng, maxPersonaCalls: 2, clock: { now: () => now }, mode,
       modeCtx: { channelId: kase.channelId, now, twin: 'AWAY', kind: claim.kind, cond }, memory: null, twinState: 'AWAY',
       twin: { lastPostTs: null }, reactClass: scene.reactClass, guildEmojis: env.guildEmojis, ownOutputs: [...ownOutputs],
+      ...(ownReplyParts ? { ownReplyParts: [...ownReplyParts] } : {}),
+      // G7 repair 1: the laugh / emoji draws are balanced over the earlier replies as live — not under --oracle-plan
+      // (the real reply's forms are the plan)
+      formBalance: !env.oraclePlan,
       seed: hash32(`${env.seed}|${kase.caseId}`) % 2_147_483_647, excludeConvIds: [kase.convId], log,
     });
     /** @type {Triple['generated']} */
@@ -399,20 +432,33 @@ async function composeCase(kase, world, env, ownOutputs = []) {
       generated = { kind: 'silence', reason: r.reason };
     }
     const m = r.meta;
+    // G7 repair 1: the laugh / emoji the pipeline enforced, after the composer's balance (the planner's own draws in
+    // `drawn` when the balance changed one)
+    const forms = m.forms ?? null;
+    const changed = forms?.balanced ?? [];
     return {
       ...base,
       anchorId,
       cond,
       generated,
       plan: {
-        ctxType: plan.ctxType, bucket: plan.bucket, parts: plan.parts, laugh: plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
+        ctxType: plan.ctxType, bucket: plan.bucket, parts: plan.parts, laugh: forms?.laugh ?? plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
         // the A11.1 draw (REPORT2 §4e): null when the persona has no index (no measured rate, no draw)
         emoteOnly: /** @type {{ emoteOnly?: boolean }} */ (plan).emoteOnly ?? null,
+        // G7: the emoji draw (null without a measured rate)
+        emoji: forms ? forms.emoji : plan.emoji ?? null,
+        ...(changed.length ? { drawn: { laugh: plan.laugh, emoji: plan.emoji ?? null } } : {}),
         oracle: env.oraclePlan,
       },
       scores: {
         candidateScore: r.kind === 'speak' ? round(r.candidateScore) : null, regenerated: m.regenerated,
-        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, candidates: pm.candidates.map((c) => ({ kind: c.kind, reject: c.reject, S: round(c.S) })) })),
+        // G7 review: the formula ids the composer's "évite : …" hint named, per call (data ids; eval/formulas.js)
+        hinted: m.hinted ?? null,
+        // G7: `tic` = the formula id a tic-quota reject was over (data id, no text; eval/formulas.js counts them)
+        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, candidates: pm.candidates.map((c) => ({
+          kind: c.kind, reject: c.reject, S: round(c.S),
+          ...(c.flags?.some((f) => f.startsWith('tic:')) ? { tic: c.flags.find((f) => f.startsWith('tic:'))?.slice(4) } : {}),
+        })) })),
         // shotIds (unit ids, anchors included): the judge's references must not show them (A11.6, eval/judge.js)
         prompt: m.prompt ? { tokens: m.prompt.tokens, shots: m.prompt.shotIds.length, shotIds: [...m.prompt.shotIds], dropped: m.prompt.dropped } : null,
         params: m.params,
@@ -542,7 +588,7 @@ async function generate(a, o = {}) {
     const worker = async () => {
       while (next < queues.length) {
         for (const kase of queues[next++]) {
-          const t = await composeCase(kase, await worldOf(kase.personaId), env, ownOutputsBefore(cases, done, kase));
+          const t = await composeCase(kase, await worldOf(kase.personaId), env, ownOutputsBefore(cases, done, kase), ownReplyPartsBefore(cases, done, kase));
           done.set(kase.caseId, t);
           appendJsonl(partial, t);
           finished++;
@@ -619,7 +665,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  parseArgs, generate, composeCase, ownOutputsBefore, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis,
+  parseArgs, generate, composeCase, ownOutputsBefore, ownReplyPartsBefore, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis,
   turnsById, main,
 };
 

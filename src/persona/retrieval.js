@@ -8,6 +8,7 @@
  *   s(u) = 0.55·cos + 0.20·bm25n + 0.10·[interlocutor = anchor author] + 0.15·ctxMatch(u, plan.ctxType)
  *        + 0.05·[channelKind = live kind] + 0.05·recency(hl 540 d) − 0.10·[|bucket − plan.bucket| ≥ 2]
  *        − 1·[unit in the live conversation (eval) or < 7 d old] − 1·[char-3 Jaccard(target, own output) ≥ 0.7]
+ *        − 0.3·[the reply carries a formula the persona has used up (G7, `avoid`; never an anchor then)]
  *        (+ mode.retrieval.boostTags)
  *        ctxMatch = 1 for the same ctxType, ½ when both are questions (question_to_me / group_q), else 0
  *        (AMENDMENTS A11.4: situational shots preferably of the same ctxType; the weight was 0.05, exact match only)
@@ -84,6 +85,8 @@ const { charShingles, jaccard } = require('../post/text');
  * @property {number|string} liveConvId
  * @property {Record<string, number>} [boostTags]  mode.retrieval.boostTags
  * @property {(unit: IndexUnit) => boolean} [filter]  mode.retrieval.filter
+ * @property {readonly RegExp[]} [avoid]  G7: the formulas the persona has used up (post/repetition.js formulasAtQuota):
+ *   a unit whose reply carries one loses W.formula and is never an anchor, so that the shots do not teach it
  */
 
 /** §19.1 retrieval defaults. */
@@ -95,7 +98,7 @@ const DAY_MS = 86_400_000;
 const HALF_LIFE_DAYS = 540;
 const OWN_COPY_JACCARD = 0.7;
 const OWN_OUTPUTS = 50;
-const W = Object.freeze({ cos: 0.55, bm25: 0.2, interlocutor: 0.1, ctxType: 0.15, channelKind: 0.05, recency: 0.05, bucketFar: 0.1, hard: 1 });
+const W = Object.freeze({ cos: 0.55, bm25: 0.2, interlocutor: 0.1, ctxType: 0.15, channelKind: 0.05, recency: 0.05, bucketFar: 0.1, hard: 1, formula: 0.3 });
 /** A11.4: the question contexts are close enough for half the ctxType credit. @type {ReadonlySet<string>} */
 const QUESTION_CTX = new Set(['question_to_me', 'group_q']);
 
@@ -482,6 +485,24 @@ class Retriever {
     /** @param {IndexUnit} u */
     const hard = (u) => (excluded.has(u.conv) || q.now - u.ts < this.cfg.minAgeDays * DAY_MS ? 1 : 0)
       + (own.some((o) => jaccard(this._targetShingles(u), o) >= OWN_COPY_JACCARD) ? 1 : 0);
+    // G7: a reply carrying a formula the persona has used up (one shot already over-represents a rare formula)
+    const avoid = q.avoid ?? [];
+    /** @type {Map<number, boolean>} */
+    const carriesMemo = new Map();
+    /** @param {IndexUnit} u */
+    const carries = (u) => {
+      if (!avoid.length) return false;
+      let c = carriesMemo.get(u.id);
+      if (c === undefined) {
+        const lines = this.target(u);
+        c = avoid.some((re) => lines.some((l) => {
+          re.lastIndex = 0;
+          return re.test(l);
+        }));
+        carriesMemo.set(u.id, c);
+      }
+      return c;
+    };
     /** @param {IndexUnit} u */
     const score = (u) => {
       const a = q.anchorAuthor;
@@ -494,13 +515,14 @@ class Retriever {
         + W.channelKind * Number(Boolean(q.channelKind) && u.channelKind === q.channelKind)
         + W.recency * 0.5 ** (age / HALF_LIFE_DAYS)
         - W.bucketFar * Number(Math.abs(bucketIdx(u.bucket) - bucketIdx(q.plan.bucket)) >= 2)
-        - W.hard * hard(u);
+        - W.hard * hard(u)
+        - W.formula * Number(carries(u));
       for (const t of u.tags) s += q.boostTags?.[t] ?? 0;
       return s;
     };
 
     // anchors first: their draw never depends on the query text, so they stay put during a conversation
-    const anchors = this._anchors(pool, q, hard);
+    const anchors = this._anchors(pool, q, (u) => hard(u) + Number(carries(u)));
     const anchorIds = new Set(anchors.map((u) => u.id));
     /** @type {{ u: IndexUnit, s: number }[]} */
     const scored = [...cand].filter((id) => !anchorIds.has(id))

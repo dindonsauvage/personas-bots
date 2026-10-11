@@ -129,8 +129,8 @@ test('compose: no survivor → one regeneration, warmer, with the reject cue; th
   assert.equal(res.kind, 'speak');
   const [first, second] = chats(s);
   assert.equal(second.temperature, 0.9);
-  assert.ok(first.messages.at(-1)?.content.endsWith('2 message(s).'));
-  assert.ok(second.messages.at(-1)?.content.endsWith('2 message(s). Avec tes propres mots.'));
+  assert.ok(first.messages.at(-1)?.content.endsWith('2 messages.'));
+  assert.ok(second.messages.at(-1)?.content.endsWith('2 messages. Avec tes propres mots.'));
   assert.equal(res.meta.calls, 2);
   assert.equal(res.meta.regenerated, true);
   assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['copy', 'copy', 'copy']);
@@ -258,13 +258,23 @@ test('compose: stored outputs (sent form <@id>, <:name:id>) reach the post pipel
   const store = {
     outputs: {
       // newest first, as store.outputs.recent returns them
-      recent: () => [{ text: 'grave <@100000000000000002> <:pepe_triste:123456789012345678>' }, { text: 'plus ancien <a:danse:42>' }],
+      recent: () => [
+        { id: 'k9.1', channelId: 'c', ts: NOW - 2_000, text: 'grave <@100000000000000002> <:pepe_triste:123456789012345678>' },
+        { id: 'k9.0', channelId: 'c', ts: NOW - 5_000, text: 'deux' },
+        { id: '900000000000000002', channelId: 'c', ts: NOW - 600_000, text: 'plus ancien <a:danse:42>', score: { candidate: -1.5 } },
+        { id: '900000000000000001', channelId: 'c', ts: NOW - 650_000, text: 'un', score: { candidate: -1.5 } },
+        { id: '900000000000000000', channelId: 'c', ts: NOW - 700_000, text: 'seul', score: { candidate: -3 } },
+      ],
     },
   };
   const deps = { ...composeDeps(s, { store }), config: s.config, channel: { id: 'c', name: 'x', kind: null }, anchorRng: makeRng('a') };
   const ctx = gatherContext(makeClaim(), deps, NOW);
-  assert.deepEqual(ctx.ownOutputs, ['plus ancien :danse:', 'grave @Alex :pepe_triste:']);
+  assert.deepEqual(ctx.ownOutputs, ['seul', 'un', 'plus ancien :danse:', 'deux', 'grave @Alex :pepe_triste:']);
+  // G7: the same history as replies — a dry-run claim's parts share its id, a sent claim's parts its candidate score
+  assert.deepEqual(ctx.ownReplyParts, [1, 2, 2]);
   assert.equal(plainOutput('<@!100000000000000101> oui', s.people), '@Camille (bot) oui');
+  // given by the caller (eval): as is
+  assert.deepEqual(gatherContext(makeClaim(), { ...deps, ownReplyParts: [3, 1] }, NOW).ownReplyParts, [3, 1]);
 });
 
 test("compose (A10.3): the bible's « À éviter » notes no longer block a reply", async () => {
@@ -283,7 +293,8 @@ test('compose: the cue names the CURRENT anchor author after a Director re-ancho
   const plan = makePlan({ ctxType: 'addressed', reasonText: 'Alex te parle' });
   await compose(makeClaim({ anchorId: '700000000000000003', plan }), composeDeps(s));
   const cue = (chats(s)[0].messages.at(-1)?.content ?? '').split('\n').at(-1);
-  assert.equal(cue, '— à toi (Camille). Sam te parle. Longueur : court (4–8 mots), 2 message(s).');
+  // G7: the message answered is quoted after the reason (who says what, last)
+  assert.equal(cue, "— à toi (Camille). Sam te parle. Son message : « pas encore c'est trop dur ». Longueur : court (4–8 mots), 2 messages.");
   // not re-anchored: the planned text is unchanged
   assert.equal(liveReason(makeClaim(), s.transcript.get('700000000000000005') ?? null, s.persona, s.people, NOW), 'Alex te pose une question');
   // the twin herself
@@ -484,4 +495,24 @@ test('compose: a drawn emote alone the A11.1 cap would reject is asked as words 
   const [first] = chats(s);
   assert.doesNotMatch(String(first.messages.at(-1)?.content ?? '').split('\n').at(-1) ?? '', /emote/);
   assert.equal(res.kind, 'speak');
+});
+
+test('G7 repair 1: compose balances the plan\'s laugh over the persona\'s earlier replies (meta.forms); formBalance false keeps the draw', async () => {
+  const s = await scene({ responder: () => ['grave mdr'] });
+  // a persona that laughs in a quarter of its replies, and whose last six replies all laughed
+  const forms = /** @type {any} */ (s.persona.stats).replyForms;
+  const byCtx = Object.fromEntries(Object.entries(forms.byCtx).map(([k, c]) => [k, { ...c, laugh: 0.25, emoji: 0 }]));
+  const persona = Object.create(s.persona);
+  persona.stats = { ...s.persona.stats, replyForms: { ...forms, laugh: 0.25, emoji: 0, byCtx } };
+  const ownOutputs = ['ouais mdr', 'non mdr', 'carrément mdr', 'jsp mdr', 'bof mdr', 'peut-être mdr'];
+  const claim = makeClaim({ plan: makePlan({ laugh: true, parts: 1 }) });
+  const res = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs });
+  assert.deepEqual(res.meta.forms, { laugh: false, emoji: null, balanced: ['laugh'] });
+  assert.deepEqual(res.kind === 'speak' && res.parts.map((p) => p.text), ['grave'], 'the laugh the balance took back is cut');
+  // off (eval --oracle-plan): the plan's draw holds
+  const kept = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs, formBalance: false });
+  assert.deepEqual(kept.meta.forms, { laugh: true, emoji: null, balanced: [] });
+  // no earlier reply: the planner's draw is kept as is
+  const fresh = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs: [] });
+  assert.deepEqual(fresh.meta.forms?.balanced, []);
 });

@@ -128,6 +128,9 @@
  * @property {boolean} noCommit
  * @property {number} [lateMs]
  * @property {number} estChars
+ * @property {boolean} [emoteOnly]  A11.1: an emote alone, drawn at the person's real rate (absent: no measured rate)
+ * @property {boolean} [emoji]  G7: an emoji in a reply with words, drawn at the person's real rate; the post pipeline
+ *   adds one / drops them to match (post/forms.js; absent: no measured rate, the reply keeps what it has)
  */
 
 // ───────────────────────────── §3 claims and composition ─────────────────────────────
@@ -399,7 +402,23 @@
  * @typedef {object} Lexicon
  * @property {PersonId} personId
  * @property {{ t: string, z: number }[]} terms  top 300, Fightin' Words vs server
- * @property {{ id: string, regex: string, ratePerMsg: number }[]} tics  z > 4, ≥ 20 occurrences
+ * @property {LexiconTic[]} tics  mined (z > 4, ≥ 20 occurrences, no `mode`), then the formulas of pipeline step 15
+ * @property {{ year: number, clock: number }} [dates]  step 15: share of the person's train messages naming a year /
+ *   a clock time (post/dates.js), the real rates of the `invented-date` cap
+ */
+
+/**
+ * One tic of a lexicon. Without `mode`: a mined tic (post/repetition.js: 1.5 × its rate over the last 40 outputs,
+ * at least one, removed when pure). With `mode` (G7, pipeline step 15 from data/lexicon/formulas.json): a formula the
+ * bots over-played, allowed floor(1.5 × rate × N) over the whole known history (≤ 500 outputs), never advertised by
+ * the style card; over quota `reject` rejects the candidate, `remove` removes it when pure (else rejects).
+ * @typedef {object} LexiconTic
+ * @property {string} id
+ * @property {string} regex  compiled with flags "gi" (accents and apostrophes spelled out in the source)
+ * @property {number} ratePerMsg  real rate per message (train split)
+ * @property {'remove'|'reject'} [mode]
+ * @property {'formula'|'opener'|'laugh'|'word'} [kind]
+ * @property {string} [label]  short French label the composer may name in the prompt ("cette fois, évite : …")
  */
 
 /**

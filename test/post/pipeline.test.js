@@ -5,6 +5,10 @@ const P = require('../../src/post/pipeline');
 const { copyKey } = require('../../src/post/anticopy');
 const { IDS } = require('../fixtures/synthetic');
 const { fixtures, makeCtx, makePlan } = require('../fixtures/post');
+const { makeRng } = require('../../src/core/rng');
+
+/** @param {number} i */
+const makeRngFor = (i) => makeRng(`post-g7-${i}`);
 
 /** @typedef {import('../../src/post/pipeline').PostContext} PostContext */
 /** @typedef {import('../../src/post/pipeline').PostResult} PostResult */
@@ -71,7 +75,7 @@ test('optional steps (mode, moderation, typos) are skipped when off; candidates 
   const rec = recorder();
   const r = await P.postProcess(['ouais grave', 'jsp ce que tu racontes', '[rien]'], flatCtx({ onStep: rec.onStep }));
   speakParts(r);
-  const perCand = ['grammar', 'clean', 'shape', 'idiolect', 'repetition', 'safety', 'anticopy', 'score'];
+  const perCand = ['grammar', 'clean', 'shape', 'idiolect', 'forms', 'repetition', 'safety', 'anticopy', 'score'];
   const winner = r.meta.winner;
   assert.ok(winner === 0 || winner === 1);
   assert.deepEqual(rec.steps, [
@@ -114,11 +118,16 @@ test('finish_reason "length" drops the last (incomplete) line; nothing left → 
 });
 
 test('a GIF is kept only when the plan drew gifOk, and resolved on the winner', async () => {
-  const off = P.runCandidate('mdr\n[gif: chat qui danse]', flatCtx());
+  // (the plan laughs: G7 keeps the laugh, post/forms.js)
+  const off = P.runCandidate('mdr\n[gif: chat qui danse]', flatCtx({ plan: makePlan({ laugh: true }) }));
   assert.deepEqual(off.lines, ['mdr']);
+  assert.equal(off.reject, null);
   assert.ok(off.flags.includes('gif'));
-  const r = await P.postProcess(['mdr\n[gif: chat qui danse]'], flatCtx({ plan: makePlan({ gifOk: true }) }));
+  const r = await P.postProcess(['mdr\n[gif: chat qui danse]'], flatCtx({ plan: makePlan({ gifOk: true, laugh: true }) }));
   assert.deepEqual(speakParts(r).map((p) => p.text), ['mdr', 'https://tenor.com/view/chat-qui-danse-gif-1001']);
+  // G7: a plan without a laugh cuts it; the drawn GIF is left to send
+  const noLaugh = await P.postProcess(['mdr\n[gif: chat qui danse]'], flatCtx({ plan: makePlan({ gifOk: true }) }));
+  assert.deepEqual(speakParts(noLaugh).map((p) => p.text), ['https://tenor.com/view/chat-qui-danse-gif-1001']);
   // an unresolvable GIF alone → nothing to send → regenerate
   const none = await P.postProcess(['[gif: licorne]'], flatCtx({ plan: makePlan({ gifOk: true }) }));
   assert.equal(none.kind, 'regenerate');
@@ -423,4 +432,102 @@ test('REPORT2 §4c: an unprompted "je suis un bot / une IA" is rejected unless b
   // older than 5 turns: not the topic any more
   assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx(['t’es un bot ou quoi', ...calm])).reject, 'meta-bot');
   assert.equal(P.buildRegenCue(['meta-bot']), ' Sans parler de bot ni d’IA.');
+});
+
+// ───────────────────────────── G7 FIX7B: plan forms, one message, dangling ends ─────────────────────────────
+
+test('G7: the plan\'s laugh holds — cut at a line edge, a laugh inside a sentence rejects (cue), a drawn one is added', async () => {
+  const cut = P.runCandidate('ptdr il est nul', flatCtx());
+  assert.deepEqual([cut.reject, cut.lines], [null, ['il est nul']]);
+  const inside = P.runCandidate('il est mdr trop nul', flatCtx());
+  assert.equal(inside.reject, 'laugh');
+  const r = await P.postProcess(['il est mdr trop nul'], flatCtx());
+  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Sans rire ni « mdr ».');
+  const added = P.runCandidate('il est nul', flatCtx({ plan: makePlan({ laugh: true }) }));
+  assert.match(added.lines.join('\n'), /^il est nul (?:mdr|ptdr)$/);
+});
+
+test('G7: the plan\'s emoji holds — dropped when not drawn, one of the person\'s sendable emojis added when drawn, resolved on the winner', async () => {
+  const dropped = P.runCandidate('trop bien 💀', flatCtx({ plan: makePlan({ emoji: false }) }));
+  assert.deepEqual(dropped.lines, ['trop bien']);
+  const guildEmojis = new Map([['pepe_triste', { id: '123456789012345678', animated: false }]]);
+  const seen = new Set();
+  for (let i = 0; i < 40; i++) {
+    const r = await P.postProcess(['trop bien'], flatCtx({ plan: makePlan({ emoji: true }), guildEmojis, rng: makeRngFor(i) }));
+    const text = speakParts(r).map((p) => p.text).join('\n');
+    // the plan does not laugh: never the laugh emoji
+    assert.match(text, /^trop bien (?:💀|<:pepe_triste:123456789012345678>)$/, text);
+    seen.add(text.split(' ').pop());
+  }
+  assert.ok(seen.size >= 2);
+  // without the guild cache, a custom emote cannot be sent: only unicode ones are added
+  for (let i = 0; i < 20; i++) {
+    const c = P.runCandidate('trop bien', flatCtx({ plan: makePlan({ emoji: true }), rng: makeRngFor(i) }));
+    assert.doesNotMatch(c.lines.join(' '), /pepe_triste/);
+  }
+});
+
+test('G7: one message when the plan asks for one or the multi-message quota is used up (ownReplyParts × realRates.multi)', () => {
+  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx()).lines, ['ouais grave'], 'parts 1');
+  const two = makePlan({ parts: 2 });
+  const rates = /** @type {any} */ ({ n: 10, emoteOnly: 0, gif: 0, byCtx: {}, short: new Map(), multi: 0.3 });
+  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates, ownReplyParts: [1, 1, 1] })).lines, ['ouais', 'grave'], 'floor(1.5 × 0.3 × 4) = 1, none used');
+  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates, ownReplyParts: [2, 1, 1] })).lines, ['ouais grave'], 'quota used up');
+  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates })).lines, ['ouais', 'grave'], 'unknown history: no quota');
+});
+
+test('G7: a reply never ends on a dangling function word — the last message goes, or the candidate (cue); checked again on the winner', async () => {
+  const drop = P.runCandidate('ouais grave\nAlex qui', flatCtx({ plan: makePlan({ parts: 2 }) }));
+  assert.deepEqual([drop.reject, drop.lines], [null, ['ouais grave']]);
+  assert.ok(drop.flags.includes('dangling'));
+  const only = P.runCandidate('alex qui', flatCtx());
+  assert.equal(only.reject, 'dangling', 'a lowercase name of the window (labels) is a caption too');
+  const r = await P.postProcess(['c\'est pour le'], flatCtx());
+  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Des phrases finies.');
+  // the winner: an emote of the person the guild cannot send is removed at step 10 — the line it ended must not dangle
+  const fin = await P.finalize(/** @type {any} */ ({ index: 0, lines: ['ouais', 'Alex qui :pepe_triste:'], S: 0 }), flatCtx({ guildEmojis: new Map() }));
+  assert.deepEqual(fin.ok && fin.parts.map((p) => p.text), ['ouais']);
+  const none = await P.finalize(/** @type {any} */ ({ index: 0, lines: ['Alex qui :pepe_triste:'], S: 0 }), flatCtx({ guildEmojis: new Map() }));
+  assert.deepEqual(none, { ok: false, reason: 'dangling' });
+});
+
+// ───────────────────────────── G7 repair 1 (DEV check n° 1 silences) ─────────────────────────────
+
+test('G7 repair 1: a drawn GIF with an emote is the GIF form, not an emote alone (it was rejected, then silence)', async () => {
+  const plan = /** @type {any} */ ({ ...makePlan({ gifOk: true, parts: 1 }), emoteOnly: false });
+  const c = P.runCandidate('[gif: chat qui danse] 😂', flatCtx({ plan }));
+  assert.equal(c.reject, null);
+  const r = await P.postProcess(['[gif: chat qui danse] 😂'], flatCtx({ plan }));
+  assert.equal(r.kind, 'speak');
+  // the emote alone without a GIF is still rejected when not drawn; the A11.1 cap does not count a GIF reply
+  assert.equal(P.runCandidate('😂', flatCtx({ plan: { ...plan, gifOk: false } })).reject, 'emote-only');
+  const rates = { n: 100, emoteOnly: 0, gif: 0.1, byCtx: {}, short: new Map() };
+  assert.equal(P.runCandidate('[gif: chat qui danse] 😂', flatCtx({ plan, ownOutputs: ['😂'], realRates: rates })).reject, null);
+});
+
+test('G7 repair 1: a laugh the plan did not draw costs a regeneration, never the silence — kept on the last call', async () => {
+  const noLaugh = /** @type {any} */ ({ ...makePlan({ parts: 1 }), emoteOnly: false });
+  // first call: the laugh was the only words beside an emote → rejected, the cue asks for words without a laugh
+  const first = await P.postProcess(['😂 mdrrr'], flatCtx({ plan: noLaugh }));
+  assert.equal(first.kind === 'regenerate' && first.cueSuffix, ' Avec des mots, pas juste un rire, sans rire ni « mdr ».');
+  assert.ok(first.meta.candidates[0].flags.includes('laugh-only'));
+  // the regeneration: kept, flagged (an id, no text)
+  const regen = await P.postProcess(['😂 mdrrr'], flatCtx({ plan: noLaugh, isRegen: true }));
+  assert.equal(regen.kind, 'speak');
+  assert.ok(regen.meta.candidates[0].flags.includes('laugh-kept'));
+  const inside = await P.postProcess(['il est mdr trop nul'], flatCtx({ isRegen: true }));
+  assert.match(speakParts(inside).map((p) => p.text).join(' '), /^il est (?:mdr|ptdr) trop nul$/, 'idiolect may respell the laugh');
+});
+
+test('G7 repair 1: the regeneration cue quotes a repeated short reply', async () => {
+  assert.equal(P.buildRegenCue(['repeat'], [], ['ah ouais']), ' Sans te répéter (pas « ah ouais »).');
+  assert.equal(P.buildRegenCue(['repeat'], [], ['ah ouais', 'bof', 'ah ouais', 'non']), ' Sans te répéter (pas « ah ouais » ni « bof »).');
+  assert.equal(P.buildRegenCue(['repeat']), ' Sans te répéter.');
+  const r = await P.postProcess(['ah ouais'], flatCtx({ ownOutputs: ['ah ouais', 'autre chose'] }));
+  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Sans te répéter (pas « ah ouais »).');
+  // a long repeat is not quoted
+  const long = 'on se fait une partie ce soir vers neuf heures';
+  const r2 = await P.postProcess([long], flatCtx({ ownOutputs: [long] }));
+  assert.equal(r2.kind === 'regenerate' && r2.cueSuffix, ' Sans te répéter.');
+  assert.ok(!JSON.stringify(r.meta).includes('ouais'), 'never in the meta');
 });

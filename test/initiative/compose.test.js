@@ -45,7 +45,7 @@ test('compose (initiative): the hint and the ping go to the end of the final cue
   const res = await compose(openerClaim(), composeDeps(s, { initiative }));
   const req = /** @type {ChatReq} */ (s.stub.calls.find((c) => c.kind === 'chat')?.req);
   const last = req.messages[req.messages.length - 1].content;
-  assert.match(last, /— à toi \(Camille\)\. le salon est calme depuis 3 h ; tu lances un truc si t'en as envie\. Longueur : court \(4–8 mots\), 1 message\(s\)\. Piste si ça te dit : propose une partie\. Tu peux interpeller @Alex\.$/);
+  assert.match(last, /— à toi \(Camille\)\. le salon est calme depuis 3 h ; tu lances un truc si t'en as envie\. Longueur : court \(4–8 mots\), un seul message\. Piste si ça te dit : propose une partie\. Tu peux interpeller @Alex\.$/);
   assert.equal(res.kind, 'speak');
   if (res.kind !== 'speak') return;
   assert.deepEqual(res.parts[0].mentionIds, [IDS.alex], 'the drawn ping is allowed');
@@ -91,7 +91,7 @@ test('§11.4 through compose: a [gif: d] line resolves to an alive GIF of the pe
     assert.ok(bank.some((g) => g.url === urls[0] && g.alive), 'an alive URL of its own bank');
   }
   const t = await scene({ responder: () => Array(3).fill('ptdr\n[gif: zzqxw introuvable]') });
-  const r2 = await compose(makeClaim({ plan: makePlan({ parts: 2, gifOk: true }) }), composeDeps(t));
+  const r2 = await compose(makeClaim({ plan: makePlan({ parts: 2, gifOk: true, laugh: true }) }), composeDeps(t));
   assert.equal(r2.kind, 'speak');
   if (r2.kind === 'speak') assert.ok(r2.parts.every((p) => !/^https?:/.test(p.text) && !p.text.includes('[gif')), 'no match: the line is dropped');
 });

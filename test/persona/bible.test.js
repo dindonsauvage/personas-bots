@@ -63,7 +63,7 @@ test('selectBible: opinions by keyword hits (≤ 4), relations of the people pre
   assert.equal(selectBible(b, { peopleInWindow: [], windowFolded: 'Le RAID' }).lore.length, 1);
 });
 
-test('selectBible: limits (4 opinions, 6 relations, 4 lore, 90 tokens per relation, A9.6)', () => {
+test('selectBible: limits (4 opinions, 6 relations, 2 lore since G7, 90 tokens per relation, A9.6)', () => {
   const b = parseBible(BIBLE);
   const many = {
     ...b,
@@ -74,7 +74,7 @@ test('selectBible: limits (4 opinions, 6 relations, 4 lore, 90 tokens per relati
   const sel = selectBible(many, { peopleInWindow: Array.from({ length: 9 }, (_, i) => `p${i}`), windowFolded: 'osu' });
   assert.equal(sel.opinions.length, 4);
   assert.equal(sel.relations.length, 6);
-  assert.equal(sel.lore.length, 4);
+  assert.equal(sel.lore.length, 2);
   for (const r of sel.relations) assert.ok(estimateTokens(r.text) <= 90, 'relation clipped to 90 tokens');
   assert.ok(sel.relations.every((r) => estimateTokens(r.text) > 50), 'longer than the old 50-token clip');
   assert.ok(sel.relations[0].text.endsWith('…'));
@@ -99,6 +99,19 @@ test('A11.3: a [rare] lore entry is parsed, matched on the recent turns only, on
   assert.equal(sel.lore.filter((l) => /** @type {any} */ (l).rare).length, 1);
   // the rare tag never reaches the injected title
   assert.doesNotMatch(JSON.stringify(sel.lore.map((l) => l.title)), /rare/i);
+});
+
+test('G7: opinions and lore come from the current topic (topicFolded / loreFolded), not from the whole window', () => {
+  const b = parseBible(BIBLE);
+  // the keywords are only in the older part of the window: nothing is recalled
+  const old = selectBible(b, { peopleInWindow: ['alex'], windowFolded: 'le nouveau osu, ce raid, le quiz', topicFolded: 'il pleut', loreFolded: 'il pleut' });
+  assert.deepEqual(old.opinions, []);
+  assert.deepEqual(old.lore, []);
+  assert.deepEqual(old.relations.map((r) => r.personId), ['alex'], 'relations still follow the people present');
+  // on topic: opinions from the topic text, lore from the others' lines of the topic
+  const on = selectBible(b, { peopleInWindow: ['alex', 'sam'], windowFolded: 'osu quiz raid', topicFolded: 'le nouveau osu', loreFolded: 'ce raid' });
+  assert.deepEqual(on.opinions.map((o) => o.subject), ['jeux de rythme']);
+  assert.deepEqual(on.lore.map((l) => l.title), ['Le raid raté']);
 });
 
 test('clipTokens keeps short texts and cuts long ones on a word', () => {

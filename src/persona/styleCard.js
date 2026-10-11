@@ -98,10 +98,14 @@ function laughEmojiLine(stats) {
   return `- Rires : ${laughs}. Emojis : ${emojis}.`;
 }
 
-/** @param {Lexicon|null|undefined} lexicon */
+/**
+ * The mined tics only: a formula under quota (`mode`, G7 pipeline step 15) is never advertised (the G6 eval: Large 3
+ * over-plays whatever the prompt names, "rarement" or not).
+ * @param {Lexicon|null|undefined} lexicon
+ */
 function ticLine(lexicon) {
   const tics = [...(lexicon?.tics ?? [])]
-    .filter((t) => t.ratePerMsg > 0)
+    .filter((t) => t.ratePerMsg > 0 && !t.mode)
     .sort((a, b) => b.ratePerMsg - a.ratePerMsg || (a.id < b.id ? -1 : 1))
     .slice(0, 3);
   if (!tics.length) return null;

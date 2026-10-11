@@ -16,8 +16,9 @@
  *
  * Headings are matched without case or accents, and a trailing note in parentheses is ignored
  * ("## Noyau (≤200 mots)"). Unknown sections are ignored.
- * selectBible picks what the prompt injects for the current window: ≤ 4 opinions and ≤ 4 lore entries whose
- * keywords occur in the window (lore about the people present first), and the relations of the people present.
+ * selectBible picks what the prompt injects for the current window: ≤ 4 opinions and ≤ 2 lore entries whose
+ * keywords occur in the current topic (G7: the last TOPIC_TURNS (10) turns, the others' lines for lore; lore about the
+ * people present first), and the relations of the people present.
  * A `[rare]` lore entry (running gag, A11.3) needs a keyword in the last RECENT_TURNS (5) turns and only one gets in.
  * Pure: the text comes from the injected loader (AMENDMENTS A7.2).
  */
@@ -44,9 +45,14 @@ const { estimateTokens } = require('../core/render');
  * §10.2 limits. relationTokens 90 (A9.6): a relation is written in ≤ 60 words (dossier BUDGETS.relation), ≈ 90
  * tokens. rareLore 1 (A11.3): at most one `[rare]` lore entry per prompt (counted inside `lore`).
  */
-const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 4, relationTokens: 90, rareLore: 1 });
+const LIMITS = Object.freeze({ opinions: 4, relations: 6, lore: 2, relationTokens: 90, rareLore: 1 });
 /** A11.3: a `[rare]` lore entry is injected only when one of its keywords is in the last RECENT_TURNS turns. */
 const RECENT_TURNS = 5;
+/**
+ * G7 (G6 REPORT P1 item 7): the current topic — opinions and lore need a keyword in the last TOPIC_TURNS turns (lore:
+ * the others' lines), not anywhere in the window (40 turns: old topics came back, topics got mixed); lore ≤ 2 (was 4).
+ */
+const TOPIC_TURNS = 10;
 
 /** Folded heading → section key. */
 const SECTION_KEYS = /** @type {const} */ ({
@@ -312,7 +318,7 @@ function clipTokens(s, maxTokens) {
  * @typedef {object} BibleSelection
  * @property {Opinion[]} opinions  ≤ 4, by keyword hits
  * @property {{ personId: PersonId, text: string }[]} relations  ≤ 6, in `peopleInWindow` order, ≤ LIMITS.relationTokens (90) tokens each
- * @property {LoreEntry[]} lore  ≤ 4, keyword match required, entries about the people present first; at most
+ * @property {LoreEntry[]} lore  ≤ 2 (G7), keyword match required, entries about the people present first; at most
  *   LIMITS.rareLore (1) `[rare]` entry, and only when one of its keywords is in the last RECENT_TURNS turns (A11.3)
  */
 
@@ -323,6 +329,10 @@ function clipTokens(s, maxTokens) {
  * @property {string} [recentFolded]  folded text of the window's last RECENT_TURNS (5) turns (promptBuilder
  *   recentFoldedOf: the persona's own lines left out): the only text a `[rare]` lore entry's keywords are matched
  *   against (A11.3); absent → no rare entry
+ * @property {string} [topicFolded]  G7: folded text of the last TOPIC_TURNS turns: the opinions' keywords are matched
+ *   against it; absent → windowFolded
+ * @property {string} [loreFolded]  G7: the same turns without the persona's own lines: the other lore entries' keywords
+ *   are matched against it; absent → windowFolded
  */
 
 /**
@@ -331,13 +341,15 @@ function clipTokens(s, maxTokens) {
  * @param {SelectOptions} o
  * @returns {BibleSelection}
  */
-function selectBible(bible, { peopleInWindow, windowFolded, recentFolded = '' }) {
+function selectBible(bible, { peopleInWindow, windowFolded, recentFolded = '', topicFolded, loreFolded }) {
   const folded = foldText(windowFolded ?? '');
   const recent = foldText(recentFolded ?? '');
+  const topic = topicFolded === undefined ? folded : foldText(topicFolded);
+  const loreText = loreFolded === undefined ? folded : foldText(loreFolded);
   const present = new Set(peopleInWindow);
 
   const opinions = bible.opinions
-    .map((o, i) => ({ o, i, hits: keywordHits(o.keywords, folded) }))
+    .map((o, i) => ({ o, i, hits: keywordHits(o.keywords, topic) }))
     .filter((x) => x.hits > 0)
     .sort((a, b) => b.hits - a.hits || a.i - b.i)
     .slice(0, LIMITS.opinions)
@@ -355,7 +367,7 @@ function selectBible(bible, { peopleInWindow, windowFolded, recentFolded = '' })
   // A11.3: a [rare] entry (running gag) is matched against the recent turns only, and one at most gets in
   const ranked = /** @type {LoreEntry[]} */ (bible.lore)
     .map((l, i) => ({ l, i, rare: l.rare === true, people: l.persons.filter((p) => present.has(p)).length }))
-    .map((x) => ({ ...x, hits: keywordHits(x.l.keywords, x.rare ? recent : folded) }))
+    .map((x) => ({ ...x, hits: keywordHits(x.l.keywords, x.rare ? recent : loreText) }))
     .filter((x) => x.hits > 0)
     .sort((a, b) => Number(b.people > 0) - Number(a.people > 0) || b.hits - a.hits || b.people - a.people || a.i - b.i);
   /** @type {LoreEntry[]} */
@@ -370,4 +382,4 @@ function selectBible(bible, { peopleInWindow, windowFolded, recentFolded = '' })
   return { opinions, relations, lore };
 }
 
-module.exports = { parseBible, parseTics, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS, RECENT_TURNS };
+module.exports = { parseBible, parseTics, selectBible, parseFrontmatter, keywordHits, clipTokens, sectionKeyOf, LIMITS, RECENT_TURNS, TOPIC_TURNS };

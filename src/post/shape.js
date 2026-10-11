@@ -5,6 +5,8 @@
  * 2. total words > p95 × 1.3 → cut at a sentence boundary (`trimToLastSentence`, ported from b4d1674); a line
  *    with no boundary inside the budget is dropped, never cut mid-sentence (AMENDMENTS A11.1);
  * 3. a single line, with `plan.parts ≥ 2`, longer than p75 → split at `.`/`?`/`!`/` mais `, never on commas.
+ * G7: before 1., when the reply must be one message (`o.oneMessage`: the plan asks for one, or the person's
+ * multi-message quota is used up), its text lines are joined (`joinText`) and 3. does not split.
  * GIF slot lines count as parts but are never merged, cut or split.
  */
 
@@ -48,18 +50,46 @@ function trimToLastSentence(text) {
  * @param {string[]} lines
  * @param {Plan} plan
  * @param {PersonStats} stats
- * @param {Set<string>} [flags]  receives 'long' when the length cut fired
+ * @param {Set<string>} [flags]  receives 'long' when the length cut fired, 'multi' when the text lines became one
+ * @param {{ oneMessage?: boolean }} [o]  G7: the reply must be one message (the plan asks for one, or the person's
+ *   multi-message quota is used up, post/forms.js multiAllowed): its text lines are joined when they fit the budget
+ *   together (else the budget cut keeps the first ones), and a long line is never split
  * @returns {string[]}
  */
-function shape(lines, plan, stats, flags) {
-  let out = fitParts(lines, plan.parts, stats.length.words[Q50] ?? 5);
+function shape(lines, plan, stats, flags, o = {}) {
   const budget = Math.max(1, Math.round((stats.length.words[Q95] ?? 20) * LENGTH_SLACK));
+  let out = o.oneMessage ? joinText(lines, budget, flags) : lines;
+  out = fitParts(out, plan.parts, stats.length.words[Q50] ?? 5);
   const cut = cutToBudget(out, budget);
   if (cut.length !== out.length || cut.some((l, i) => l !== out[i])) flags?.add('long');
-  out = cut;
-  if (out.length === 1 && plan.parts >= 2 && !isGifSlot(out[0]) && countWords(out[0]) > (stats.length.words[Q75] ?? 10)) {
+  // G7 review: lines too long to join before the cut may leave two (the second trimmed to a sentence): one message
+  // still, they fit the budget together now
+  out = o.oneMessage ? joinText(cut, budget, flags) : cut;
+  if (!o.oneMessage && out.length === 1 && plan.parts >= 2 && !isGifSlot(out[0]) && countWords(out[0]) > (stats.length.words[Q75] ?? 10)) {
     out = splitSentences(out[0], plan.parts);
   }
+  return out;
+}
+
+/**
+ * G7 (G6 REPORT §4 item 3, "setup then punchline" in several messages): the text lines as one message, where the first
+ * one was, when they fit the word budget together; GIF slots stay messages of their own. Too long together: unchanged
+ * (the budget cut then keeps the first lines that fit).
+ * @param {string[]} lines
+ * @param {number} budget
+ * @param {Set<string>} [flags]
+ */
+function joinText(lines, budget, flags) {
+  const texts = lines.filter((l) => !isGifSlot(l));
+  if (texts.length < 2 || texts.reduce((s, l) => s + countWords(l), 0) > budget) return lines;
+  flags?.add('multi');
+  const first = lines.findIndex((l) => !isGifSlot(l));
+  /** @type {string[]} */
+  const out = [];
+  lines.forEach((l, i) => {
+    if (isGifSlot(l)) out.push(l);
+    else if (i === first) out.push(texts.map((t) => t.trim()).join(' '));
+  });
   return out;
 }
 
@@ -182,4 +212,4 @@ function splitSentences(line, parts) {
   return groups;
 }
 
-module.exports = { shape, trimToLastSentence, fitParts, cutToBudget, splitSentences };
+module.exports = { shape, trimToLastSentence, fitParts, cutToBudget, splitSentences, joinText };

@@ -172,3 +172,39 @@ test('reply forms: gifOk and emoteOnly are drawn at the per-ctxType rates of sta
   near(seen.banter.gif, 0.04, 'unknown ctxType: the overall rate');
   near(seen.banter.emote, 0.05, 'unknown ctxType: the overall rate');
 });
+
+test('G7: laugh and emoji are drawn at the per-ctxType rates of stats.replyForms (own forks), the emoji never with an emote alone', () => {
+  const forms = {
+    emoteOnly: 0.1, gif: 0, laugh: 0.08, emoji: 0.12,
+    byCtx: { banter: { n: 300, emoteOnly: 0.1, gif: 0, laugh: 0.4, emoji: 0.2 }, statement: { n: 900, emoteOnly: 0.1, gif: 0, laugh: 0.05, emoji: 0.1 } },
+  };
+  // the per-message rate × 2 in banter is no longer what the planner draws when the index measured the reply rate
+  const s = /** @type {any} */ ({ ...stats, laughs: { ...stats.laughs, rate: 0.5 }, replyForms: forms });
+  const N = 4000;
+  /** @type {Record<string, { laugh: number, emoji: number, text: number }>} */
+  const seen = { banter: { laugh: 0, emoji: 0, text: 0 }, statement: { laugh: 0, emoji: 0, text: 0 }, media: { laugh: 0, emoji: 0, text: 0 } };
+  for (let i = 0; i < N; i++) {
+    for (const ctxType of /** @type {const} */ (['banter', 'statement', 'media'])) {
+      const p = /** @type {any} */ (samplePlan(s, { ctxType }, makeRng(`g7-${i}`)));
+      assert.equal(typeof p.emoji, 'boolean');
+      if (p.emoteOnly) assert.equal(p.emoji, false, 'an emote alone is not a reply with an emoji');
+      else seen[ctxType].text++;
+      if (p.laugh) seen[ctxType].laugh++;
+      if (p.emoji) seen[ctxType].emoji++;
+    }
+  }
+  const near = (/** @type {number} */ x, /** @type {number} */ y, /** @type {string} */ m) => assert.ok(Math.abs(x - y) < 0.025, `${m}: ${x} vs ${y}`);
+  near(seen.banter.laugh / N, 0.4, 'laugh in banter');
+  near(seen.statement.laugh / N, 0.05, 'laugh in a statement');
+  near(seen.media.laugh / N, 0.08, 'unknown ctxType: the overall laugh rate');
+  near(seen.banter.emoji / N, 0.2 * 0.9, 'emoji in banter, on the replies that are not an emote alone');
+  near(seen.media.emoji / N, 0.12 * 0.9, 'unknown ctxType: the overall emoji rate');
+  // the other draws do not move: without replyForms laugh/emoji, the A11.1 plan is unchanged apart from `emoji`
+  const a = /** @type {any} */ (samplePlan({ ...s, replyForms: { ...forms, emoji: undefined, byCtx: {} } }, { ctxType: 'statement' }, makeRng('same')));
+  const b = /** @type {any} */ (samplePlan(s, { ctxType: 'statement' }, makeRng('same')));
+  assert.equal('emoji' in a, false, 'no measured emoji rate: no draw');
+  assert.deepEqual({ ...b, emoji: undefined, laugh: a.laugh }, { ...a, emoji: undefined });
+  // no replyForms at all (no index): the old laugh rule, no emoji draw
+  const old = /** @type {any} */ (samplePlan(stats, { ctxType: 'banter' }, makeRng('old')));
+  assert.equal('emoji' in old, false);
+});

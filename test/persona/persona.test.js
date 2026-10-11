@@ -144,8 +144,14 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   try {
     const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
     const expected = realRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null })));
-    const { echo, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    const { echo, multi, laughAt, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
     assert.deepEqual(rest, expected);
+    // G7: the recent style rates (post/forms.js) give the multi-message share and the laugh positions
+    const { styleRates } = require('../../src/post/forms');
+    const style = /** @type {NonNullable<ReturnType<typeof styleRates>>} */ (styleRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null }))));
+    assert.equal(multi, style.multi);
+    assert.deepEqual(laughAt, style.laughAt);
+    assert.deepEqual(persona.styleRates, style);
     // the echo share (REPORT2 P1 item 8) is measured on the reply units and the turn each one answered
     const lasts = r.lastTexts();
     assert.ok(lasts.size > 0, 'the fixture index has ctx_last');
@@ -156,9 +162,20 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
     assert.ok(expected.short.size > 0, 'the fixture has short replies');
     assert.ok(Object.keys(expected.byCtx).length > 0, 'per-ctxType rates (the units carry their ctxType)');
     assert.equal(/** @type {any} */ (persona.stats.rates).emoteOnly, expected.emoteOnly);
-    // the reply forms the planner draws from (emote alone, GIF; overall and per ctxType)
-    assert.deepEqual(/** @type {any} */ (persona.stats).replyForms, { emoteOnly: expected.emoteOnly, gif: expected.gif, byCtx: expected.byCtx });
+    // the reply forms the planner draws from (emote alone, GIF; G7: laugh and emoji of text replies; overall and per ctxType)
+    const forms = /** @type {any} */ (persona.stats).replyForms;
+    assert.deepEqual({ emoteOnly: forms.emoteOnly, gif: forms.gif, laugh: forms.laugh, emoji: forms.emoji }, { emoteOnly: expected.emoteOnly, gif: expected.gif, laugh: style.laugh, emoji: style.emoji });
+    for (const [k, c] of Object.entries(expected.byCtx)) {
+      assert.deepEqual(forms.byCtx[k], { ...c, laugh: style.byCtx[k].laugh, emoji: style.byCtx[k].emoji });
+    }
     assert.equal(persona.stats.personId, 'camille', 'the other stats are untouched');
+    // G7: the plan's distributions moved to the recent replies (planStats), the casing too
+    const { planStats } = require('../../src/post/forms');
+    const raw = JSON.parse(fs.readFileSync(path.join(DATA, 'stats', 'camille.json'), 'utf8'));
+    const moved = planStats(raw, style);
+    assert.deepEqual(persona.stats.length.byCtx, moved.length.byCtx);
+    assert.deepEqual(persona.stats.partsByBucket, moved.partsByBucket);
+    assert.equal(persona.stats.casing.lowerStart, moved.casing.lowerStart);
   } finally {
     persona.close();
   }

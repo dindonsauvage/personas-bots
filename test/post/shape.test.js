@@ -94,3 +94,34 @@ test('more sentences than parts are grouped into balanced parts', () => {
   assert.deepEqual(splitSentences('a b. c d? e f!', 4), ['a b.', 'c d?', 'e f!']);
   assert.deepEqual(splitSentences('pas de coupure ici', 3), ['pas de coupure ici']);
 });
+
+test('G7: one message (the plan asks for one, or the multi-message quota is used up): the text lines are joined, a GIF stays, no split', () => {
+  const { stats } = fixtures();
+  /** @type {Set<string>} */
+  const flags = new Set();
+  assert.deepEqual(shape(['ouais', 'grave'], makePlan({ parts: 1 }), stats, flags, { oneMessage: true }), ['ouais grave']);
+  assert.ok(flags.has('multi'));
+  assert.deepEqual(shape(['[gif: chat]', 'trop bien', 'je valide'], makePlan({ parts: 1 }), stats, undefined, { oneMessage: true }),
+    ['[gif: chat]', 'trop bien je valide']);
+  // too long together (budget 26 words): left as is, the budget cut keeps the first line that fits
+  const long = 'un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze';
+  assert.deepEqual(shape([long, long], makePlan({ parts: 2 }), stats, undefined, { oneMessage: true }), [long]);
+  // a long single line is not split into the planned parts
+  const sentences = 'Première phrase assez longue pour le test. Deuxième phrase qui suit derrière.';
+  assert.deepEqual(shape([sentences], makePlan({ parts: 2 }), stats, undefined, { oneMessage: true }), [sentences]);
+  assert.equal(shape([sentences], makePlan({ parts: 2 }), stats).length, 2, 'without the flag it still splits');
+  const { joinText } = require('../../src/post/shape');
+  assert.deepEqual(joinText(['seul'], 26), ['seul']);
+});
+
+test('G7 review: one message holds even when the budget cut keeps a trimmed second line (joined after the cut)', () => {
+  const { stats } = fixtures();
+  const long = 'un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze';
+  const second = `Ok ça marche on se voit demain alors. ${long}`;
+  // too long together (38 words > 26): not joined first; the cut keeps line 1 (15 words) and its first sentence (room 11)
+  assert.deepEqual(cutToBudget([long, second], 26), [long, 'Ok ça marche on se voit demain alors.']);
+  // … which was sent as two messages under a one-message plan; now joined after the cut
+  assert.deepEqual(shape([long, second], makePlan({ parts: 1 }), stats, undefined, { oneMessage: true }), [`${long} Ok ça marche on se voit demain alors.`]);
+  // without the flag the two messages stay (the planned parts allow them)
+  assert.deepEqual(shape([long, second], makePlan({ parts: 2 }), stats), [long, 'Ok ça marche on se voit demain alors.']);
+});

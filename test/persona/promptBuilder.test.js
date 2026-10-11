@@ -9,7 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { buildMessages, assertAlternation, NO_COMMIT_LINE, twinLine, bucketText, shotMessages, recentFoldedOf } = require('../../src/persona/promptBuilder');
+const { buildMessages, assertAlternation, NO_COMMIT_LINE, twinLine, bucketText, shotMessages, recentFoldedOf, cueLine } = require('../../src/persona/promptBuilder');
 const { keyText } = require('../../src/persona/retrieval');
 const { estimateTokens } = require('../../src/core/render');
 const { hashEmbedding } = require('../../src/llm/providers/stub');
@@ -206,7 +206,7 @@ test('cue variants: noCommit line, mode cue suffix and section, regeneration cue
   const { input } = await sceneInput({ plan: makePlan({ noCommit: true, bucket: 'XS', parts: 1 }), mode, extraCue: ' Plus court.' });
   const { messages, meta } = buildMessages(input);
   const live = messages[messages.length - 1].content;
-  assert.ok(live.endsWith(`— à toi (Camille). Alex te pose une question. Longueur : très court (1–3 mots), 1 message(s).${NO_COMMIT_LINE} Suffixe du mode. Plus court.`));
+  assert.ok(live.endsWith(`— à toi (Camille). Alex te pose une question. Longueur : très court (1–3 mots), un seul message.${NO_COMMIT_LINE} Suffixe du mode. Plus court.`));
   assert.ok(meta.sections.indexOf('M') === meta.sections.indexOf('H') - 1, 'mode section right before RÈGLES');
   assert.match(messages[0].content, /# MODE TEST\nSection du mode\.\n\n# RÈGLES/);
   // §18: a mode section is capped at 200 tokens (whole lines)
@@ -236,7 +236,33 @@ test('a multi-line real message stays one assistant line (one line = one message
   const [user, assistant] = shotMessages(shot, { firstName: 'Camille', people, tz: 'Europe/Paris' });
   assert.equal(assistant.content, 'ligne un ligne deux\nok');
   assert.ok(!assistant.content.includes('\n\n'));
-  assert.match(user.content, /Longueur : court \(4–8 mots\), 2 message\(s\)\.$/);
+  assert.match(user.content, /Longueur : court \(4–8 mots\), 2 messages\.$/);
+});
+
+test('G7: the cue says "un seul message", names a drawn emoji (live: the favourites; shots: what the real reply had), quotes the message answered', async () => {
+  const { people } = await setup();
+  const shot = (/** @type {string[]} */ target) => ({
+    unitId: 901, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
+    ctxRender: '[20:00] Alex : ça dit quoi', target, bucket: /** @type {const} */ ('S'), parts: 1,
+    ctxType: /** @type {const} */ ('statement'), score: 0.5,
+  });
+  const [plain] = shotMessages(shot(['ouais tranquille']), { firstName: 'Camille', people, tz: 'Europe/Paris' });
+  assert.match(plain.content, /Longueur : très court \(1–3 mots\), un seul message\.$/);
+  const [withEmoji] = shotMessages(shot(['ouais tranquille 😎']), { firstName: 'Camille', people, tz: 'Europe/Paris' });
+  assert.match(withEmoji.content, /un seul message\. Avec un emote\.$/);
+  // an emote alone keeps its own form text, without the emoji phrase
+  const [emote] = shotMessages(shot(['😎']), { firstName: 'Camille', people, tz: 'Europe/Paris' });
+  assert.doesNotMatch(emote.content, /Avec un emote/);
+
+  assert.equal(cueLine('Camille', 'Alex te parle', 'S', 1, 'text', { emoji: true, emotes: [':kek:', '😂'] }),
+    '— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), un seul message. Avec un de tes emotes (:kek: · 😂).');
+  assert.equal(cueLine('Camille', 'Alex te parle', 'S', 2, 'text', { focus: { who: 'Alex', text: 'tu viens  ce soir\nou pas' } }),
+    '— à toi (Camille). Alex te parle. Son message : « tu viens ce soir ou pas ». Longueur : court (4–8 mots), 2 messages.');
+  assert.equal(cueLine('Camille', "tu rebondis si t'as un truc à dire", 'XS', 1, 'text', { focus: { who: 'Sam', text: 'un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize dix-sept dix-huit dix-neuf vingt vingt-et-un' } }),
+    "— à toi (Camille). tu rebondis si t'as un truc à dire. Dernier message, de Sam : « un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize dix-sept dix-huit dix-neuf vingt… ». Longueur : très court (1–3 mots), un seul message.");
+  // nothing to quote (a media alone): no quote
+  assert.equal(cueLine('Camille', 'Alex a posté un truc', 'XS', 1, 'text', { focus: { who: 'Alex', text: '  ' } }),
+    '— à toi (Camille). Alex a posté un truc. Longueur : très court (1–3 mots), un seul message.');
 });
 
 test('twin lines (§10.3) and the AWAY duration', () => {
@@ -306,7 +332,7 @@ test('reply forms: a drawn emote alone or GIF replaces the length hint, in the l
   const uses = (/** @type {string} */ d) => Math.max(...(persona.gifs?.gifs ?? []).filter((g) => g.tokens.slice(0, 4).join(' ') === d).map((g) => g.uses));
   assert.ok(favs.every((d, i) => i === 0 || uses(favs[i - 1]) >= uses(d)), 'most used first');
   assert.deepEqual(gifFavourites(null), []);
-  assert.equal(await cueOf({ gifOk: false, emoteOnly: false }), '— à toi (Camille). Alex te pose une question. Longueur : moyen (9–20 mots), 2 message(s).');
+  assert.equal(await cueOf({ gifOk: false, emoteOnly: false }), '— à toi (Camille). Alex te pose une question. Longueur : moyen (9–20 mots), 2 messages.');
   // the shots teach the same mapping, from their real reply
   const shot = (/** @type {string[]} */ target) => shotMessages({
     unitId: 901, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
@@ -315,5 +341,5 @@ test('reply forms: a drawn emote alone or GIF replaces the length hint, in the l
   assert.ok(shot([':pepe_triste:']).endsWith(FORM_TEXT.emote));
   assert.ok(shot(['[gif: chat qui danse]']).endsWith(FORM_TEXT.gif));
   assert.ok(shot(['mdr', '[gif: chat qui danse]']).endsWith(FORM_TEXT.gif));
-  assert.match(shot(['mdr trop bien']), /Longueur : très court \(1–3 mots\), 1 message\(s\)\.$/);
+  assert.match(shot(['mdr trop bien']), /Longueur : très court \(1–3 mots\), un seul message\.$/);
 });

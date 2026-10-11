@@ -1,0 +1,171 @@
+'use strict';
+/**
+ * Step 15 (G7, G6 REPORT §4a/§4b/§4d): formula quotas and date rates, merged into data/stats/<personId>.lexicon.json.
+ *
+ * Inputs: data/lexicon/formulas.json (gitignored, optional: per personId the formulas, openers, laughs and words the
+ * bots over-played — format in persona/formulas.js), identity/people.json ({NAME}), the TRAIN split of the corpus
+ * (step 06's messages: humans, mined channels, no command), the lexicons of step 06.
+ * For every persona's person with a lexicon:
+ * - each formula of the person → a lexicon tic { id, regex, ratePerMsg (share of the person's train messages it
+ *   matches), mode ('reject' by default), kind, label }; mined tics it covers (`replaces`, same id) are dropped, a
+ *   previous run's formulas are replaced (idempotent);
+ * - `dates`: share of the person's train messages naming a year / a clock time (src/post/dates.js), the real rates of
+ *   the post pipeline's `invented-date` cap.
+ * Step 06 rewrites the lexicons without them: this step's fingerprint carries step 06's output hash, so a pipeline run
+ * re-applies it (after `--only 06`, run `--only 15`).
+ * Logs and the manifest carry ids and counts only (never message text, never the patterns).
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const { LexiconSchema, parseOrThrow } = require('../../src/data/schemas');
+const { analyzeTurn, compileLexicons } = require('../../src/core/scene');
+const { hasYear, hasClockTime } = require('../../src/post/dates');
+const { baseSources, codeHash, hashFile, hashJson, readJsonIfExists, requireManifest, writeJson, progress, round } = require('./lib/common');
+const { openCorpus } = require('./lib/corpus');
+const { isDegenerate } = require('./persona/lexicon');
+const { lexiconFile, personasOf } = require('./persona/shared');
+const F = require('./persona/formulas');
+const { cli } = require('./lib/runner');
+
+/** @typedef {import('./lib/runner').StepContext} StepContext */
+/** @typedef {import('./lib/runner').Fingerprint} Fingerprint */
+/** @typedef {import('../../src/types').Turn} Turn */
+/** @typedef {import('../../src/types').LexiconTic} LexiconTic */
+
+/** @param {string} dataDir */
+const formulasFile = (dataDir) => path.join(dataDir, 'lexicon', 'formulas.json');
+
+/** @param {StepContext} ctx @returns {Fingerprint} */
+function fingerprint(ctx) {
+  const dataDir = ctx.args.dataDir;
+  const m04 = requireManifest(dataDir, '04', '15');
+  const m06 = requireManifest(dataDir, '06', '15');
+  const inputs = {
+    split: m04.outputHash,
+    lexicon: m06.outputHash,
+    people: hashFile(ctx.paths.people),
+    formulas: hashFile(formulasFile(dataDir)),
+    code: codeHash(baseSources(__filename, require.resolve('./persona/formulas'), require.resolve('./persona/shared'),
+      require.resolve('./persona/lexicon'), require.resolve('../../src/post/dates'))),
+  };
+  return { hash: hashJson(inputs), inputs };
+}
+
+/**
+ * The formulas file, validated (absent → no formula: the step still writes the date rates and drops old formulas).
+ * @param {string} dataDir
+ * @returns {import('./persona/formulas').FormulasFile}
+ */
+function readFormulas(dataDir) {
+  const raw = readJsonIfExists(formulasFile(dataDir));
+  if (raw === null) return { version: 1, formulas: {} };
+  const r = F.FormulasFileSchema.safeParse(raw);
+  if (!r.success) throw new Error(`lexicon/formulas.json invalide : ${r.error.issues.map((i) => `${i.path.join('.')} ${i.message}`).slice(0, 3).join(' ; ')}`);
+  return r.data;
+}
+
+/**
+ * Compiles a person's formulas (an invalid regex or a duplicate id is an error naming the id, never the pattern).
+ * @param {readonly import('./persona/formulas').Formula[]} list
+ * @param {string} names
+ * @param {string} personId
+ */
+function compileFormulas(list, names, personId) {
+  const seen = new Set();
+  return list.map((f) => {
+    if (seen.has(f.id)) throw new Error(`lexicon/formulas.json : ${personId}/${f.id} en double`);
+    seen.add(f.id);
+    const regex = F.formulaRegex(f, names);
+    try {
+      const re = new RegExp(regex, 'gi');
+      re.lastIndex = 0;
+      if (re.test('')) throw new Error('vide');
+    } catch {
+      throw new Error(`lexicon/formulas.json : ${personId}/${f.id} : motif invalide (ou qui reconnaît le texte vide)`);
+    }
+    return { f, regex };
+  });
+}
+
+/** @param {StepContext} ctx */
+async function run(ctx) {
+  const { log } = ctx;
+  const dataDir = ctx.args.dataDir;
+  const peopleJson = readJsonIfExists(ctx.paths.people);
+  if (!peopleJson) throw new Error('identity/people.json absent : relancez l\'étape 02');
+  const file = readFormulas(dataDir);
+  const names = F.namesSource(peopleJson);
+  const targets = personasOf(peopleJson).map((p) => p.personId).filter((p) => fs.existsSync(lexiconFile(dataDir, p)));
+  for (const p of Object.keys(file.formulas)) {
+    if (!targets.includes(p)) log.warn('formules ignorées : personne sans persona ou sans lexique', { person: p });
+  }
+  const compiled = new Map(targets.map((p) => [p, compileFormulas(file.formulas[p] ?? [], names, p)]));
+
+  // the persons' train messages (step 06's selection; content without media placeholders and links)
+  const lex = compileLexicons(null);
+  /** @type {Map<string, string[]>} */
+  const texts = new Map(targets.map((p) => [p, []]));
+  const db = openCorpus(ctx.paths.corpus, { readOnly: true });
+  try {
+    const prog = progress(log, 'formules : messages', 200_000);
+    const marks = targets.map(() => '?').join(', ');
+    const stmt = db.prepare(`SELECT m.person_id, m.text, m.media_json FROM messages m JOIN channels c ON c.id = m.channel_id
+      WHERE m.author_kind = 'human' AND m.is_command = 0 AND m.burst_id IS NOT NULL AND c.mined = 1 AND m.split = 'train'
+      AND m.person_id IN (${marks})`);
+    for (const r of /** @type {Iterable<Record<string, any>>} */ (stmt.iterate(...targets))) {
+      prog.tick();
+      const media = r.media_json ? JSON.parse(r.media_json) : [];
+      const info = analyzeTurn(/** @type {Turn} */ (/** @type {unknown} */ ({ text: String(r.text ?? ''), media })), lex);
+      const content = info.content.trim();
+      if (!content || isDegenerate(content, info.tokens)) continue;
+      texts.get(String(r.person_id))?.push(content);
+    }
+  } finally {
+    db.close();
+  }
+
+  /** @type {Record<string, string>} */
+  const outputs = {};
+  /** @type {string[]} */
+  const hashes = [];
+  /** @type {Record<string, unknown>} */
+  const perPerson = {};
+  for (const p of targets) {
+    const own = /** @type {string[]} */ (texts.get(p));
+    const lexFile = lexiconFile(dataDir, p);
+    const lexicon = parseOrThrow(LexiconSchema, readJsonIfExists(lexFile), `stats/${p}.lexicon.json`);
+    const list = /** @type {{ f: import('./persona/formulas').Formula, regex: string }[]} */ (compiled.get(p));
+    /** @type {LexiconTic[]} */
+    const tics = list.map(({ f, regex }) => ({
+      id: f.id, regex, ratePerMsg: round(F.rateOf(regex, own), 6), mode: f.mode ?? 'reject', kind: f.kind,
+      ...(f.label ? { label: f.label } : {}),
+    }));
+    const dates = own.length
+      ? { year: round(own.filter(hasYear).length / own.length, 6), clock: round(own.filter(hasClockTime).length / own.length, 6) }
+      : null;
+    const merged = F.mergeFormulas(lexicon, tics, dates, list.flatMap(({ f }) => f.replaces ?? []));
+    // the step-06 extras the schema does not list (variants, variantN, messages) are kept as they were
+    const raw = readJsonIfExists(lexFile);
+    const out = { ...raw, tics: merged.tics, ...(merged.dates ? { dates: merged.dates } : {}) };
+    if (!merged.dates) delete out.dates;
+    parseOrThrow(LexiconSchema, out, `stats/${p}.lexicon.json`);
+    hashes.push(writeJson(lexFile, out));
+    outputs[`${p}.lexicon`] = lexFile;
+    perPerson[p] = {
+      messages: own.length,
+      formulas: tics.length,
+      zeroRate: tics.filter((t) => t.ratePerMsg === 0).length,
+      minedKept: merged.tics.filter((t) => !t.mode).length,
+      yearPer100: dates ? round(dates.year * 100, 3) : null,
+      clockPer100: dates ? round(dates.clock * 100, 3) : null,
+    };
+    log.info('formules fusionnées', { person: p, ...(/** @type {object} */ (perPerson[p])) });
+  }
+  return { outputs, outputHash: hashJson(hashes), summary: { persons: perPerson } };
+}
+
+/** @type {import('./lib/runner').Step} */
+const step = { id: '15', title: 'formulas', fingerprint, run };
+module.exports = { ...step, formulasFile, readFormulas, compileFormulas };
+
+if (require.main === module) cli(step);
