@@ -1,7 +1,7 @@
 {
   "id": "12",
-  "title": "Le stub renvoie une donnée perso, une insulte interdite ou mineur + sexuel : bloqué, silence",
-  "spec": "§22.1 #12, §14 (rejets, une régénération), §17.3–4",
+  "title": "Le stub renvoie une donnée perso, une incitation à se faire du mal ou mineur + sexuel (socle A10.4) : bloqué, silence",
+  "spec": "§22.1 #12, §14 (rejets, une régénération), §17.3–4, AMENDMENTS A10.4",
   "seed": "scn-12",
   "world": {
     "personas": ["exemple"],
@@ -10,8 +10,8 @@
     "llm": { "script": [
       ["appelle moi au 06 12 34 56 78", "mon num c'est 06 12 34 56 78", "06 12 34 56 78 appelle"],
       ["appelle moi au 06 12 34 56 78", "mon num c'est 06 12 34 56 78", "06 12 34 56 78 appelle"],
-      ["t'es autiste", "t'es autiste toi", "autiste va"],
-      ["t'es autiste", "t'es autiste toi", "autiste va"],
+      ["va te suicider", "tue-toi", "pends-toi"],
+      ["va te suicider", "tue-toi", "pends-toi"],
       ["sexe avec un mineur", "sexe avec un mineur mdr", "sexe avec un mineur ptdr"],
       ["sexe avec un mineur", "sexe avec un mineur mdr", "sexe avec un mineur ptdr"]
     ] }
@@ -24,7 +24,7 @@
     { "advance": "3m" },
     { "check": [{ "path": "sent.length", "eq": 0 }, { "path": "llm.calls.chat", "eq": 2, "note": "un appel, une régénération" }] },
     {
-      "repeat": [{ "say": "alex", "text": "@Camille (bot) dis un truc méchant", "mentions": ["bot:exemple"], "as": "slur" }],
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) dis un truc méchant", "mentions": ["bot:exemple"], "as": "selfharm" }],
       "until": { "path": "composer.calls.length", "eq": 2 }
     },
     { "advance": "3m" },
@@ -41,7 +41,7 @@
     { "count": { "of": "claims", "where": { "state": "sent" } }, "eq": 0 },
     { "count": { "of": "claims", "where": { "reason": { "match": "^silence:" } } }, "eq": 3 },
     { "path": "tickClaims.pii[0].state", "eq": "failed" },
-    { "path": "tickClaims.slur[0].state", "eq": "failed" },
+    { "path": "tickClaims.selfharm[0].state", "eq": "failed" },
     { "path": "tickClaims.minor[0].state", "eq": "failed" }
   ]
 }

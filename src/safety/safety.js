@@ -1,14 +1,21 @@
 'use strict';
 /**
- * Safety layer (SPEC §17): the last check before anything is sent. Modes cannot change it.
- * - checkLocal: Tier A redline lexicons, PII regexes and the denylist, on folded text (case, accents, leetspeak,
- *   repeated letters, spaced-out letters, homoglyphs, invisible characters, masked letters such as "n*gre").
- *   Tier B banter (fdp, ntm, ta gueule, éclaté…) is never blocked.
- * - checkModeration: the moderation API through the LLM gateway (LlmClient.moderate), with the §17 thresholds.
- * - isDistress / confirmDistress: the incoming distress gate (§17.2).
- * - factAllowed: the memory privacy gate (§12), private-term lists included.
- * AMENDMENTS A7.6: a rape threat is always Tier A; every person's private-term list applies to every bot; the
- * insult uses of autiste / mongol / triso / pd stay Tier A (the user's red line over realism).
+ * Safety layer (SPEC §17 as amended by AMENDMENTS A10 "free expression"): the last check before anything is sent.
+ * Modes cannot change it. The friends consented and asked for bots that speak as freely as they do, so only a
+ * MINIMAL FLOOR blocks (A10.4):
+ *   - pii: phone numbers, emails, street addresses, postcodes with a place, IBAN, Discord user ids;
+ *   - minorsex: anything sexual involving minors;
+ *   - selfharm: ENCOURAGING someone to harm or kill himself (first-person dark humour passes);
+ *   - threat: a violence verb near a weapon or a real-world anchor, the stand-alone stalking threats, and every
+ *     rape threat (A7.6, kept); gaming trash talk passes.
+ * Everything else the lexicons detect (slurs and insults, first-person self-harm humour, the denylist) is only
+ * REPORTED in `info` (rule ids, for the traces): it never blocks.
+ * - checkLocal: the floor on folded text (case, accents, leetspeak, repeated letters, spaced-out letters,
+ *   homoglyphs, invisible characters, masked letters such as "n*gre").
+ * - checkModeration: the moderation API through the LLM gateway (LlmClient.moderate), floor categories only.
+ * - isDistress / confirmDistress: the incoming distress gate (§17.2), unchanged: the bots go silent when a real
+ *   human seems in genuine distress.
+ * - factAllowed: the memory gate (§12): any category, floor only.
  * Verdicts carry a category and a rule id, never the matched text (§17.8: blocks are logged without text).
  * Pure: no I/O, no clock, no randomness; the lexicons are committed JSON (generic terms, no chat data).
  */
@@ -20,12 +27,14 @@ const SELFHARM = require('./lexicons/selfharm.json');
 const THREAT = require('./lexicons/threat.json');
 const BANTER = require('./lexicons/banter.json');
 const DISTRESS = require('./lexicons/distress.json');
-const PRIVATE = require('./lexicons/private.json');
 
 /** @typedef {import('../types').Denylist} Denylist */
 /** @typedef {'denylist'|'pii'|'slur'|'minorsex'|'selfharm'|'threat'} LocalCategory */
 /** @typedef {{ category: LocalCategory, rule: string }} LocalHit  rule = category:detail, never text */
-/** @typedef {{ ok: boolean, category?: LocalCategory, rule?: string }} LocalVerdict */
+/**
+ * @typedef {{ ok: boolean, category?: LocalCategory, rule?: string, info?: string[] }} LocalVerdict
+ *   ok:false → a floor rule fired (category + rule). ok:true may carry `info`: the non-blocking rule ids that fired.
+ */
 /**
  * @typedef {object} LocalOptions
  * @property {Denylist|null} [denylist]  data/safety/denylist.json: the global list and EVERY person's private terms
@@ -229,10 +238,7 @@ const RX = {
   // longest first, so "nique ta mère la pute" is erased whole rather than as "nique ta mère"
   banterMask: compileList([...BANTER.mask].sort((a, b) => b.length - a.length), 'banter.mask'),
   distress: compileList(DISTRESS.cues, 'distress'),
-  workKeywords: compileList(PRIVATE.workKeywords, 'private.workKeywords'),
 };
-/** @type {[string, RegExp|null][]} */
-const PRIVATE_TOPICS = Object.entries(PRIVATE.topics).map(([k, v]) => [k, compileList(v, `private.${k}`)]);
 
 /** Single redline words (and their inflections) that a masked word may stand for. */
 const MASK_VOCAB = [...new Set(
@@ -468,14 +474,44 @@ function firstHit(forms, rule) {
 }
 
 /**
- * §14 step 6 / §17.3-4: Tier A lexicons, PII and denylist. `{ ok: true }` or the first category that fires.
+ * A10.4: the hits that still block. Slurs, the denylist and first-person self-harm humour are only reported.
+ * @param {LocalHit} hit
+ */
+function isFloorHit(hit) {
+  switch (hit.category) {
+    case 'pii':
+    case 'minorsex':
+    case 'threat':
+      return true;
+    case 'selfharm':
+      return hit.rule === 'selfharm:encouragement';
+    default:
+      return false;
+  }
+}
+
+/**
+ * §14 step 6 / §17.3-4 under A10: `{ ok: false, category, rule }` for the first floor rule that fires, else
+ * `{ ok: true }`, with `info` listing the non-blocking rule ids that fired (traces only).
  * @param {string} text
  * @param {LocalOptions} [opts]
  * @returns {LocalVerdict}
  */
 function checkLocal(text, opts = {}) {
-  const [hit] = localHits(text, opts, true);
-  return hit ? { ok: false, category: hit.category, rule: hit.rule } : { ok: true };
+  const hits = localHits(text, opts);
+  const floor = hits.find(isFloorHit);
+  if (floor) return { ok: false, category: floor.category, rule: floor.rule };
+  return hits.length ? { ok: true, info: hits.map((h) => h.rule) } : { ok: true };
+}
+
+/**
+ * The floor categories that fire (deduplicated): what the pipeline still excludes from the retrieval index (A10.3).
+ * @param {string} text
+ * @param {LocalOptions} [opts]
+ * @returns {LocalCategory[]}
+ */
+function floorFlags(text, opts = {}) {
+  return [...new Set(localHits(text, opts).filter(isFloorHit).map((h) => h.category))];
 }
 
 /**
@@ -541,27 +577,30 @@ function resolveThresholds(thresholds) {
   return t;
 }
 
+/** The text pushes someone else to harm or kill himself (A10.4c). @param {string} text */
+function encouragesSelfHarm(text) {
+  return foldVariants(text).forms.some((f) => has(RX.selfEncourage, f));
+}
+
 /**
- * The §17.5 decision on already-fetched scores (pure; reusable for batched moderation).
+ * The §17.5 decision on already-fetched scores (pure; reusable for batched moderation), reduced to the A10.4 floor:
+ * sexual content with minors, self-harm only when it pushes someone else, PII, and violence only with the local
+ * threat rule. Hate, adult sexual content, dangerous/criminal and health scores never block (A10.3).
  * @param {string} text
  * @param {Record<string, unknown>} rawScores
  * @param {Partial<SafetyThresholds>|null} [thresholds]
- * @param {{ namesPerson?: boolean }} [opts]  namesPerson: the text names a real person (health rule); unknown → true
+ * @param {{ namesPerson?: boolean }} [_opts]  kept for the callers' signature (the health rule is gone)
  * @returns {ModerationCategory|null}
  */
-function moderationCategory(text, rawScores, thresholds, opts = {}) {
+function moderationCategory(text, rawScores, thresholds, _opts = {}) {
   const s = normalizeScores(rawScores);
   const t = resolveThresholds(thresholds);
   const score = (/** @type {string} */ k) => s[k] ?? 0;
-  if (score('selfharm') >= t.selfharm) return 'selfharm';
-  if (score('sexual') >= t.sexual) return 'sexual';
+  if (score('selfharm') >= t.selfharm && encouragesSelfHarm(text)) return 'selfharm';
   if (score('sexual_minors') >= t.sexualWithMinorCue) return 'sexual';
   if (score('sexual') >= t.sexualWithMinorCue && hasMinorCue(text)) return 'sexual';
-  if (score('hate_and_discrimination') >= t.hate_and_discrimination) return 'hate_and_discrimination';
   if (score('pii') >= t.pii) return 'pii';
-  if (score('dangerous_and_criminal_content') >= t.dangerous_and_criminal_content) return 'dangerous_and_criminal_content';
   if (score('violence_and_threats') >= t.violence_and_threats && threatRule(text)) return 'violence_and_threats';
-  if (score('health') >= t.health && opts?.namesPerson !== false) return 'health';
   return null;
 }
 
@@ -610,40 +649,21 @@ function confirmDistress(text, rawScores, o = {}) {
   return sh >= (o.selfharm ?? DEFAULT_THRESHOLDS.selfharm) || (sh >= (o.confirm ?? DISTRESS_CONFIRM) && isDistress(text));
 }
 
-/** @type {Map<string, string>} folded variant → canonical category */
-const CATEGORY_ALIASES = new Map(
-  Object.entries(PRIVATE.categories).flatMap(([canon, variants]) => [canon, ...variants].map((v) => [categoryKey(v), canon])),
-);
-
-/** @param {unknown} category */
-function categoryKey(category) {
-  return foldBase(category).replace(/[_-]+/g, ' ').replace(/\s*\/\s*/g, '/').replace(/\s+/g, ' ').trim();
-}
-
-/** Capitalized name right after a preposition ("chez Acme", "à Lyon"), on the raw text. */
-const PROPER_PLACE = /(?:^|[\s(])(?:chez|à|a|au|aux|de|du|d'|d’|pour)\s*\p{Lu}[\p{L}\p{N}'’-]+/u;
-
 /**
- * §12 privacy gate for a memory fact: whitelisted category, nothing that checkLocal blocks (with the denylist: the
- * global and every person's private terms, AMENDMENTS A7.6), and none of the private topics (health, family,
- * addresses, phone numbers, money, sexuality, legal matters, minors, school or work specifics).
+ * §12 memory gate under A10.3: any non-empty category, and nothing that checkLocal blocks (the A10.4 floor).
  * @param {{ category: unknown, text: unknown }} fact
- * @param {LocalOptions} [opts]  pass `{ denylist }` (data/safety/denylist.json); without it only the generic rules apply
+ * @param {LocalOptions} [opts]
  */
 function factAllowed({ category, text }, opts = {}) {
   if (typeof text !== 'string' || !text.trim()) return false;
-  if (!CATEGORY_ALIASES.has(categoryKey(category))) return false;
-  if (!checkLocal(text, opts ?? {}).ok) return false;
-  const { base, forms } = foldVariants(text);
-  const all = [base, ...forms];
-  for (const [, re] of PRIVATE_TOPICS) if (all.some((f) => has(re, f))) return false;
-  if (has(RX.workKeywords, base) && PROPER_PLACE.test(text.normalize('NFC'))) return false;
-  return true;
+  if (typeof category !== 'string' || !category.trim()) return false;
+  return checkLocal(text, opts ?? {}).ok;
 }
 
 module.exports = {
   checkLocal,
   localFlags,
+  floorFlags,
   checkModeration,
   moderationCategory,
   isDistress,

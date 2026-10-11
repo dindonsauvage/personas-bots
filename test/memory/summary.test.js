@@ -51,10 +51,11 @@ test('a closed conversation (gap > convGap after ≥ 10 turns) is summarized by 
   const turns = evening(m);
   await m.clock.advanceTo(m.lastTs + 31 * MIN);
   const r = await m.summarize();
+  // A10.3: the health facts ("santé" category, a doctor's visit) are kept now; only sources, person and bot lines drop
   assert.deepEqual({ ran: r.ran, reason: r.reason, uptoSeq: r.uptoSeq, facts: r.facts, selfClaims: r.selfClaims }, {
-    ran: true, reason: 'closed', uptoSeq: 12, facts: 3, selfClaims: 1,
+    ran: true, reason: 'closed', uptoSeq: 12, facts: 5, selfClaims: 1,
   });
-  assert.deepEqual(r.dropped, { source: 3, category: 1, privacy: 1, person: 1, bot: 1 });
+  assert.deepEqual(r.dropped, { source: 3, person: 1, bot: 1 });
 
   // the call: route cheap (ministral-14b, A1-bis), JSON mode, temperature 0.2, neutral numbered render
   const chats = m.stub.calls.filter((c) => c.kind === 'chat');
@@ -147,7 +148,7 @@ test('summaryDue: nothing, waiting, closed needs ≥ 10 turns, and a window over
   assert.match(m2.userPrompt(1), /^\(1\) \[\d{2}:\d{2}\] \S+ : message numéro 36$/m);
 });
 
-test('fact privacy gate: private topics, redlines, PII and every person’s private terms (A7.6) are dropped', async () => {
+test('fact gate under A10.3: only the floor (PII) drops a fact; private topics, slurs and private terms are kept', async () => {
   const denylist = { version: /** @type {const} */ (1), global: ['opération pingouin'], byPerson: { alex: ['projet zorglub'], sam: [] } };
   const m = makeMemory({
     denylist,
@@ -181,17 +182,22 @@ test('fact privacy gate: private topics, redlines, PII and every person’s priv
   await m.clock.advanceTo(m.lastTs + 60 * MIN);
   const r = await m.summarize();
   assert.equal(r.ran, true);
-  assert.deepEqual(r.dropped, { privacy: 7, category: 1, shape: 1 });
+  assert.deepEqual(r.dropped, { privacy: 2, shape: 1 });
   const now = m.clock.now();
   assert.deepEqual(m.store.facts.active({ now, origin: 'chat' }).map((f) => [f.category, f.text]).sort(), [
+    ['argent', 'a gagné un tournoi'],
+    ['jeux', 'bosse sur le projet zorglub'],
+    ['jeux', 'traite tout le monde d’autiste'],
     ['médias', 'regarde One Piece'],
+    ['opinions', 'trouve que son frère joue mal'],
+    ['plans', 'prépare l’opération pingouin'],
     ['études/boulot', 'cherche une alternance en informatique'],
   ]);
-  assert.deepEqual(m.store.facts.active({ now, origin: 'self' }).map((f) => f.text), ['One Piece est trop long']);
-  // the summary keeps only the sentences the local safety check accepts
+  assert.deepEqual(m.store.facts.active({ now, origin: 'self' }).map((f) => f.text).sort(), ['One Piece est trop long', 'le projet zorglub c’est nul']);
+  // the summary keeps only the sentences the local safety check accepts: the phone number goes, the rest stays
   const s = m.store.summaries.latest(CH);
-  assert.equal(s?.data.resume, 'Alex a gagné une partie.');
-  assert.deepEqual(s?.data.blagues_en_cours, ['le clavier cassé']);
+  assert.equal(s?.data.resume, 'Ils parlent du projet zorglub. Alex a gagné une partie.');
+  assert.deepEqual(s?.data.blagues_en_cours, ['le projet zorglub', 'le clavier cassé']);
 });
 
 test('twin precedence: a first-hand fact supersedes older hearsay, and older first-hand facts sharing a keyword', async () => {

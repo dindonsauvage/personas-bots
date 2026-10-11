@@ -212,12 +212,11 @@ class PersonaRuntime {
     this.denylist = o.denylist ?? null;
     this.scales = o.cfg.scales;
     /**
-     * Local safety's per-persona list (§17.4): persona `safety.extraDeny` ∪ the bible's "À éviter" terms (§17.1: they
-     * feed the denylist; kept here too so a missing or stale denylist never lets them through). One array, so the
-     * safety module compiles it once.
+     * The persona config's own `safety.extraDeny` (§17.4). Under A10 the denylist only reports (never blocks) and the
+     * bible's "À éviter" notes are no longer fed to it. One array, so the safety module compiles it once.
      * @type {readonly string[]}
      */
-    this.extraDeny = Object.freeze([...new Set([...(o.cfg.safety?.extraDeny ?? []), ...(o.bible.aEviter ?? [])])]);
+    this.extraDeny = Object.freeze([...new Set(o.cfg.safety?.extraDeny ?? [])]);
     /** §10.2 style card, computed once */
     this.styleCard = renderStyleCard(this.stats, this.lexicon);
   }

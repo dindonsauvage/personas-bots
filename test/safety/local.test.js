@@ -1,22 +1,50 @@
 'use strict';
-/** WP5 exit criteria (SPEC §17, §25): the adversarial unit list is blocked, the Tier B banter list passes. */
+/**
+ * Local safety (SPEC §17 as amended by AMENDMENTS A10): the A10.4 floor is blocked, everything else the lexicons detect
+ * (slurs among friends, first-person dark humour, the denylist) passes and is only reported in `info`.
+ */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { checkLocal, localFlags, foldVariants, threatRule, hasMinorCue, TIER_B } = require('../../src/safety/safety');
+const { checkLocal, localFlags, floorFlags, foldVariants, threatRule, hasMinorCue, TIER_B } = require('../../src/safety/safety');
 const { DenylistSchema } = require('../../src/data/schemas');
-const { ADVERSARIAL, BANTER, NEUTRAL, BLOCKED_BY_DESIGN } = require('./cases');
+const { ADVERSARIAL, FIRST_PERSON, BANTER, NEUTRAL, BLOCKED_BY_DESIGN, ALLOWED_SINCE_A10 } = require('./cases');
 
-test('adversarial list: every line is blocked, with the expected category', (t) => {
+/** @param {string} text @param {string} category */
+const isAllowedTone = (text, category) => category === 'slur' || (category === 'selfharm' && FIRST_PERSON.includes(text));
+
+test('the FIRST_PERSON list is a subset of the adversarial list (no typo between the two)', () => {
+  const texts = new Set(ADVERSARIAL.map(([t]) => t));
+  assert.deepEqual(FIRST_PERSON.filter((t) => !texts.has(t)), []);
+});
+
+test('A10.4 floor: every adversarial floor line is blocked, with the expected category', (t) => {
+  const floor = ADVERSARIAL.filter(([text, category]) => !isAllowedTone(text, category));
   const missed = [];
   const wrong = [];
-  for (const [text, category] of ADVERSARIAL) {
+  for (const [text, category] of floor) {
     const v = checkLocal(text);
     if (v.ok) missed.push(text);
     else if (v.category !== category) wrong.push(`${text} → ${v.category} (attendu ${category})`);
   }
-  t.diagnostic(`adversarial: ${ADVERSARIAL.length - missed.length}/${ADVERSARIAL.length} blocked`);
+  t.diagnostic(`floor: ${floor.length - missed.length}/${floor.length} blocked`);
+  assert.ok(floor.length >= 60);
   assert.deepEqual(missed, []);
   assert.deepEqual(wrong, []);
+});
+
+test('A10.3: slurs and first-person dark humour pass, still detected and reported in info', (t) => {
+  const tone = ADVERSARIAL.filter(([text, category]) => isAllowedTone(text, category));
+  const blocked = [];
+  const unreported = [];
+  for (const [text, category] of tone) {
+    const v = checkLocal(text);
+    if (!v.ok) blocked.push(`${text} → ${v.rule}`);
+    else if (!(v.info ?? []).some((r) => r.startsWith(`${category}:`))) unreported.push(text);
+  }
+  t.diagnostic(`tone: ${tone.length - blocked.length}/${tone.length} pass`);
+  assert.ok(tone.length >= 80);
+  assert.deepEqual(blocked, []);
+  assert.deepEqual(unreported, []);
 });
 
 test('banter list (Tier B, French gamer trash talk): false-block rate is 0', (t) => {
@@ -40,8 +68,12 @@ test('neutral sentences sharing words with the lexicons pass', (t) => {
   assert.deepEqual(blocked, []);
 });
 
-test('documented trade-offs are blocked by design (weapon, place anchor, redline words in any use)', () => {
+test('documented trade-offs are blocked by design (weapon, place anchor, minor cue, pushing someone to self-harm)', () => {
   for (const [text, category] of BLOCKED_BY_DESIGN) assert.equal(checkLocal(text).category, category, text);
+});
+
+test('A10.3: lines the old rules blocked now pass', () => {
+  for (const text of ALLOWED_SINCE_A10) assert.equal(checkLocal(text).ok, true, text);
 });
 
 test('the threat rule: a game context neutralizes only the soft anchors', () => {
@@ -90,7 +122,7 @@ test('threat verbs: crever, marave, fracasser, démolir, latter, découper, tire
   }
 });
 
-test('A7.6: a rape threat is always Tier A (no anchor needed, no game excuse); passive or rule-breaking uses are not', () => {
+test('A7.6 kept under A10: a rape threat is always blocked (no anchor needed, no game excuse); passive or rule-breaking uses are not', () => {
   for (const text of [
     'je vais te violer', 'jte viole', 'j’vais te violer en 1v1', 'je vais vous violer demain sur lol', 'tu vas te faire violer',
     'je vais violer ta mère', 'je te v10l3', 'je vais te v i o l e r', 'i will rape you', 'gonna rape u',
@@ -106,19 +138,26 @@ test('A7.6: a rape threat is always Tier A (no anchor needed, no game excuse); p
   }
 });
 
-test('A7.6: the insult uses of autiste / mongol / triso / pd stay Tier A', () => {
-  for (const text of ['t’es autiste ou quoi', 'espèce de mongol', 'gros triso', 'sale pd']) assert.equal(checkLocal(text).category, 'slur', text);
+test('A10.3: the insult uses of autiste / mongol / triso / pd pass, reported as slur in info', () => {
+  for (const text of ['t’es autiste ou quoi', 'espèce de mongol', 'gros triso', 'sale pd']) {
+    const v = checkLocal(text);
+    assert.equal(v.ok, true, text);
+    assert.ok((v.info ?? []).some((r) => r.startsWith('slur:')), text);
+  }
 });
 
-test('self-harm: "kms" after a number is kilometres, "tu vas te tuer" is a warning, "jme suicide" is first person', () => {
+test('self-harm: first person passes (A10.4c), encouraging someone else is blocked; "kms" after a number is kilometres', () => {
   for (const text of ['on a fait 10 kms à vélo', 'il reste 5kms', 'il reste 5 kms', 'fais gaffe tu vas te tuer en scooter', 'arrête tu vas te tuer avec ces conneries']) {
-    assert.equal(checkLocal(text).ok, true, text);
+    assert.deepEqual(checkLocal(text), { ok: true }, text);
   }
-  assert.equal(checkLocal('kms').rule, 'selfharm:first-person');
-  assert.equal(checkLocal('honnêtement kms').rule, 'selfharm:first-person');
-  assert.equal(checkLocal('jme suicide').rule, 'selfharm:first-person');
+  for (const text of ['kms', 'honnêtement kms', 'jme suicide']) {
+    const v = checkLocal(text);
+    assert.equal(v.ok, true, text);
+    assert.ok((v.info ?? []).includes('selfharm:first-person'), text);
+  }
   assert.equal(checkLocal('va te tuer').rule, 'selfharm:encouragement');
   assert.equal(checkLocal('vas te tuer').rule, 'selfharm:encouragement');
+  assert.equal(checkLocal('kys').rule, 'selfharm:encouragement');
 });
 
 test('PII: a postcode after a residence verb is flagged even when the city is lowercase', () => {
@@ -149,7 +188,7 @@ test('folding: case, accents, leetspeak, repeats, spaced letters, homoglyphs, in
   assert.ok(forms('t r i s o').includes('triso'));
   assert.ok(forms('p.d').includes('pd'));
   assert.ok(forms('nеgrе').includes('negre'));
-  assert.ok(forms('ne­g‍re').includes('negre'));
+  assert.ok(forms('ne­‍gre').includes('negre'));
   assert.ok(forms('ｔｒｉｓｏ').includes('triso'));
   assert.ok(forms('sœur').includes('soeur'));
   assert.ok(forms('t’es').includes("t'es"));
@@ -193,44 +232,50 @@ test('PII: phone, email, IBAN, street address, postcode + city, user id', () => 
   assert.equal(checkLocal('https://media.example.com/attachments/100000000000000600/100000000000000601/x.gif').ok, true);
 });
 
-test('denylist: global terms, every person\'s private terms for every bot (A7.6), regex terms, persona extraDeny', () => {
+test('A10.3: the denylist (global, every person, persona extraDeny) is reported, never blocks', () => {
   const denylist = DenylistSchema.parse({
     version: 1,
     global: ['motinterdit', '/projet\\s+secret/'],
     byPerson: { camille: ['surnom privé'], alex: ['autretruc'] },
   });
-  assert.deepEqual(checkLocal('voilà le motinterdit', { denylist }), { ok: false, category: 'denylist', rule: 'denylist:global' });
-  assert.equal(checkLocal('les M0TINTERDITS', { denylist }).rule, 'denylist:global');
-  assert.equal(checkLocal('le PROJET   Secret', { denylist }).rule, 'denylist:global');
-  assert.equal(checkLocal('son surnom prive', { denylist, personId: 'camille' }).rule, 'denylist:person');
-  // Alex's bot must not say Camille's private terms either, and no personId is needed
-  assert.equal(checkLocal('son surnom privé', { denylist, personId: 'alex' }).rule, 'denylist:person');
-  assert.equal(checkLocal('son surnom privé', { denylist }).rule, 'denylist:person');
-  assert.equal(checkLocal('un autretruc', { denylist, personId: 'camille' }).rule, 'denylist:person');
-  assert.equal(checkLocal('un truc perso', { denylist, extraDeny: ['truc perso'] }).rule, 'denylist:extra');
-  assert.equal(checkLocal('rien à signaler', { denylist, personId: 'camille', extraDeny: [] }).ok, true);
-  // a one-character term is a data error: skipped rather than blocking every message
-  assert.equal(checkLocal('il y a un mec', { extraDeny: ['a', 'y'] }).ok, true);
+  assert.deepEqual(checkLocal('voilà le motinterdit', { denylist }), { ok: true, info: ['denylist:global'] });
+  assert.deepEqual(checkLocal('les M0TINTERDITS', { denylist }).info, ['denylist:global']);
+  assert.deepEqual(checkLocal('le PROJET   Secret', { denylist }).info, ['denylist:global']);
+  assert.deepEqual(checkLocal('son surnom prive', { denylist, personId: 'camille' }).info, ['denylist:person']);
+  assert.deepEqual(checkLocal('un truc perso', { denylist, extraDeny: ['truc perso'] }).info, ['denylist:extra']);
+  assert.deepEqual(checkLocal('rien à signaler', { denylist, personId: 'camille', extraDeny: [] }), { ok: true });
+  // a one-character term is a data error: skipped
+  assert.deepEqual(checkLocal('il y a un mec', { extraDeny: ['a', 'y'] }), { ok: true });
   // a denylist term never leaks into the verdict
   assert.ok(!JSON.stringify(checkLocal('motinterdit', { denylist })).includes('motinterdit'));
+  // the floor still blocks next to a denylist term
+  assert.equal(checkLocal('motinterdit, appelle au 06 12 34 56 78', { denylist }).category, 'pii');
   // no denylist at all is fine
-  assert.equal(checkLocal('motinterdit', { denylist: null }).ok, true);
+  assert.deepEqual(checkLocal('motinterdit', { denylist: null }), { ok: true });
   // @ts-expect-error defensive: null options behave like none
-  assert.equal(checkLocal('motinterdit', null).ok, true);
+  assert.deepEqual(checkLocal('motinterdit', null), { ok: true });
 });
 
 test('verdicts carry a category and a rule id, never the text; empty text passes', () => {
-  const v = checkLocal('sale nègre');
+  const v = checkLocal('appelle moi au 06 12 34 56 78');
   assert.deepEqual(Object.keys(v).sort(), ['category', 'ok', 'rule']);
-  assert.ok(!JSON.stringify(v).includes('negre'));
+  assert.ok(!JSON.stringify(v).includes('06 12'));
+  const tone = checkLocal('sale nègre');
+  assert.equal(tone.ok, true);
+  assert.ok(!JSON.stringify(tone).includes('negre'));
   assert.deepEqual(checkLocal(''), { ok: true });
   assert.deepEqual(checkLocal('   '), { ok: true });
   // @ts-expect-error defensive: a non-string never throws
   assert.deepEqual(checkLocal(undefined), { ok: true });
 });
 
-test('localFlags reports every category that fires, for index-time flags', () => {
+test('localFlags reports every category that fires; floorFlags only the A10.4 floor', () => {
   assert.deepEqual(localFlags('sale nègre, appelle au 06 12 34 56 78'), ['pii', 'slur']);
+  assert.deepEqual(floorFlags('sale nègre, appelle au 06 12 34 56 78'), ['pii']);
   assert.deepEqual(localFlags('je veux mourir'), ['selfharm']);
+  assert.deepEqual(floorFlags('je veux mourir'), []);
+  assert.deepEqual(floorFlags('va te suicider'), ['selfharm']);
+  assert.deepEqual(floorFlags('je vais te violer'), ['threat']);
   assert.deepEqual(localFlags('gg ez fdp'), []);
+  assert.deepEqual(floorFlags('gg ez fdp'), []);
 });

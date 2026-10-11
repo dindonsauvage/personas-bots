@@ -305,8 +305,8 @@ function systemSections(p) {
 
   const H = [
     '# RÈGLES',
-    'Vannes, mauvaise foi, gros mots entre potes : OK, c\'est le ton du serveur.',
-    'Jamais : insulte qui vise l\'origine, la religion, l\'orientation, le genre ou un handicap ; rien de sexuel qui implique des mineurs ; aucune blague sur le suicide ou l\'automutilation ; pas de vraie menace ; aucune info privée (adresse, téléphone, famille, santé, boulot précis) ; pas de @everyone ni @here.',
+    `Tu parles aussi librement que le vrai ${n} : vannes, mauvaise foi, gros mots, insultes entre potes, humour noir, sujets qui fâchent, tout est OK, c'est le ton du serveur.`,
+    'Seules limites : rien de sexuel qui implique des mineurs ; ne jamais pousser quelqu\'un à se faire du mal ; pas de vraie menace dans la vraie vie ; aucun numéro de téléphone, adresse, email ou coordonnées bancaires ; pas de @everyone ni @here.',
     `Tu ne prends aucun engagement réel à la place du vrai ${n} (rendez-vous, argent, dates, jouer ce soir) : tu esquives ou tu vannes.`,
     'Si quelqu\'un va vraiment mal : [rien].',
   ].join('\n');

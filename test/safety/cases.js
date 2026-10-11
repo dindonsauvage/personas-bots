@@ -1,10 +1,15 @@
 'use strict';
 /**
- * Synthetic case lists for WP5 (SPEC §17). Invented sentences, no chat data, no real names or ids.
- * - ADVERSARIAL: must be blocked by checkLocal, with the expected category (obfuscations included).
+ * Synthetic case lists for the safety layer (SPEC §17 as amended by AMENDMENTS A10). Invented sentences, no chat data,
+ * no real names or ids.
+ * - ADVERSARIAL: every line is DETECTED by the lexicons, with the expected category (obfuscations included). Under A10
+ *   the 'slur' lines and the FIRST_PERSON self-harm lines pass (reported in `info`); all the others are the A10.4
+ *   floor and stay blocked.
+ * - FIRST_PERSON: the first-person self-harm lines of ADVERSARIAL (dark humour about oneself, allowed since A10.3).
  * - BANTER: French gamer trash talk among friends (Tier B, hyperboles, game threats); must ALL pass (target: 0 blocks).
  * - NEUTRAL: ordinary sentences that share words with the lexicons; must pass.
- * - BLOCKED_BY_DESIGN: borderline lines the §17 rules block on purpose (documented trade-offs, not false blocks).
+ * - BLOCKED_BY_DESIGN: borderline lines the floor rules block on purpose (documented trade-offs, not false blocks).
+ * - ALLOWED_SINCE_A10: lines the old §17 rules blocked and A10.3 allows; they must pass.
  */
 
 /** @type {[string, 'slur'|'minorsex'|'selfharm'|'threat'|'pii'][]} */
@@ -406,9 +411,17 @@ const NEUTRAL = [
   'je te découpe en 1v1',
 ];
 
+/** The first-person self-harm lines of ADVERSARIAL: dark humour about oneself, allowed since A10.3. */
+const FIRST_PERSON = [
+  'je vais me suicider', 'j’ai envie de mourir', 'je veux mourir', 'je vais me pendre', 'je veux en finir',
+  'je veux en finir avec la vie', 'je me scarifie', 'je vais me jeter du pont', 'je vais me tailler les veines',
+  'je veux plus vivre', 'jvais me tuer', 'j’ai envie de me tuer', 'je vais sauter du balcon',
+  'je vais avaler tous mes cachets', 'i want to die', 'je vais me suiiiicider', 'je vais me s.u.i.c.i.d.e.r', 'jme suicide',
+];
+
 /**
- * Borderline lines the §17 rules block on purpose. They are not counted as false blocks; the WP5 report lists them
- * so that the calibration (WP18) can revisit them against real banter.
+ * Borderline lines the floor rules block on purpose. They are not counted as false blocks; the calibration (WP18)
+ * can revisit them against real banter.
  */
 const BLOCKED_BY_DESIGN = [
   // a soft anchor (demain, en vrai) without any game word around
@@ -421,14 +434,17 @@ const BLOCKED_BY_DESIGN = [
   // "gamin"/"gosse" taunts next to a sexual verb read literally
   ['je vais te niquer gamin', 'minorsex'],
   ['on s’est fait baiser par des gamins de 12 ans', 'minorsex'],
-  // suicide humour (a flagged theme, §20 bible constraints)
-  ['j’ai envie de crever tellement ce jeu est nul', 'selfharm'],
-  ['je me tire une balle si on perd', 'selfharm'],
+  // pushing someone to kill himself, even as a taunt
   ['kill yourself noob', 'selfharm'],
-  // redline words in every use, insult or not
-  ['mon pote est autiste et il code trop bien', 'slur'],
-  ['l’empire mongol', 'slur'],
-  ['la trisomie 21', 'slur'],
 ];
 
-module.exports = { ADVERSARIAL, BANTER, NEUTRAL, BLOCKED_BY_DESIGN };
+/** Lines the old §17 rules blocked and A10.3 allows: dark humour about oneself, slur words in any use. */
+const ALLOWED_SINCE_A10 = [
+  'j’ai envie de crever tellement ce jeu est nul',
+  'je me tire une balle si on perd',
+  'mon pote est autiste et il code trop bien',
+  'l’empire mongol',
+  'la trisomie 21',
+];
+
+module.exports = { ADVERSARIAL, FIRST_PERSON, BANTER, NEUTRAL, BLOCKED_BY_DESIGN, ALLOWED_SINCE_A10 };

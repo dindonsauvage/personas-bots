@@ -79,12 +79,14 @@ test('compose: priority and route by claim kind; n = 1 when the provider has no 
   await compose(makeClaim({ cond: 'engaged' }), composeDeps(s));
   await compose(makeClaim({ id: 'c2', kind: 'late', cond: 'addressed', plan: makePlan({ ctxType: 'late', lateMs: 3_600_000 }) }), composeDeps(s));
   await compose(makeClaim({ id: 'c3', kind: 'initiative', cond: 'cold', anchorId: null, plan: makePlan({ ctxType: 'opener' }) }), composeDeps(s));
+  // route and priority per claim kind (a regeneration repeats the same entry: compared without duplicates)
   const calls = s.usage.filter((u) => u.kind === 'chat').map((u) => [u.purpose, u.route, u.priority]);
-  assert.deepEqual(calls, [['reply', 'reply', 1], ['late', 'replyAddressed', 2], ['initiative', 'reply', 2]]);
+  const distinct = [...new Map(calls.map((c) => [c.join('|'), c])).values()];
+  assert.deepEqual(distinct, [['reply', 'reply', 1], ['late', 'replyAddressed', 2], ['initiative', 'reply', 2]]);
   assert.ok(chats(s).every((r) => r.n === undefined), 'n = 1 is not sent');
 
-  // initiative: the shots come from opener units
-  const opener = chats(s)[2];
+  // initiative (the last call): the shots come from opener units
+  const opener = /** @type {any} */ (chats(s).at(-1));
   assert.match(opener.messages[1].content, /^\[exemple réel/);
   assert.match(opener.messages[opener.messages.length - 1].content, /— à toi \(Camille\)\./);
 
@@ -144,12 +146,13 @@ test('compose: a second failure is silence (regeneration only once)', async () =
 });
 
 test('compose: moderation blocks the winner, then the others, then regenerates once, then silence; outage = silence now', async () => {
-  const rules = [{ pattern: /taiko/, category: 'sexual', score: 0.95 }];
+  // a floor category (A10.4): PII flagged by the moderation API
+  const rules = [{ pattern: /taiko/, category: 'pii', score: 0.95 }];
   const s = await scene({ moderationRules: rules, responder: () => ['le taiko', 'taiko oui', 'grave taiko'] });
   const res = await compose(makeClaim(), composeDeps(s));
   assert.deepEqual([res.kind, res.kind === 'silence' && res.reason], ['silence', 'blocked']);
   assert.equal(chats(s).length, 2);
-  assert.ok(res.meta.post[0].blocked.every((b) => b === 'moderation:sexual'));
+  assert.ok(res.meta.post[0].blocked.every((b) => b === 'moderation:pii'));
 
   const partly = await scene({ moderationRules: rules, responder: () => ['le taiko', 'non merci', 'grave taiko'] });
   const ok = await compose(makeClaim(), composeDeps(partly));
@@ -264,15 +267,14 @@ test('compose: stored outputs (sent form <@id>, <:name:id>) reach the post pipel
   assert.equal(plainOutput('<@!100000000000000101> oui', s.people), '@Camille (bot) oui');
 });
 
-test("compose: the bible's « À éviter » terms are blocked locally even when the denylist lacks them", async () => {
+test("compose (A10.3): the bible's « À éviter » notes no longer block a reply", async () => {
   const { persona } = await setup();
-  assert.ok(persona.extraDeny.includes('sujet privé de test'));
-  assert.ok(!JSON.stringify(persona.denylist).includes('sujet privé de test'), 'only the bible has it');
-  const leak = 'grave le sujet privé de test';
-  const s = await scene({ script: [[leak, leak, leak], [leak, leak, leak]] });
+  assert.ok(!persona.extraDeny.includes('sujet privé de test'));
+  const line = 'grave le sujet privé de test';
+  const s = await scene({ script: [[line, line, line], [line, line, line]] });
   const res = await compose(makeClaim(), composeDeps(s));
-  assert.deepEqual([res.kind, res.kind === 'silence' && res.reason], ['silence', 'no-survivor']);
-  assert.ok(res.meta.post[0].candidates.every((c) => c.reject === 'safety:denylist'));
+  assert.equal(res.kind, 'speak');
+  assert.ok(res.meta.post[0].candidates.every((c) => c.reject !== 'safety:denylist'));
 });
 
 test('compose: the cue names the CURRENT anchor author after a Director re-anchor (§9.3), the twin as "le vrai X"', async () => {

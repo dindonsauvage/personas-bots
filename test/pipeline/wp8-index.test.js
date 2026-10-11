@@ -160,15 +160,12 @@ test('07: units — target, context render, neutral key, FTS on the answered tur
   assert.ok(gif.every((r) => JSON.parse(r.target_json).every((/** @type {string} */ l) => !l.includes('tenor.com'))));
 });
 
-test('07: session-level exclusion — no unit from the conversation with a self-harm phrase', () => {
+test('07 (A10.3): a conversation with a first-person distress phrase is no longer excluded', () => {
   const all = q(PROD, 'SELECT ctx_render, ctx_neutral, target_json FROM units');
-  for (const r of all) {
-    assert.ok(!r.ctx_render.includes('disparaître') && !r.target_json.includes('disparaître'));
-    assert.ok(!r.ctx_render.includes(LINES.sensitiveReply));
-    assert.ok(!r.target_json.includes('ouais pas de souci'), 'the later exchange of the same conversation is out too');
-  }
+  assert.ok(all.some((r) => r.target_json.includes('ouais pas de souci')), 'the later exchange of the same conversation is in');
+  assert.ok(all.some((r) => r.ctx_render.includes(LINES.sensitiveReply) || r.target_json.includes('disparaître')), 'the exchange itself is retrievable');
   const m = readJson('.manifests/07.json');
-  assert.ok(m.summary.personas.exemple.excluded['conversation-sensible'] >= 1, JSON.stringify(m.summary.personas.exemple.excluded));
+  assert.ok(!(m.summary.personas.exemple.excluded['conversation-sensible'] >= 1), JSON.stringify(m.summary.personas.exemple.excluded));
 });
 
 test('07: copyset holds copyKey of the real ≥ 25-char messages (eval: train only)', () => {

@@ -10,11 +10,12 @@
  *   older is `late`). Context = the previous ≤ 4 visible turns of the conversation within 10 min, the answered turn
  *   forced in;
  * - opener: p's burst that opens a conversation (step 03); context = the last ≤ 3 visible turns before the gap.
- * Exclusions: a flag (safety localFlags: pii, slur, minorsex, selfharm, threat, denylist; plus the distress lexicon)
- * on the target or a context turn — per message, per multi-message burst (a rule can span the parts of a burst: a
- * sexual term in one message, a minor cue in the next) and on the unit's context + target joined; every unit of a
- * sensitive conversation (selfharm, minorsex or a private term anywhere in it, a burst included: session-level
- * propagation, see SESSION_FLAGS); an explicit reply to a turn the render never shows (external or legacy bot output,
+ * Exclusions (AMENDMENTS A10.3: the floor only): a floor flag (safety floorFlags: pii, minorsex, encouragement of
+ * self-harm, real threats) on the target or a context turn — per message, per multi-message burst (a rule can span the
+ * parts of a burst: a sexual term in one message, a minor cue in the next) and on the unit's context + target joined;
+ * every unit of a conversation with sexual content involving minors anywhere in it (session-level propagation, see
+ * SESSION_FLAGS). Slurs, dark humour, distress-like hyperbole and private topics are NOT excluded any more: the
+ * friends' real banter is retrievable. Also excluded: an explicit reply to a turn the render never shows (external or legacy bot output,
  * command); spam-like or media-only/too-short targets; unmined channels (commandes-*, NSFW, pipeline.excludeChannels;
  * step 03). The eval index also drops every unit with a dev/test (or unknown) split on its target or a context turn.
  * Cap 20k units per index, recency-weighted (half-life 540 d); typicality = percentile of the char-LM log-ratio
@@ -33,7 +34,7 @@ const { analyzeTurn, compileLexicons, CTX_ADDRESSED_MIN } = require('../../src/c
 const { channelKindOf, compileChannelKinds } = require('../../src/core/channelKinds');
 const { keyText } = require('../../src/persona/retrieval');
 const { meanLogRatio } = require('../../src/post/score');
-const { localFlags, isDistress } = require('../../src/safety/safety');
+const { floorFlags } = require('../../src/safety/safety');
 const {
   baseSources, codeHash, hashFile, hashJson, readJsonIfExists, requireManifest, progress, sha1,
 } = require('./lib/common');
@@ -59,12 +60,10 @@ const OPENER_CTX = 3;
 const LATE_MS = 30 * 60_000;
 const LOOKBACK = 60;
 /**
- * Flags whose presence anywhere in a conversation excludes the whole conversation (§11.1 session propagation): the
- * red lines (first-person self-harm phrases, sexual terms near a minor cue) and private terms. The distress PREFILTER
- * (safety isDistress: "je craque", "je pleure"… — banter hyperbole most of the time, confirmed by moderation live)
- * only excludes the units whose target or context carries it: propagated, it removed ~30 % of the corpus.
+ * Flags whose presence anywhere in a conversation excludes the whole conversation (§11.1 session propagation). Under
+ * A10.3 only sexual content involving minors propagates; the other floor flags exclude only the units that carry them.
  */
-const SESSION_FLAGS = new Set(['selfharm', 'minorsex', 'denylist']);
+const SESSION_FLAGS = new Set(['minorsex']);
 const CTX_TYPES = new Set(['question_to_me', 'addressed', 'group_q', 'media', 'banter', 'statement', 'opener', 'late']);
 
 /** @param {StepContext} ctx @returns {Fingerprint} */
@@ -131,16 +130,11 @@ async function run(ctx, fp) {
   const personas = personasOf(peopleJson);
   if (personas.length === 0) throw new Error('aucune persona dans identity/people.json');
   const personaOf = new Map(personas.map((x) => [x.personId, x.personaId]));
-  const denylist = readJsonIfExists(P.denylist);
   const kinds = channelKindSource(dataDir);
   const kindRules = compileChannelKinds(kinds.rules);
   const lex = compileLexicons(null);
-  /** Every local flag of a text (with the denylist), plus the distress prefilter. @param {string} text */
-  const flagsOf = (text) => {
-    const f = /** @type {string[]} */ (localFlags(text, { denylist }));
-    if (isDistress(text)) f.push('distress');
-    return f;
-  };
+  /** The A10.4 floor flags of a text (the denylist and the tone rules never exclude a unit any more). @param {string} text */
+  const flagsOf = (text) => /** @type {string[]} */ (floorFlags(text));
 
   const serverLm = /** @type {CharLm} */ (readGz(P.serverLm, '06'));
   /**

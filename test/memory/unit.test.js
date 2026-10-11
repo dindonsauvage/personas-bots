@@ -11,13 +11,15 @@ const { makePeople, paris, turn } = require('../turns/helpers');
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 9, 9, 18, 0);
 
-test('canonicalCategory: the §12 whitelist and its spellings, nothing else', () => {
+test('canonicalCategory: the known labels and their spellings; since A10.3 any other short label is kept as is', () => {
   assert.deepEqual(canonicalCategory('Jeux vidéo'), { key: 'jeux', label: 'jeux' });
   assert.deepEqual(canonicalCategory('études/boulot (général)'), { key: 'etudes/boulot', label: 'études/boulot' });
   assert.deepEqual(canonicalCategory('Médias'), { key: 'medias', label: 'médias' });
   assert.deepEqual(canonicalCategory('running_jokes'), { key: 'running jokes', label: 'running jokes' });
   assert.deepEqual(canonicalCategory('plans'), { key: 'plans', label: 'plans' });
-  for (const c of ['santé', 'famille', 'argent', 'sexualité', 'autre', '', null, 3]) assert.equal(canonicalCategory(c), null, String(c));
+  assert.deepEqual(canonicalCategory('Santé'), { key: 'sante', label: 'santé' });
+  assert.deepEqual(canonicalCategory('famille'), { key: 'famille', label: 'famille' });
+  for (const c of ['', '   ', null, 'x'.repeat(41)]) assert.equal(canonicalCategory(c), null, String(c));
 });
 
 test('expiry: plans at their deadline + 2 days, undated plans 14 days, past plans dropped, others factsTtlDays', () => {

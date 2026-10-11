@@ -29,19 +29,19 @@ test('facts: people in the window only, never the persona’s twin, ≤ 5 and �
   assert.deepEqual(m.memory.forPrompt('exemple', CH, [], 'valorant').facts, []);
 });
 
-test('facts: hearsay is hidden once the person said it himself (fait foi); privacy and stale sources re-checked on read', () => {
+test('facts: hearsay is hidden once the person said it himself (fait foi); stale sources re-checked on read; the denylist no longer hides a fact (A10.3)', () => {
   const denylist = { version: /** @type {const} */ (1), global: [], byPerson: { sam: ['surnom secret'] } };
   const m = makeMemory({ denylist });
   const now = m.clock.now();
   m.fact('alex', 'joue à LoL', { conf: HEARSAY_CONF });
   m.fact('alex', 'joue à Valorant');
   m.fact('alex', 'va au ciné dimanche', { conf: HEARSAY_CONF, category: 'plans' }); // hearsay on another topic: kept
-  m.fact('alex', 'a un surnom secret', { category: 'running jokes' }); // a private term added to the denylist since
+  m.fact('sam', 'a un surnom secret', { category: 'running jokes' }); // a denylist term: kept since A10.3
   m.fact('alex', 'joue à Hades', { sourceIds: ['m1', `summary:${CH}:7`] }); // derived through a summary now stale
   m.store.summaries.add({ channelId: CH, uptoSeq: 7, ts: now, data: { resume: 'Résumé.' } });
   m.store.summaries.markStale(CH, 3);
-  const block = m.memory.forPrompt('lea-bot', CH, ['alex'], '');
-  assert.deepEqual(block.facts.map((f) => f.text).sort(), ['joue à Valorant', 'va au ciné dimanche']);
+  const block = m.memory.forPrompt('lea-bot', CH, ['alex', 'sam'], '');
+  assert.deepEqual(block.facts.map((f) => f.text).sort(), ['a un surnom secret', 'joue à Valorant', 'va au ciné dimanche']);
 });
 
 test('self-claims: ≤ 3 of the persona’s own, by keyword overlap, or said in the last 24 h', () => {
@@ -125,13 +125,15 @@ test('summary: the TranscriptStore view gives the same answer as the store view'
   assert.equal(m.memory.forPrompt('lea-bot', CH, [], '').summary, viaStore);
 });
 
-test('summary: sentences with a private term are dropped at read time too (the denylist may grow)', async () => {
+test('summary: a denylist term no longer drops a sentence at read time (A10.3); the floor still would', async () => {
   const denylist = { version: /** @type {const} */ (1), global: ['silksong'], byPerson: {} };
   const m = makeMemory({ denylist });
   m.chatter(60, MIN);
   await m.clock.advanceTo(m.lastTs + MIN);
   m.store.summaries.add({ channelId: CH, uptoSeq: 20, ts: m.clock.now(), data: SUMMARY });
-  assert.equal(m.memory.forPrompt('lea-bot', CH, [], '').summary, 'Blagues en cours : le clavier cassé. Questions en suspens : qui vient samedi ?');
+  const summary = String(m.memory.forPrompt('lea-bot', CH, [], '').summary);
+  assert.match(summary, /Silksong/);
+  assert.match(summary, /Blagues en cours : le clavier cassé\. Questions en suspens : qui vient samedi \?$/);
 });
 
 test('forPrompt never throws: a broken store gives an empty block and a warning without text', () => {

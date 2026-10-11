@@ -20,7 +20,7 @@
  */
 const { parseBible, sectionKeyOf: bibleSectionKeyOf } = require('../../../src/persona/bible');
 const { foldText } = require('../../../src/core/normalize');
-const { localFlags, checkLocal } = require('../../../src/safety/safety');
+const { localFlags, floorFlags } = require('../../../src/safety/safety');
 const { STOPWORDS } = require('../persona/lexicon');
 const T = require('./themes');
 const { BUDGETS, QUOTES } = require('./dossier');
@@ -333,10 +333,10 @@ function lintBible(md, c) {
     if (!txt.trim()) continue;
     for (const line of txt.split('\n')) {
       if (!line.trim()) continue;
+      const floorCats = new Set(floorFlags(line, {}));
       for (const cat of localFlags(line, {})) {
-        // self-harm: first-person dark humour passes (A10.4c), encouragement does not; the rule id of the first hit
-        // tells them apart (a first-person hit masks an encouragement on the same line: still warned)
-        const floor = FLOOR_FLAGS.has(cat) && !(cat === 'selfharm' && checkLocal(line, {}).rule === 'selfharm:first-person');
+        // the safety module decides what is floor (A10.4): first-person dark humour passes, encouragement does not
+        const floor = FLOOR_FLAGS.has(cat) && floorCats.has(cat);
         (floor ? err : warn)(floor ? 'securite' : 'hors-plancher', `drapeau de sécurité « ${cat} » (${T.FLAG_LABELS[cat] ?? cat})${floor ? '' : ' : permis entre potes (A10.3), à relire'}`, [label]);
       }
       const topics = T.topicHits(line);

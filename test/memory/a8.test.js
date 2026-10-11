@@ -120,11 +120,10 @@ test('A8.9/N3: onDelete after the transcript already purged the message only pur
   assert.equal(purges, 1);
 });
 
-test('A8.10: the legal topic of private.json blocks an arrest, not "j’ai arrêté LoL"', () => {
+test('A10.3 (supersedes A8.10): legal topics no longer drop a fact, arrests included', () => {
   /** @param {string} text */
   const ok = (text) => factAllowed({ category: 'jeux', text }, { denylist: null });
-  for (const text of ['a arrêté LoL', 'a arrêté de jouer à Valorant', 'il a arrêté le tournoi']) assert.equal(ok(text), true, text);
-  for (const text of ['s’est fait arrêter samedi', 'a été arrêté par les flics', 'peut se faire arrêter', 'arrêtée par la police']) {
-    assert.equal(ok(text), false, text);
+  for (const text of ['a arrêté LoL', 'a arrêté de jouer à Valorant', 's’est fait arrêter samedi', 'a été arrêté par les flics']) {
+    assert.equal(ok(text), true, text);
   }
 });

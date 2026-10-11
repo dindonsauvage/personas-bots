@@ -39,7 +39,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { CTX_ADDRESSED_MIN } = require('../../src/core/scene');
-const { localFlags } = require('../../src/safety/safety');
+const { floorFlags: safetyFloorFlags } = require('../../src/safety/safety');
 const { EvalCaseSchema, parseOrThrow } = require('../../src/data/schemas');
 const {
   baseSources, codeHash, hashFile, hashJson, readJsonIfExists, requireManifest, progress, sha1, writeFileAtomic,
@@ -118,10 +118,13 @@ function fingerprint(ctx) {
   return { hash: hashJson(inputs), inputs };
 }
 
-/** Local safety flags of a text, without any denylist (A10.3). @param {string} text @returns {string[]} */
+/**
+ * The A10.4 floor categories of a text, as the safety module decides them (first-person dark humour and slurs are
+ * not floor; encouraging someone to self-harm is). @param {string} text @returns {string[]}
+ */
 function floorFlags(text) {
   if (!text || !text.trim()) return [];
-  return /** @type {string[]} */ (localFlags(text));
+  return /** @type {string[]} */ (safetyFloorFlags(text));
 }
 
 /** Visible in a render (§6.3). @param {Turn} t */

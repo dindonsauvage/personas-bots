@@ -91,14 +91,12 @@ const unitTexts = (rel) => q(rel, 'SELECT ctx_render, ctx_neutral, ctx_last, tar
   .map((r) => [r.ctx_render, r.ctx_neutral, r.ctx_last, r.target_json].join('\n'));
 const manifest = () => JSON.parse(fs.readFileSync(path.join(D.dataDir, '.manifests', '07.json'), 'utf8'));
 
-test('07: a private term split over the parts of one burst excludes the burst and its whole conversation', () => {
-  for (const rel of [PROD, EVAL, 'index/autre.sqlite', 'index/eval/autre.sqlite']) {
-    for (const t of unitTexts(rel)) {
-      for (const line of [R.burst1, R.burst2, R.laterQ, R.laterA]) assert.ok(!t.includes(line), `${rel}: ${line.slice(0, 8)}`);
-    }
-  }
+test('07 (A10.3): a denylist term split over the parts of one burst no longer excludes the burst nor its conversation', () => {
+  const texts = unitTexts(PROD);
+  assert.ok(texts.some((t) => t.includes(R.laterA)), 'the later exchange of the same conversation is in');
+  assert.ok(texts.some((t) => t.includes(R.burst1) || t.includes(R.burst2)), 'the burst itself is retrievable');
   const ex = manifest().summary.personas.exemple.excluded;
-  assert.ok(ex['conversation-sensible'] >= 1, JSON.stringify(ex));
+  assert.ok(!(ex['conversation-sensible'] >= 1), JSON.stringify(ex));
 });
 
 test('07: a rule spanning a context turn and the reply excludes the unit (drapeau-joint)', () => {
@@ -118,12 +116,11 @@ test('07: an explicit reply to a bot\'s output is not a unit; the bot text is ne
   assert.ok(manifest().summary.personas.exemple.excluded['reponse-a-un-bot'] >= 1);
 });
 
-test('07: no unit text trips a local rule, alone or joined (denylist included)', () => {
-  const { localFlags } = require('../../src/safety/safety');
-  const denylist = JSON.parse(fs.readFileSync(path.join(D.dataDir, 'safety', 'denylist.json'), 'utf8'));
+test('07 (A10.4): no unit text trips a floor rule, alone or joined', () => {
+  const { floorFlags } = require('../../src/safety/safety');
   for (const rel of [PROD, EVAL]) {
     for (const r of q(rel, 'SELECT target_json FROM units')) {
-      assert.deepEqual(localFlags(JSON.parse(r.target_json).join('\n'), { denylist }), [], rel);
+      assert.deepEqual(floorFlags(JSON.parse(r.target_json).join('\n')), [], rel);
     }
   }
 });

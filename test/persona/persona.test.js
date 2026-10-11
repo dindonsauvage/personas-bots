@@ -100,9 +100,9 @@ test('load: an index file that opens but is not a valid index is closed (no lock
   assert.equal(closed, 1);
 });
 
-test("load: extraDeny = persona safety.extraDeny ∪ the bible's « À éviter » terms (one frozen array)", async () => {
+test("load: extraDeny = the persona's own safety.extraDeny only; the bible's « À éviter » notes are not fed to it (A10.3)", async () => {
   const p = await PersonaRuntime.load(personaConfig({ safety: { extraDeny: ['autre-terme', 'terme-prive-test'] } }), fixtureLoader({ index: null }), makePeople());
-  assert.deepEqual([...p.extraDeny], ['autre-terme', 'terme-prive-test', 'sujet privé de test']);
+  assert.deepEqual([...p.extraDeny], ['autre-terme', 'terme-prive-test']);
   assert.ok(Object.isFrozen(p.extraDeny));
 });
 

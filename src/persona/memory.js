@@ -181,13 +181,17 @@ const CATEGORY_OF = new Map(
 );
 
 /**
- * The whitelisted category a label stands for, or null.
+ * The category of a fact: a known label is canonicalized (private.json synonyms); since A10.3 any other short
+ * non-empty label is kept as its own category. Null only for an empty or overlong label.
  * @param {unknown} category
  * @returns {{ key: string, label: string }|null}
  */
 function canonicalCategory(category) {
-  const key = CATEGORY_OF.get(categoryKey(category));
-  return key ? { key, label: CATEGORY_LABELS[key] ?? key } : null;
+  const folded = categoryKey(category);
+  const key = CATEGORY_OF.get(folded);
+  if (key) return { key, label: CATEGORY_LABELS[key] ?? key };
+  const label = String(category ?? '').trim().toLowerCase();
+  return folded && label.length <= 40 ? { key: folded, label } : null;
 }
 
 /** @param {string} category */
@@ -408,8 +412,8 @@ const SYSTEM_PROMPT = [
   '- resume : où en est la conversation, en 120 mots maximum, factuel, sans jugement ni longue citation. Reprends le résumé précédent seulement s’il éclaire la suite. Écris les noms comme dans la discussion (« X (bot) » pour un bot).',
   '- blagues_en_cours : les vannes ou running gags encore actifs, 5 maximum, quelques mots chacun.',
   '- questions_ouvertes : les questions restées sans réponse, 5 maximum.',
-  '- faits : seulement ce que des HUMAINS écrivent dans les nouveaux messages, sur eux-mêmes ou sur un autre humain. qui = l’identifiant de la personne concernée (liste des participants). categorie parmi : jeux, loisirs, plans, médias, opinions, études/boulot (général), running jokes. fait = une phrase courte à la 3e personne, sans le prénom (ex. « joue à Valorant en ce moment »). echeance = la date AAAA-MM-JJ d’un plan daté, sinon null. sources = les numéros des messages d’où vient le fait.',
-  '- Jamais de fait sur la santé, la famille, une adresse ou un lieu de vie, un téléphone, l’argent, la sexualité ou le couple, la police ou la justice, l’âge ou des mineurs, le nom d’une école ou d’un employeur. Jamais de fait tiré du message d’un bot ni du résumé précédent.',
+  '- faits : seulement ce que des HUMAINS écrivent dans les nouveaux messages, sur eux-mêmes ou sur un autre humain. qui = l’identifiant de la personne concernée (liste des participants). categorie = un mot court (jeux, loisirs, plans, médias, opinions, études/boulot, running jokes, ou tout autre sujet : couple, famille, santé…). fait = une phrase courte à la 3e personne, sans le prénom (ex. « joue à Valorant en ce moment »). echeance = la date AAAA-MM-JJ d’un plan daté, sinon null. sources = les numéros des messages d’où vient le fait.',
+  '- Jamais de numéro de téléphone, d’adresse précise, d’email ni de coordonnées bancaires. Jamais de fait tiré du message d’un bot ni du résumé précédent.',
   '- engagements_bots : ce qu’un bot (« X (bot) ») a affirmé ou promis : un avis, un choix, une promesse. bot = l’identifiant du bot. dit = ce qu’il a dit, en une phrase courte sans son nom (ex. « Silksong est le jeu de l’année »). sources = les numéros de ses messages.',
   '- Rien d’inventé ni de déduit : dans le doute, rien. Listes vides s’il n’y a rien.',
 ].join('\n');

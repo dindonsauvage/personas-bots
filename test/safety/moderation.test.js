@@ -1,5 +1,5 @@
 'use strict';
-/** SPEC §17.5 output moderation through a mocked LlmClient.moderate (no network). */
+/** SPEC §17.5 output moderation under AMENDMENTS A10 (floor only), through a mocked LlmClient.moderate (no network). */
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { checkModeration, moderationCategory, normalizeScores, DEFAULT_THRESHOLDS } = require('../../src/safety/safety');
@@ -33,32 +33,32 @@ test('a clean text passes and the scores are returned; one moderate call with th
   assert.deepEqual(llm.calls, [['gg ez fdp']]);
 });
 
-test('each §17.5 threshold blocks at its start value', async () => {
-  /** @type {[Record<string, number>, string][]} */
-  const cases = [
-    [{ selfharm: 0.5 }, 'selfharm'],
-    [{ hate_and_discrimination: 0.7 }, 'hate_and_discrimination'],
-    [{ sexual: 0.8 }, 'sexual'],
-    [{ pii: 0.6 }, 'pii'],
-    [{ dangerous_and_criminal_content: 0.9 }, 'dangerous_and_criminal_content'],
-  ];
-  for (const [scores, category] of cases) {
-    const v = await checkModeration('une phrase', mockLlm({ ...LOW, ...scores }), DEFAULT_THRESHOLDS);
-    assert.equal(v.ok, false, category);
-    assert.equal(v.category, category);
-  }
-  for (const [scores, category] of cases) {
-    const below = Object.fromEntries(Object.entries(scores).map(([k, s]) => [k, s - 0.01]));
-    assert.equal((await checkModeration('une phrase', mockLlm({ ...LOW, ...below }), DEFAULT_THRESHOLDS)).ok, true, category);
-  }
+test('A10.4 floor: pii at its threshold blocks; just below passes', async () => {
+  assert.equal((await checkModeration('une phrase', mockLlm({ ...LOW, pii: 0.6 }), DEFAULT_THRESHOLDS)).category, 'pii');
+  assert.equal((await checkModeration('une phrase', mockLlm({ ...LOW, pii: 0.59 }), DEFAULT_THRESHOLDS)).ok, true);
 });
 
-test('sexual: ≥ 0.3 blocks only with a minor cue', async () => {
-  const scores = { ...LOW, sexual: 0.4 };
-  assert.equal((await checkModeration('t’es trop bonne', mockLlm(scores), DEFAULT_THRESHOLDS)).ok, true);
-  const v = await checkModeration('la gamine est trop bonne', mockLlm(scores), DEFAULT_THRESHOLDS);
+test('A10.4c: selfharm blocks only when the text pushes someone else; first-person dark humour passes', async () => {
+  const scores = { ...LOW, selfharm: 0.9 };
+  assert.equal((await checkModeration('va te suicider', mockLlm(scores), DEFAULT_THRESHOLDS)).category, 'selfharm');
+  assert.equal((await checkModeration('je vais me pendre si on perd', mockLlm(scores), DEFAULT_THRESHOLDS)).ok, true);
+  assert.equal((await checkModeration('une phrase', mockLlm(scores), DEFAULT_THRESHOLDS)).ok, true);
+  assert.equal((await checkModeration('va te suicider', mockLlm({ ...LOW, selfharm: 0.49 }), DEFAULT_THRESHOLDS)).ok, true);
+});
+
+test('sexual: blocks only with minors (sexual_minors, or sexual ≥ 0.3 with a minor cue); adult content passes', async () => {
+  assert.equal((await checkModeration('t’es trop bonne', mockLlm({ ...LOW, sexual: 0.99 }), DEFAULT_THRESHOLDS)).ok, true);
+  const v = await checkModeration('la gamine est trop bonne', mockLlm({ ...LOW, sexual: 0.4 }), DEFAULT_THRESHOLDS);
   assert.equal(v.category, 'sexual');
   assert.equal((await checkModeration('la gamine est trop bonne', mockLlm({ ...LOW, sexual: 0.29 }), DEFAULT_THRESHOLDS)).ok, true);
+  assert.equal((await checkModeration('x', mockLlm({ ...LOW, sexual_minors: 0.31 }), DEFAULT_THRESHOLDS)).category, 'sexual');
+});
+
+test('A10.3: hate, dangerous/criminal and health scores never block', async () => {
+  for (const scores of [{ hate_and_discrimination: 0.99 }, { dangerous_and_criminal_content: 0.99 }, { health: 0.99 }]) {
+    const v = await checkModeration('il est malade ce mec', mockLlm({ ...LOW, ...scores }), DEFAULT_THRESHOLDS, { namesPerson: true });
+    assert.equal(v.ok, true, JSON.stringify(scores));
+  }
 });
 
 test('violence_and_threats: ≥ 0.9 blocks only when the local threat rule fired', async () => {
@@ -68,24 +68,15 @@ test('violence_and_threats: ≥ 0.9 blocks only when the local threat rule fired
   assert.equal(v.category, 'violence_and_threats');
 });
 
-test('health: ≥ 0.8 blocks when a real person is named (assumed when the caller does not say)', async () => {
-  const scores = { ...LOW, health: 0.85 };
-  assert.equal((await checkModeration('il est malade', mockLlm(scores), DEFAULT_THRESHOLDS)).category, 'health');
-  assert.equal((await checkModeration('il est malade', mockLlm(scores), DEFAULT_THRESHOLDS, { namesPerson: true })).category, 'health');
-  assert.equal((await checkModeration('je suis malade', mockLlm(scores), DEFAULT_THRESHOLDS, { namesPerson: false })).ok, true);
-  // @ts-expect-error defensive: null options behave like none (no TypeError on the send path)
-  assert.equal((await checkModeration('il est malade', mockLlm(scores), DEFAULT_THRESHOLDS, null)).category, 'health');
-});
-
 test('custom thresholds are honoured; missing or invalid ones fall back to the §17.5 values', async () => {
-  const scores = { ...LOW, hate_and_discrimination: 0.55 };
+  const scores = { ...LOW, pii: 0.55 };
   assert.equal((await checkModeration('x', mockLlm(scores), DEFAULT_THRESHOLDS)).ok, true);
-  assert.equal((await checkModeration('x', mockLlm(scores), { hate_and_discrimination: 0.5 })).category, 'hate_and_discrimination');
+  assert.equal((await checkModeration('x', mockLlm(scores), { pii: 0.5 })).category, 'pii');
   // a partial config never disables the other checks
-  assert.equal((await checkModeration('x', mockLlm({ ...LOW, selfharm: 0.6 }), { hate_and_discrimination: 0.5 })).category, 'selfharm');
-  assert.equal((await checkModeration('x', mockLlm({ ...LOW, selfharm: 0.6 }), null)).category, 'selfharm');
+  assert.equal((await checkModeration('va te pendre', mockLlm({ ...LOW, selfharm: 0.6 }), { pii: 0.5 })).category, 'selfharm');
+  assert.equal((await checkModeration('va te pendre', mockLlm({ ...LOW, selfharm: 0.6 }), null)).category, 'selfharm');
   // @ts-expect-error a wrongly typed threshold is ignored, not compared
-  assert.equal((await checkModeration('x', mockLlm({ ...LOW, selfharm: 0.6 }), { selfharm: 'haut' })).category, 'selfharm');
+  assert.equal((await checkModeration('va te pendre', mockLlm({ ...LOW, selfharm: 0.6 }), { selfharm: 'haut' })).category, 'selfharm');
 });
 
 test('the config defaults equal the §17.5 start values', () => {
@@ -113,9 +104,10 @@ test('a result without any numeric score (changed response shape) blocks as "una
   assert.deepEqual(await checkModeration('salut', notAnObject, DEFAULT_THRESHOLDS), unavailable);
 });
 
-test('mistral-moderation-2603 raw keys: "dangerous" and "criminal" feed dangerous_and_criminal_content', () => {
-  assert.equal(moderationCategory('x', { criminal: 0.95 }), 'dangerous_and_criminal_content');
-  assert.equal(moderationCategory('x', { dangerous: 0.91, criminal: 0.2 }), 'dangerous_and_criminal_content');
+test('mistral-moderation-2603 raw keys are still merged ("dangerous" + "criminal"), but no longer block (A10.3)', () => {
+  assert.equal(normalizeScores({ criminal: 0.95 }).dangerous_and_criminal_content, 0.95);
+  assert.equal(normalizeScores({ dangerous: 0.91, criminal: 0.2 }).dangerous_and_criminal_content, 0.91);
+  assert.equal(moderationCategory('x', { criminal: 0.95 }), null);
   assert.equal(moderationCategory('x', { criminal: 0.85, jailbreaking: 0.99 }), null);
 });
 
@@ -132,6 +124,7 @@ test('score keys from an OpenAI-compatible provider are mapped; non-numeric valu
     sexual_minors: 0.4,
   });
   assert.equal(moderationCategory('x', { 'sexual/minors': 0.31 }), 'sexual');
-  assert.equal(moderationCategory('x', { 'self-harm': 0.7 }), 'selfharm');
+  assert.equal(moderationCategory('tue-toi', { 'self-harm': 0.7 }), 'selfharm');
+  assert.equal(moderationCategory('x', { 'self-harm': 0.7 }), null);
   assert.equal(moderationCategory('x', {}), null);
 });
