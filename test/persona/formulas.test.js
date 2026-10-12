@@ -112,8 +112,8 @@ test('compose: the formulas at quota are named in the cue (first call and regene
     const lastLine = (/** @type {ChatReq} */ c) => String(c.messages.at(-1)?.content ?? '').split('\n').at(-1) ?? '';
     assert.match(lastLine(calls[0]), /Cette fois, évite : « zut » en début de message, « hihi »\./);
     // G7 review: the regeneration cue names the formula the first answer broke; the hint names the others (no repeat).
-    // G7 repair 1: it quotes the rejected answer and asks for it again without the formula
-    assert.match(lastLine(calls[1]), /Cette fois, évite : « hihi »\. Ta réponse « zut alors » ne va pas : réécris-la autrement, sans « zut » en début de message\.$/);
+    // G7 repair 1: it quotes the rejected answer; G8: and asks for a short reaction without the formula, not a rewrite (G8 repair 1: a formula can recur)
+    assert.match(lastLine(calls[1]), /Cette fois, évite : « hihi »\. Ta réponse « zut alors » ne va pas\. Réagis plutôt en quelques mots, à chaud, sans « zut » en début de message\.$/);
     assert.deepEqual(res.meta.hinted, [['zut-ouverture', 'hihi'], ['hihi', 'zut-ouverture']]);
     assert.ok((p.formulaPressure?.get('zut-ouverture') ?? 0) >= 1, 'the rejection is remembered for the next claims');
     assert.equal(queries.length, 1);
@@ -155,14 +155,16 @@ test('G7 review — live: the quota reads the store outputs (the whole history, 
     assert.equal(await run(new ChannelTranscript({ channelId: SPAM.id })), 'speak');
     // two uses 290+ outputs ago are counted: 2 used, floor(1.5 × 0.005 × 301) = 2 allowed → rejected, twice → silence
     fill(300, (i) => (i < 2 ? 'zut alors' : `phrase ${i}`));
-    assert.equal(await run(liveScene(people).transcript), 'tic-quota+tic-quota');
+    // G8 repair 2: then the first answer judged again by the last call's rules (composer firstAgain), the same formula
+    assert.equal(await run(liveScene(people).transcript), 'tic-quota+tic-quota+tic-quota');
     // no store: the transcript's own turns are the history (one here): 1.5 × 0.005 × 2 < 1 → rejected
     const { transcript } = liveScene(people);
     const l = makeLlm({ script: [['zut alors'], ['zut encore']] });
     const deps = composeDeps({ persona: p, people, transcript, ...l });
     assert.deepEqual(gatherContext(makeClaim(), { ...deps, config: l.config, channel: { id: SPAM.id, name: SPAM.name, kind: SPAM.kind } }, NOW).ownOutputs, ['ptdr']);
     const res = await compose(makeClaim(), deps);
-    assert.deepEqual(res.meta.post.map((x) => x.candidates[0].reject), ['tic-quota', 'tic-quota']);
+    assert.deepEqual(res.meta.post.map((x) => x.candidates[0].reject), ['tic-quota', 'tic-quota', 'tic-quota']);
+    assert.equal(res.meta.post[2].fallback, true, 'the third look is the first answer under the last call\'s rules');
     store.close();
   } finally {
     persona.close();

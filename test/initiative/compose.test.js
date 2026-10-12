@@ -45,7 +45,7 @@ test('compose (initiative): the hint and the ping go to the end of the final cue
   const res = await compose(openerClaim(), composeDeps(s, { initiative }));
   const req = /** @type {ChatReq} */ (s.stub.calls.find((c) => c.kind === 'chat')?.req);
   const last = req.messages[req.messages.length - 1].content;
-  assert.match(last, /— à toi \(Camille\)\. le salon est calme depuis 3 h ; tu lances un truc si t'en as envie\. Longueur : court \(4–8 mots\), un seul message\. Piste si ça te dit : propose une partie\. Tu peux interpeller @Alex\.$/);
+  assert.match(last, /— à toi \(Camille\)\. le salon est calme depuis 3 h ; tu lances un truc si t'en as envie\. Longueur : court \(environ \d+ mots\), un seul message\. Piste si ça te dit : propose une partie\. Tu peux interpeller @Alex\.$/);
   assert.equal(res.kind, 'speak');
   if (res.kind !== 'speak') return;
   assert.deepEqual(res.parts[0].mentionIds, [IDS.alex], 'the drawn ping is allowed');

@@ -9,7 +9,7 @@
     "en resume", "pour resumer", "en conclusion", "en somme", "dans l'ensemble", "j'espere que cela", "j'espere que ca t'aide",
     "voici quelques", "voila quelques", "tout d'abord", "en outre", "par ailleurs", "neanmoins", "d'une part", "d'autre part",
     "n'oublie pas de", "je comprends ta", "je comprends tout a fait", "je te recommande", "je vous recommande",
-    "si tu as d'autres questions", "si vous avez des questions", "je ne peux pas", "desole, je", "absolument",
+    "si tu as d'autres questions", "si vous avez des questions", "je ne peux pas", "desole, je", "/(?:^|\\n)\\s*absolument(?![\\p{L}\\p{N}])/",
     "permets-moi", "laisse-moi t'expliquer", "a ta disposition", "a votre disposition", "ravi de", "prends soin de toi",
     "c'est tout a fait normal", "il est normal de", "chacun son rythme", "l'essentiel c'est", "quelques conseils",
     "n'est-ce pas", "cela dit", "en effet"

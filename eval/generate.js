@@ -75,6 +75,15 @@ const {
 /** @typedef {import('./common').Triple} Triple */
 /** @typedef {import('../sim/corpus').SimCorpus} SimCorpus */
 
+/**
+ * G8: the post flags kept in the triples (what a G8 rule cut, moved or added; data ids, no text). G8 B: a tic added
+ * (`tic-add:<id>`), an over-used opener cut or kept on the regeneration. G8 repair 2 (DEV check n° 2 §4: what undid a
+ * split message went untraced): the messages of a formula dropped (`formula-line:<id>`), a date phrase or line cut, a tic
+ * removed at a line's edge, the plan's messages split at the end (`parts-split`), a laugh cut / alone / kept, a dangling
+ * message dropped.
+ */
+const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$)/;
+
 const ENGAGED_MS = 45 * 60_000;
 const BURST_TURNS = 10;
 const ADDRESSED_W = 0.7;
@@ -442,22 +451,31 @@ async function composeCase(kase, world, env, ownOutputs = [], ownReplyParts = nu
       cond,
       generated,
       plan: {
-        ctxType: plan.ctxType, bucket: plan.bucket, parts: plan.parts, laugh: forms?.laugh ?? plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
+        // G8 B: the parts the composer asked for (after the multi-message balance), as the laugh / emoji enforced; G8
+        // repair 2: the bucket after the length balance
+        ctxType: plan.ctxType, bucket: forms?.bucket ?? plan.bucket, parts: forms?.parts ?? plan.parts, laugh: forms?.laugh ?? plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
         // the A11.1 draw (REPORT2 §4e): null when the persona has no index (no measured rate, no draw)
         emoteOnly: /** @type {{ emoteOnly?: boolean }} */ (plan).emoteOnly ?? null,
         // G7: the emoji draw (null without a measured rate)
         emoji: forms ? forms.emoji : plan.emoji ?? null,
-        ...(changed.length ? { drawn: { laugh: plan.laugh, emoji: plan.emoji ?? null } } : {}),
+        ...(changed.length ? { drawn: { laugh: plan.laugh, emoji: plan.emoji ?? null, parts: plan.parts, bucket: plan.bucket } } : {}),
         oracle: env.oraclePlan,
       },
       scores: {
         candidateScore: r.kind === 'speak' ? round(r.candidateScore) : null, regenerated: m.regenerated,
+        // G8 B: the session casing's history (counts)
+        ...(m.casing ? { casing: m.casing } : {}),
         // G7 review: the formula ids the composer's "évite : …" hint named, per call (data ids; eval/formulas.js)
         hinted: m.hinted ?? null,
         // G7: `tic` = the formula id a tic-quota reject was over (data id, no text; eval/formulas.js counts them)
-        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, candidates: pm.candidates.map((c) => ({
+        // G8 repair 2: `fallback` — the first answer judged again by the last call's rules (composer.js firstAgain)
+        ...(m.fallbackFirst ? { fallbackFirst: true } : {}),
+        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, ...(pm.fallback ? { fallback: true } : {}), candidates: pm.candidates.map((c) => ({
           kind: c.kind, reject: c.reject, S: round(c.S),
           ...(c.flags?.some((f) => f.startsWith('tic:')) ? { tic: c.flags.find((f) => f.startsWith('tic:'))?.slice(4) } : {}),
+          // G8: the echo share and the G8 cuts (flags: ids and names, no text)
+          ...(typeof c.echo === 'number' ? { echo: round(c.echo, 4) } : {}),
+          ...(c.flags?.some((f) => G8_FLAG.test(f)) ? { cuts: c.flags.filter((f) => G8_FLAG.test(f)) } : {}),
         })) })),
         // shotIds (unit ids, anchors included): the judge's references must not show them (A11.6, eval/judge.js)
         prompt: m.prompt ? { tokens: m.prompt.tokens, shots: m.prompt.shotIds.length, shotIds: [...m.prompt.shotIds], dropped: m.prompt.dropped } : null,

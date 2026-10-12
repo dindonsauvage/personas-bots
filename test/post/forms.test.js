@@ -11,7 +11,7 @@ const NOW = Date.UTC(2026, 5, 30);
 
 test('replyStyleOf: laugh, emoji in a text reply, messages, words, casing, where the laugh sits', () => {
   const r = /** @type {NonNullable<ReturnType<typeof F.replyStyleOf>>} */ (F.replyStyleOf(['ouais grave mdr', 'Il a raison 😎']));
-  assert.deepEqual({ ...r }, { text: true, laugh: true, emoji: true, parts: 2, multi: true, words: 6, lower: 1, cased: 2, laughAt: 'end' });
+  assert.deepEqual({ ...r }, { text: true, laugh: true, emoji: true, parts: 2, multi: true, words: 6, lower: 1, cased: 2, laughAt: 'end', emojiAt: 'end' });
   assert.equal(F.replyStyleOf(['😂'])?.text, false, 'an emote alone is not a text reply');
   assert.equal(F.replyStyleOf(['😂'])?.emoji, false);
   assert.equal(F.replyStyleOf(['[gif: chat qui danse]'])?.text, false);
@@ -141,10 +141,19 @@ test('sendableEmojis: unicode, and custom emotes only when the guild cache has t
 test('multiAllowed: floor(1.5 × rate × (N + 1)) over the known replies, no minimum of one; unknown → allowed', () => {
   assert.equal(F.multiAllowed(null, 0.4), true);
   assert.equal(F.multiAllowed([1, 2], undefined), true);
-  assert.equal(F.multiAllowed([], 0.4), false, 'cold start: floor(0.6) = 0');
+  // G8 repair 1: MULTI_PRIOR pseudo-replies at the rate — G8 repair 2: 10 (was 5); cold start at 0.4: 1 + 10 × 0.4 ≤ 1.5 × 0.4 × 11
+  assert.equal(F.MULTI_PRIOR, 10);
+  assert.equal(F.multiAllowed([], 0.4), true, 'cold start: the prior opens it (floor(0.6) = 0 alone)');
+  assert.equal(F.multiAllowed([], 0.1), false, 'cold start at 0.1: 2 > 1.65');
+  assert.equal(F.multiAllowed([1, 1], 0.111), true, 'at 0.111 the third reply may be one: 2.11 ≤ 1.5 × 0.111 × 13');
+  assert.equal(F.multiAllowed([1], 0.111), false, 'not the second: 2.11 > 1.5 × 0.111 × 12');
   assert.equal(F.multiAllowed([1], 0.4), true, 'floor(1.2) = 1');
-  assert.equal(F.multiAllowed([2], 0.4), false, 'one already used');
-  assert.equal(F.multiAllowed(Array.from({ length: 9 }, () => 1), 0.05), false, 'floor(0.75) = 0: rare multi-message persons wait');
+  assert.equal(F.multiAllowed([2], 0.4), true, 'one used: 2 + 4 ≤ 7.2 with the prior');
+  assert.equal(F.multiAllowed([2, 2, 2, 2], 0.4), true, 'four used of four: 5 + 4 ≤ 9');
+  assert.equal(F.multiAllowed([2, 2, 2, 2, 2], 0.4), false, 'five used of five: 6 + 4 > 9.6');
+  assert.equal(F.multiAllowed(Array.from({ length: 8 }, () => 1), 0.05), false, 'floor(2 × 0.05 × 9) = 0: rare multi-message persons wait');
+  // G8 repair 1: the first one once floor(2 × rate × (N + 1)) ≥ 1 (the formula quota's first use)
+  assert.equal(F.multiAllowed(Array.from({ length: 9 }, () => 1), 0.05), true, 'floor(2 × 0.05 × 10) = 1');
   assert.equal(F.multiAllowed([...Array.from({ length: 600 }, () => 2), ...Array.from({ length: 499 }, () => 1)], 0.1), true, 'the last 500 only');
 });
 
@@ -158,10 +167,10 @@ test('G7 repair 1, applyPlanForms: a laugh that was the only words beside an emo
   // an emote alone drawn: the cut leaves the drawn form; no draw (no index): the old behaviour (cut)
   assert.deepEqual(F.applyPlanForms([':kek: mdrrr'], plan({ emoteOnly: true }), opts()).lines, [':kek:']);
   assert.deepEqual(F.applyPlanForms([':kek: mdrrr'], plan({}), opts()).lines, [':kek:']);
-  // the regeneration: a style draw never costs a silence — the laugh stays, flagged
-  for (const raw of [[':kek: mdrrr'], ['il est mdr trop nul'], ['mdrrr']]) {
+  // the regeneration: a style draw never costs a silence — the laugh stays, flagged (G8: an emote never leads the line)
+  for (const [raw, kept, flags] of [[[':kek: mdrrr'], ['mdrrr :kek:'], ['laugh-kept', 'emoji-moved']], [['il est mdr trop nul']], [['mdrrr']]]) {
     const r = F.applyPlanForms(raw, plan({ emoteOnly: false }), opts({ lastCall: true }));
-    assert.deepEqual([r.lines, r.reject, r.flags], [raw, null, ['laugh-kept']], raw.join('|'));
+    assert.deepEqual([r.lines, r.reject, r.flags], [kept ?? raw, null, flags ?? ['laugh-kept']], raw.join('|'));
   }
   // a cuttable laugh is still cut on the last call
   assert.deepEqual(F.applyPlanForms(['mdr il est nul'], plan({}), opts({ lastCall: true })).lines, ['il est nul']);

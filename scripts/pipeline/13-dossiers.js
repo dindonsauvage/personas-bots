@@ -546,7 +546,9 @@ function makeStep(deps = {}) {
         // lexicon
         const terms = (lx?.terms ?? []).filter((t) => T.isCleanExample(t.t.replace(/:/g, ' '), denylist)).slice(0, PARAMS.terms)
           .map((t) => ({ t: t.t, z: t.z, ownPerK: perK(a.terms.get(t.t) ?? 0, a.nTerm), serverPerK: perK(server.terms.get(t.t) ?? 0, server.nTerm) }));
-        const tics = (lx?.tics ?? []).map((t) => ({ id: t.id, rate: t.ratePerMsg }));
+        // G7 FIX7A §4 (applied G8 B): the formulas of step 15 (`mode`) are quotas on what the bots over-played, not the
+        // person's style: listed "déjà dans la carte de style", the bible writers would bring them back
+        const tics = (lx?.tics ?? []).filter((t) => !t.mode).map((t) => ({ id: t.id, rate: t.ratePerMsg }));
 
         // relations and exchanges
         const out = edges.get(personId) ?? new Map();

@@ -91,6 +91,8 @@ function rejections(ts) {
     const hinted = Array.isArray(s.hinted) ? s.hinted : null;
     for (const ids of hinted ?? []) for (const id of Array.isArray(ids) ? ids : []) cell(String(id)).hinted++;
     for (const [k, p] of (s.post ?? []).entries()) {
+      // G8 repair 2: the composer's second look at the first answer (`fallback`) is no new candidate: counted once
+      if (p.fallback) continue;
       for (const c of p.candidates ?? []) {
         if (c.reject) rejects[c.reject] = (rejects[c.reject] ?? 0) + 1;
         if (c.reject === 'tic-quota' && c.tic) {
@@ -154,10 +156,12 @@ function formulaMetrics(triples, o) {
       const perReply = replyLines.map((ls) => ls.filter(has).length);
       const count = perReply.reduce((s, n) => s + n, 0);
       const max = rate === undefined ? null : gateMax(rate, genLines);
+      // G8 B (no minimum in the post cap any more, post/dates.js): the strict reading, as for the formulas
+      const smax = rate === undefined ? null : strictMax(rate, genLines);
       return {
         count, replies: perReply.filter((n) => n > 0).length,
         genPer100: genLines ? round((100 * count) / genLines, 2) : null, realPer100: rate === undefined ? null : round(100 * rate, 3),
-        max, gate: max === null ? null : count <= max,
+        max, gate: max === null ? null : count <= max, strictMax: smax, strictGate: smax === null ? null : count <= smax,
       };
     };
     const fails = rows.filter((r) => !r.gate).map((r) => r.id);

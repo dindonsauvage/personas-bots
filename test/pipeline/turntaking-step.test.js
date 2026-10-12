@@ -163,6 +163,21 @@ test('a new lexicon (step 06) makes step 10 run again and feeds `topic`', async 
   assert.ok(model.norm.sd[FEATURE_NAMES.indexOf('topic')] !== 1 || model.norm.mean[FEATURE_NAMES.indexOf('topic')] !== 0, 'topic is no longer constant');
 });
 
+test('G8 B: step 15 adding formula tics, dates and the casing table to a lexicon does not make step 10 stale (terms only)', async () => {
+  const file = path.join(dataDir, 'stats', 'camille.lexicon.json');
+  const lx = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({
+    ...lx, tics: [{ id: 'x-ouverture', regex: '^\\s*x', ratePerMsg: 0.01, mode: 'reject', kind: 'opener' }],
+    dates: { year: 0.001, clock: 0.01 }, casing: { start: 0.3, seq: { '1/1': 0.9, '0/1': 0.1 } },
+  }));
+  const res = await main(args, { sink, steps });
+  assert.deepEqual(res.ran, [], 'nothing to run: the terms did not change');
+  // a change of the terms still does
+  fs.writeFileSync(file, JSON.stringify({ ...lx, terms: [...lx.terms, { t: 'grave', z: 2 }] }));
+  const again = await main(args, { sink, steps });
+  assert.deepEqual(again.ran, ['10']);
+});
+
 test('logs carry counts and ids, never message text', () => {
   const joined = lines.join('\n');
   assert.ok(joined.includes('pipeline:10'));

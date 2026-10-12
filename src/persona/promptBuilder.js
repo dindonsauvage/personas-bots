@@ -48,8 +48,24 @@ const BUCKET_TEXT = Object.freeze({
   XL: 'très long',
 });
 
-/** @param {Bucket} b */
-const bucketText = (b) => BUCKET_TEXT[b] ?? BUCKET_TEXT.S;
+/**
+ * G8 repair 2: the bucket's name before a target length (« court (environ 6 mots) »).
+ * @type {Readonly<Record<Bucket, string>>}
+ */
+const BUCKET_NAME = Object.freeze({ XS: 'très court', S: 'court', M: 'moyen', L: 'long', XL: 'très long' });
+
+/**
+ * The length hint. G8 repair 2 (DEV check n° 2: first answers at 4.8 words under « court (4–8 mots) », 11.5 under
+ * « moyen (9–20 mots) », 18 under « long (21–45 mots) », where the persons' replies of these buckets have 5.8, 12.9 and
+ * 27 words on TRAIN: the model aims at the range's low end): with `words`, a target « environ N mots » (the live cue: the
+ * person's mean in the bucket, styleRates.wordsByBucket; a shot: its real reply's count, so that the shots teach what
+ * the number means); XS keeps its range (1–3 words, written as asked).
+ * @param {Bucket} b @param {number|null} [words]
+ */
+const bucketText = (b, words = null) => {
+  if (b === 'XS' || !Number.isFinite(words) || /** @type {number} */ (words) < 1) return BUCKET_TEXT[b] ?? BUCKET_TEXT.S;
+  return `${BUCKET_NAME[b] ?? BUCKET_NAME.S} (environ ${Math.round(/** @type {number} */ (words))} mots)`;
+};
 
 /**
  * @typedef {object} ReasonOptions
@@ -109,10 +125,10 @@ const FORM_TEXT = Object.freeze({
   gif: 'Réponds par un GIF : [gif: description courte], seul ou avec un petit message.',
 });
 
-/** GIF favourites listed in a GIF cue; emote favourites listed in an emote cue, and in the cue of a drawn emoji (G7). */
+/** GIF favourites listed in a GIF cue; emote favourites listed in an emote cue (an emote alone; G8: no longer in the
+ * cue of an emoji drawn in a reply with words). */
 const GIF_FAVOURITES = 6;
 const EMOTE_FAVOURITES = 6;
-const EMOJI_CUE_FAVOURITES = 4;
 
 /**
  * The person's most used emotes (their repertoire, as idiolect keeps it: p ≥ EMOJI_MIN_P), listed in the live emote
@@ -158,19 +174,21 @@ function gifFavourites(bank, n = GIF_FAVOURITES) {
  * "— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), 2 messages." — or, for an emote alone / a GIF,
  * the form instead of the length. G7 (G6 REPORT P1 item 5): "un seul message" when the plan asks for one (the model
  * built "setup then punchline" replies in several messages under "1 message(s)"); `emoji`: the plan drew an emoji in a
- * reply with words — " Avec un emote." (shots), or with the person's favourites (live).
+ * reply with words — " Avec un emote à la fin." (G8, G7 REPORT §6.3: the G7 cue listed the person's favourite emotes
+ * and the model led with them; the shots' cue says the same as the live one).
  * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
  * @param {import('../post/text').ReplyForm} [form]
- * @param {{ emoji?: boolean, emotes?: readonly string[], focus?: { who: string, text: string }|null }} [o]  `focus`: the
- *   message answered, quoted after the reason (live cue only, focusText)
+ * @param {{ emoji?: boolean, focus?: { who: string, text: string }|null, words?: number|null }} [o]  `focus`: the message
+ *   answered, quoted after the reason (live cue only, focusText); `words` (G8 repair 2): the target length (bucketText)
  */
 function cueLine(firstName, reason, bucket, parts, form = 'text', o = {}) {
-  const how = form === 'text' ? `Longueur : ${bucketText(bucket)}, ${partsText(parts)}.` : FORM_TEXT[form];
-  const emoji = o.emoji && form !== 'emote'
-    ? (o.emotes?.length ? ` Avec un de tes emotes (${o.emotes.join(' · ')}).` : ' Avec un emote.')
-    : '';
+  const how = form === 'text' ? `Longueur : ${bucketText(bucket, o.words ?? null)}, ${partsText(parts)}.` : FORM_TEXT[form];
+  const emoji = o.emoji && form !== 'emote' ? EMOJI_CUE : '';
   return `— à toi (${firstName}). ${reason}.${focusText(o.focus, reason)} ${how}${emoji}`;
 }
+
+/** G8: the cue of an emoji drawn in a reply with words: where it goes, no emote named (G7: the model led with them). */
+const EMOJI_CUE = ' Avec un emote à la fin.';
 
 /** "un seul message", "2 messages". @param {number} parts */
 const partsText = (parts) => (parts <= 1 ? 'un seul message' : `${parts} messages`);
@@ -181,7 +199,9 @@ const FOCUS_WORDS = 20;
 /**
  * G7 (G6 REPORT P1 item 7: replies off the thread, mixed topics, the wrong person): the message the reply answers,
  * quoted at the end of the cue with its author — " Son message : « … »." when the reason already names the author,
- * else " Dernier message, de Alex : « … »." ('' without words to quote).
+ * else " Dernier message, de Alex : « … »." ('' without words to quote). G8 (G7 REPORT §5 / §6.2: with the quote the
+ * echo of the message answered rose, 0.056 → 0.079 on the same cases, against 0.033 real): the quote says « sans
+ * reprendre ses mots » right after it.
  * @param {{ who: string, text: string }|null|undefined} focus
  * @param {string} reason  the cue's reason
  */
@@ -191,7 +211,8 @@ function focusText(focus, reason) {
   if (!words.some((w) => /[\p{L}\p{N}]/u.test(w))) return '';
   const quote = words.length > FOCUS_WORDS ? `${words.slice(0, FOCUS_WORDS).join(' ')}…` : words.join(' ');
   const named = Boolean(focus.who) && reason.includes(focus.who);
-  return named ? ` Son message : « ${quote} ».` : ` Dernier message, de ${focus.who || "quelqu'un"} : « ${quote} ».`;
+  return named ? ` Son message : « ${quote} » (sans reprendre ses mots).`
+    : ` Dernier message, de ${focus.who || "quelqu'un"} : « ${quote} » (sans reprendre ses mots).`;
 }
 
 // ───────────────────────────── system sections ─────────────────────────────
@@ -265,6 +286,8 @@ function pronounForms(pronoun) {
  * @property {import('../types').GifBank|null} [gifs]  the person's GIF bank: its favourites go into a GIF cue
  * @property {{ emoji?: { repertoire: readonly { key: string, p: number }[] } }} [stats]  the person's emotes: their
  *   favourites go into an emote cue
+ * @property {{ wordsByBucket?: Readonly<Record<string, number|null>> }|null} [styleRates]  G8 repair 2: the person's mean
+ *   length per bucket (post/forms.js styleRates), the cue's target
  */
 
 /**
@@ -342,14 +365,17 @@ function systemSections(p) {
   ].join('\n');
 
   // A11.2 (smoke-1 failure modes): concrete answers, no invented quotes, no echo, one-line jokes, no spontaneous
-  // bot/AI meta (the CADRE says how to react when asked), own emotes only
+  // bot/AI meta (the CADRE says how to react when asked), own emotes only. G8 (G7 REPORT §6.1, every judge: built
+  // jokes — a setup then a punchline, puns on the group's themes, comments summing the conversation up): a reaction on
+  // the spot; §6.3: an emote goes at the end
   const I = [
     '# FORMAT',
     `Écris seulement ce que ${n} enverrait là, maintenant. Une ligne = un message Discord. Pas de « ${n} : », pas de guillemets, pas de markdown, pas de narration.`,
     'Ou une seule ligne parmi : [rien] · [réaction :emoji:] · [gif: description courte].',
     'Respecte l\'indication de longueur. @Prénom seulement pour la personne à qui tu réponds, et rarement.',
     'Une question ? Réponds d\'abord concrètement (un fait, un avis, un détail). Pas de réplique inventée « X : … », ne reprends pas les mots du dernier message, une vanne tient en une ligne.',
-    'Ne parle jamais de toi-même du fait d\'être un bot ou une IA. Seulement tes propres emotes.',
+    'Réagis à chaud, comme dans un vrai chat : pas de vanne préparée (une mise en place puis une chute, même sur deux messages), pas de jeu de mots, pas de résumé de ce qui vient d\'être dit.',
+    'Ne parle jamais de toi-même du fait d\'être un bot ou une IA. Seulement tes propres emotes, à la fin du message, jamais au début.',
   ].join('\n');
 
   return [
@@ -382,7 +408,21 @@ function memorySection(memory, twinId, people) {
 /** @type {Map<string, Intl.DateTimeFormat>} */
 const MONTH_FORMATS = new Map();
 
-/** "mars 2024" @param {number} ts @param {string} tz */
+/**
+ * G8 B (G7 FIX7A §4, G7 REPORT §5: 5 of the 6 years the bots wrote were invented): a shot's age, relative — no month
+ * nor year in the prompt (the header of every shot gave the model a year to reuse).
+ * @param {number} ts @param {number} now
+ */
+function relativeAge(ts, now) {
+  const days = (now - ts) / 86_400_000;
+  if (!Number.isFinite(days) || days < 45) return 'récemment';
+  if (days < 183) return 'il y a quelques mois';
+  if (days < 548) return 'il y a un an environ';
+  if (days < 1461) return 'il y a quelques années';
+  return 'il y a longtemps';
+}
+
+/** "mars 2024" (kept for tools; the prompt uses relativeAge) @param {number} ts @param {string} tz */
 function monthYear(ts, tz) {
   let f = MONTH_FORMATS.get(tz);
   if (!f) {
@@ -414,20 +454,25 @@ const oneMessageLine = (part) => part.replace(/\s*\n+\s*/g, ' ').trim();
 /**
  * One shot as a (user, assistant) pair. The cue is computed from the REAL reply (its bucket and parts), so the
  * model learns to obey the length hint (§10.3).
+ * G8 B: the header gives the shot's relative age (relativeAge, from `now`; none without it), never its month and year.
  * @param {RetrievedShot} shot
- * @param {{ firstName: string, people: People, tz: string }} o
+ * @param {{ firstName: string, people: People, tz: string, now?: number }} o
  * @returns {[ChatMessage, ChatMessage]}
  */
-function shotMessages(shot, { firstName, people, tz }) {
+function shotMessages(shot, { firstName, people, now }) {
   const target = shot.target.map(oneMessageLine).filter(Boolean);
-  const bucket = bucketOf(target.reduce((s, l) => s + countWords(l), 0));
+  const words = target.reduce((s, l) => s + countWords(l), 0);
+  const bucket = bucketOf(words);
   const parts = Math.max(1, Math.min(4, target.length));
   const where = shot.channelName ? `#${shot.channelName}, ` : '';
   const reason = reasonText(shot.ctxType, { who: interlocutorLabel(shot.interlocutor, people) });
   const form = formOfLines(target);
   // G7: the cue says what the real reply had (an emoji in a reply with words), as the live cue says what the plan drew
   const emoji = form === 'text' && target.some((l) => emojiTokens(l).length > 0);
-  const user = [`[exemple réel — ${where}${monthYear(shot.ts, tz)}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, form, { emoji })]
+  const age = Number.isFinite(now) ? relativeAge(shot.ts, /** @type {number} */ (now)) : '';
+  const head = `${where}${age}`.replace(/,\s*$/, '');
+  // G8 repair 2: the real reply's own length in the cue (« environ N mots »), as the live cue gives the plan's target
+  const user = [`[exemple réel${head ? ` — ${head}` : ''}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, form, { emoji, words })]
     .filter(Boolean).join('\n');
   return [{ role: 'user', content: user }, { role: 'assistant', content: target.join('\n') }];
 }
@@ -542,10 +587,12 @@ function buildMessages(input) {
   const form = formOfPlan(plan);
   const favourites = form === 'gif' ? gifFavourites(persona.gifs).map((d) => `[gif: ${d}]`)
     : form === 'emote' ? emoteFavourites(persona.stats) : [];
-  // G7: an emoji drawn in a reply with words names the person's favourite emotes (the post pipeline adds one otherwise)
+  // G7: an emoji drawn in a reply with words; G8: the cue says where it goes and names no emote (the model led with the
+  // favourites; idiolect keeps only the person's own, the post pipeline adds one when none is left)
   const emoji = form !== 'emote' && plan.emoji === true;
   const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts, form, {
-    emoji, emotes: emoji ? emoteFavourites(persona.stats, EMOJI_CUE_FAVOURITES) : [], focus: input.focus ?? null,
+    // G8 repair 2: the person's mean length in the plan's bucket (none without the style rates: the range)
+    emoji, focus: input.focus ?? null, words: persona.styleRates?.wordsByBucket?.[plan.bucket] ?? null,
   })
     + (favourites.length ? ` Tes ${form === 'gif' ? 'GIF' : 'emotes'} habituels : ${favourites.join(' · ')}.` : '')
     + (plan.noCommit ? NO_COMMIT_LINE : '')
@@ -587,7 +634,7 @@ function buildMessages(input) {
   // shots: anchors first, then situational by ascending score (best last)
   const shotPairs = input.shots
     .filter((s) => s.target.some((l) => l.trim()))
-    .map((s) => ({ shot: s, pair: shotMessages(s, { firstName: persona.firstName, people, tz }) }));
+    .map((s) => ({ shot: s, pair: shotMessages(s, { firstName: persona.firstName, people, tz, now: input.now }) }));
   const shotTokens = () => shotPairs.reduce((n, p) => n + estimateTokens(p.pair[0].content) + estimateTokens(p.pair[1].content), 0);
   const liveTokens = estimateTokens(live);
   const total = () => estimateTokens(systemText()) + shotTokens() + liveTokens;
@@ -665,6 +712,7 @@ module.exports = {
   recentFoldedOf,
   systemSections,
   monthYear,
+  relativeAge,
   BUCKET_TEXT,
   FORM_TEXT,
   gifFavourites,

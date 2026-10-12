@@ -377,6 +377,31 @@ function assistanteseHits(lines, terms = DEFAULT_ASSISTANTESE) {
   return res.reduce((n, re) => n + [...text.matchAll(re)].length, 0);
 }
 
+/** @type {WeakMap<readonly string[], string[]>} */
+const NE_DROPPED = new WeakMap();
+
+/**
+ * G8 (moved here from post/pipeline.js by the G8 review, so that the person's real rate and the pipeline's quota count
+ * the same phrases): the assistantese terms plus, for each one starting with « n' » (« n'hésite pas »), the form
+ * idiolect leaves once it dropped the « ne » (« hésite pas », never after an apostrophe: « j'hésite pas » is not one) —
+ * as /regex/ terms on the folded text (compileAssistantese).
+ * @param {readonly string[]|undefined} terms
+ * @returns {readonly string[]|undefined}
+ */
+function withNeDropped(terms) {
+  if (!terms) return terms;
+  let out = NE_DROPPED.get(terms);
+  if (!out) {
+    const extra = terms.filter((t) => /^n['’]\s*\p{L}/u.test(t)).map((t) => {
+      const rest = t.replace(/^n['’]\s*/u, '').normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
+      return `/(?<![\\p{L}\\p{N}'’])${rest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/'/g, "['’]")}(?![\\p{L}\\p{N}])/`;
+    });
+    out = [...terms, ...extra];
+    NE_DROPPED.set(terms, out);
+  }
+  return out;
+}
+
 // ───────────────────────────── total ─────────────────────────────
 
 /**
@@ -465,6 +490,7 @@ module.exports = {
   featLL,
   planFit,
   assistanteseHits,
+  withNeDropped,
   cdfFromQuantiles,
   bucketProbsFromQuantiles,
   DEFAULT_ASSISTANTESE,

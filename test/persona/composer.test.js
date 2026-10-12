@@ -111,6 +111,17 @@ test('maxTokensFor: clamp(ceil(1.3 × p99), min, max)', () => {
   assert.deepEqual([...STOP], ['\n\n', '\n—', '\n#']);
 });
 
+test('G8 repair 1 planMaxTokens: room for the plan\'s length limit (2 tokens a word), never below §13.2, never above the max', () => {
+  const { planMaxTokens, TOKENS_PER_WORD } = require('../../src/persona/composer');
+  const gen = { maxTokensMax: 220 };
+  assert.equal(TOKENS_PER_WORD, 2);
+  assert.equal(planMaxTokens(40, 'XS', gen), 40, 'XS: 5 words, the per-message value stays');
+  assert.equal(planMaxTokens(40, 'M', gen), 52, 'M: (20 + 6) × 2');
+  assert.equal(planMaxTokens(40, 'L', gen), 118, 'L: (45 + 14) × 2');
+  assert.equal(planMaxTokens(149, 'L', gen), 149, 'never below the §13.2 value');
+  assert.equal(planMaxTokens(40, 'XL', gen), 220, 'an open bucket: the max');
+});
+
 test('compose: a [rien] majority is silence; a reaction majority is a reaction', async () => {
   const quiet = await scene({ responder: () => ['[rien]', '[rien]', 'ouais'] });
   const r1 = await compose(makeClaim(), composeDeps(quiet));
@@ -130,10 +141,87 @@ test('compose: no survivor → one regeneration, warmer, with the reject cue; th
   const [first, second] = chats(s);
   assert.equal(second.temperature, 0.9);
   assert.ok(first.messages.at(-1)?.content.endsWith('2 messages.'));
-  assert.ok(second.messages.at(-1)?.content.endsWith('2 messages. Avec tes propres mots.'));
+  // G8: a short reaction, not a rewrite (a copy can recur: G8 repair 1 keeps the plan only after laugh / opener rejects);
+  // G8 repair 1: its messages follow the claim's at the short length's rate (here 2 asked, S or XS)
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message|2 messages)\. Réagis plutôt en quelques mots, à chaud, avec tes propres mots\.$/);
   assert.equal(res.meta.calls, 2);
   assert.equal(res.meta.regenerated, true);
   assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['copy', 'copy', 'copy']);
+});
+
+test('G8 repair 1: the regeneration keeps the claim\'s plan after rejections the last call keeps (a laugh), else a short reaction', async () => {
+  // a laugh inside a sentence the plan did not draw: rejected at the first call, kept on the last one — the plan stays
+  const laughing = 'je trouve ça mdr complètement nul franchement';
+  const s = await scene({ script: [[laughing, laughing, laughing], ['grave', 'ouais', 'jsp']] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['laugh', 'laugh', 'laugh']);
+  const [, second] = chats(s);
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : court \(environ \d+ mots\), 2 messages\. Réagis plutôt à chaud, sans rire ni « mdr »\.$/);
+  // too long for the plan: a short reaction
+  const long = 'je pense vraiment que ce truc est complètement nul et que personne ne devrait jamais y jouer ni en parler sérieusement entre nous';
+  const s2 = await scene({ script: [[long, long, long], ['grave', 'ouais', 'jsp']] });
+  const res2 = await compose(makeClaim(), composeDeps(s2));
+  assert.equal(res2.kind, 'speak');
+  assert.deepEqual(res2.meta.post[0].candidates.map((c) => c.reject), ['long', 'long', 'long']);
+  const [, second2] = chats(s2);
+  assert.match(String(second2.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message|2 messages)\. Réagis plutôt en quelques mots, à chaud\.$/);
+});
+
+test('G8 repair 1 hintedFormulas: the regeneration names the opener formulas first, up to REGEN_HINT_FORMULAS labels', () => {
+  const { hintedFormulas, formulaHint, HINT_FORMULAS, REGEN_HINT_FORMULAS } = require('../../src/persona/composer');
+  /** @param {number} i @param {string} kind @returns {any} */
+  const f = (i, kind) => ({ id: `f${i}`, regex: `x${i}`, ratePerMsg: 0.01, mode: 'reject', kind, label: `« f${i} »` });
+  const atQuota = [...Array.from({ length: 10 }, (_, i) => f(i, 'word')), f(10, 'opener'), f(11, 'opener')];
+  const first = hintedFormulas(atQuota).map((t) => t.id);
+  assert.equal(first.length, HINT_FORMULAS);
+  assert.ok(!first.includes('f10') && !first.includes('f11'), 'first call: the lexicon order');
+  const regen = hintedFormulas(atQuota, null, null, { regen: true }).map((t) => t.id);
+  assert.deepEqual(regen.slice(0, 2), ['f10', 'f11']);
+  assert.equal(regen.length, REGEN_HINT_FORMULAS);
+  // the pressure still comes first
+  const pressure = new Map([['f3', 2]]);
+  assert.equal(hintedFormulas(atQuota, pressure, null, { regen: true })[0].id, 'f3');
+  assert.match(formulaHint(atQuota, null, new Set(['f10']), { regen: true }), /^ Cette fois, évite : « f11 », « f0 »/);
+});
+
+test('G8 repair 1 regenSeed: the regeneration samples with its own seed (sim/eval); live sends none', async () => {
+  const { regenSeed } = require('../../src/persona/composer');
+  assert.equal(regenSeed(undefined, 1), undefined);
+  assert.equal(regenSeed(42, 0), 42);
+  assert.notEqual(regenSeed(42, 1), 42);
+  assert.ok(/** @type {number} */ (regenSeed(2_147_483_646, 1)) < 2_147_483_647);
+  const copy = 'j ai arrêté pour ma santé mentale\nj ai arrêté pour ma santé mentale';
+  const s = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
+  await compose(makeClaim(), composeDeps(s, { seed: 42 }));
+  const [first, second] = chats(s);
+  assert.equal(first.seed, 42);
+  assert.equal(second.seed, regenSeed(42, 1));
+  const live = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
+  await compose(makeClaim(), composeDeps(live));
+  assert.deepEqual(chats(live).map((r) => r.seed), [undefined, undefined]);
+});
+
+test('G8 repair 1 regenKeepsPlan: only when every rejection is one the last call keeps', () => {
+  const { regenKeepsPlan } = require('../../src/post/pipeline');
+  assert.equal(regenKeepsPlan([{ reject: 'laugh' }, { reject: 'opener-div' }]), true);
+  assert.equal(regenKeepsPlan([{ reject: 'laugh' }, { reject: 'echo' }]), false);
+  assert.equal(regenKeepsPlan([{ reject: 'tic-quota' }]), false);
+  assert.equal(regenKeepsPlan([{ reject: null }]), false, 'a moderation block: short');
+  assert.equal(regenKeepsPlan([]), false);
+  // config generation.regenPlan = 'keep': the claim's plan unless the reply was too long
+  assert.equal(regenKeepsPlan([{ reject: 'tic-quota' }, { reject: 'echo' }], 'keep'), true);
+  assert.equal(regenKeepsPlan([{ reject: 'echo' }, { reject: 'long' }], 'keep'), false);
+  assert.equal(regenKeepsPlan([{ reject: null }], 'keep'), false, 'a moderation block: short');
+});
+
+test('G8 repair 1: generation.regenPlan = keep keeps the claim\'s plan after a recurring rejection (config)', async () => {
+  const copy = 'j ai arrêté pour ma santé mentale\nj ai arrêté pour ma santé mentale';
+  const s = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
+  const config = { ...s.config, generation: { ...s.config.generation, regenPlan: /** @type {const} */ ('keep') } };
+  await compose(makeClaim(), { ...composeDeps(s), config });
+  const [, second] = chats(s);
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : court \(environ \d+ mots\), 2 messages\. Réagis plutôt à chaud, avec tes propres mots\.$/);
+  assert.equal(s.config.generation.regenPlan, 'short', 'the default');
 });
 
 test('compose: a second failure is silence (regeneration only once)', async () => {
@@ -294,7 +382,7 @@ test('compose: the cue names the CURRENT anchor author after a Director re-ancho
   await compose(makeClaim({ anchorId: '700000000000000003', plan }), composeDeps(s));
   const cue = (chats(s)[0].messages.at(-1)?.content ?? '').split('\n').at(-1);
   // G7: the message answered is quoted after the reason (who says what, last)
-  assert.equal(cue, "— à toi (Camille). Sam te parle. Son message : « pas encore c'est trop dur ». Longueur : court (4–8 mots), 2 messages.");
+  assert.equal(cue, "— à toi (Camille). Sam te parle. Son message : « pas encore c'est trop dur » (sans reprendre ses mots). Longueur : court (environ 6 mots), 2 messages.");
   // not re-anchored: the planned text is unchanged
   assert.equal(liveReason(makeClaim(), s.transcript.get('700000000000000005') ?? null, s.persona, s.people, NOW), 'Alex te pose une question');
   // the twin herself
@@ -324,6 +412,55 @@ test('A8.4: maxPersonaCalls bounds the persona calls (no regeneration with one l
   const two = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
   const r2 = await compose(makeClaim(), composeDeps(two, { maxPersonaCalls: 2 }));
   assert.deepEqual([r2.kind, r2.meta.calls], ['speak', 2]);
+});
+
+test('G8 repair 2: no survivor at the last call → the first answer judged again by the last call\'s rules (no further call)', async () => {
+  // a laugh the plan did not draw, inside a sentence: rejected at the first call; the regeneration's answer fails too (a
+  // copy) — the first answer then passes the last call's rule (the laugh kept) and is sent
+  const laughing = 'je trouve ça mdr complètement nul franchement';
+  const copy = 'j ai arrêté pour ma santé mentale\nj ai arrêté pour ma santé mentale';
+  const s = await scene({ script: [[laughing, laughing, laughing], [copy, copy, copy]] });
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.equal(res.kind, 'speak');
+  assert.equal(res.meta.calls, 2);
+  assert.equal(res.meta.fallbackFirst, true);
+  assert.equal(res.meta.post.length, 3);
+  assert.equal(res.meta.post[2].fallback, true);
+  assert.ok(res.meta.post[2].candidates[0].flags.includes('laugh-kept'));
+  assert.equal(chats(s).length, 2);
+  // only one call left (A8.4): that call is the last one — its answer is judged by the last call's rules at once
+  const one = await scene({ script: [[laughing, laughing, laughing], ['grave', 'ouais', 'jsp']] });
+  const r1 = await compose(makeClaim(), composeDeps(one, { maxPersonaCalls: 1 }));
+  assert.deepEqual([r1.kind, r1.meta.calls, r1.meta.fallbackFirst], ['speak', 1, true]);
+  // a first answer the last call's rules refuse too: silence, as before
+  const both = await scene({ script: [[copy, copy, copy], [copy, copy, copy]] });
+  const r2 = await compose(makeClaim(), composeDeps(both));
+  assert.deepEqual([r2.kind, r2.kind === 'silence' && r2.reason, r2.meta.post.length, r2.meta.fallbackFirst], ['silence', 'no-survivor', 3, undefined]);
+});
+
+test('G8 repair 2: compose balances the plan\'s length over the persona\'s earlier replies (meta.forms.bucket; an opener keeps its plan)', async () => {
+  const BUCKET_INDEX = { XS: 0, S: 1, M: 2, L: 3, XL: 4 };
+  const meanIndex = async (/** @type {string[]} */ own) => {
+    let sum = 0;
+    let moved = 0;
+    for (let i = 0; i < 12; i++) {
+      const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+      const res = await compose(makeClaim({ id: `lb${i}`, plan: makePlan({ bucket: 'S', parts: 1 }) }), composeDeps(s, { ownOutputs: own, ownReplyParts: own.map(() => 1) }));
+      sum += BUCKET_INDEX[/** @type {keyof typeof BUCKET_INDEX} */ (res.meta.forms?.bucket ?? 'S')];
+      if (res.meta.forms?.balanced.includes('length')) moved++;
+    }
+    return { mean: sum / 12, moved };
+  };
+  const long = Array.from({ length: 12 }, (_, i) => `${Array.from({ length: 30 }, (__, k) => `mot${k}`).join(' ')} ${i}`);
+  const short = Array.from({ length: 12 }, (_, i) => `ok ${i}`);
+  const afterLong = await meanIndex(long);
+  const afterShort = await meanIndex(short);
+  assert.ok(afterLong.mean < afterShort.mean, `${afterLong.mean} < ${afterShort.mean}`);
+  assert.ok(afterLong.moved + afterShort.moved > 0);
+  // an opener keeps the Director's plan
+  const s = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
+  const op = await compose(makeClaim({ id: 'op', kind: 'initiative', cond: 'cold', anchorId: null, plan: makePlan({ ctxType: 'opener', bucket: 'S' }) }), composeDeps(s, { ownOutputs: long }));
+  assert.equal(op.meta.forms?.bucket, 'S');
 });
 
 test('A8.5: threshold_P comes from stats.scoreThreshold (absent: the best non-rejected candidate)', async () => {
@@ -507,12 +644,88 @@ test('G7 repair 1: compose balances the plan\'s laugh over the persona\'s earlie
   const ownOutputs = ['ouais mdr', 'non mdr', 'carrément mdr', 'jsp mdr', 'bof mdr', 'peut-être mdr'];
   const claim = makeClaim({ plan: makePlan({ laugh: true, parts: 1 }) });
   const res = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs });
-  assert.deepEqual(res.meta.forms, { laugh: false, emoji: null, balanced: ['laugh'] });
+  // (G8 B: the multi-message draw is balanced too: these one-message replies may move it; G8 repair 2: the length too)
+  const { parts: _p, bucket: _b, ...metaForms } = /** @type {any} */ (res.meta.forms);
+  assert.deepEqual({ ...metaForms, balanced: metaForms.balanced.filter((/** @type {string} */ k) => k !== 'multi' && k !== 'length') }, { laugh: false, emoji: null, balanced: ['laugh'] });
   assert.deepEqual(res.kind === 'speak' && res.parts.map((p) => p.text), ['grave'], 'the laugh the balance took back is cut');
   // off (eval --oracle-plan): the plan's draw holds
   const kept = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs, formBalance: false });
-  assert.deepEqual(kept.meta.forms, { laugh: true, emoji: null, balanced: [] });
+  assert.deepEqual(kept.meta.forms, { laugh: true, emoji: null, parts: 1, bucket: 'S', balanced: [] });
   // no earlier reply: the planner's draw is kept as is
   const fresh = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs: [] });
-  assert.deepEqual(fresh.meta.forms?.balanced, []);
+  assert.deepEqual(fresh.meta.forms?.balanced.filter((k) => k !== 'multi' && k !== 'length'), []);
+});
+
+// ───────────────────────────── G8 ─────────────────────────────
+
+test('G8 shortReactionPlan: XS or S at the person\'s XS : S share of the ctxType, never longer than the claim, one message', () => {
+  const { shortReactionPlan } = require('../../src/persona/composer');
+  const stats = /** @type {any} */ ({ length: { byCtx: { statement: [0.3, 0.1, 0.4, 0.1, 0.1] }, medianCharsByBucket: { XS: 7, S: 25, M: 60 } } });
+  const p = makePlan({ ctxType: 'statement', bucket: 'M', parts: 2, laugh: true });
+  assert.deepEqual(shortReactionPlan(p, stats, 0.5), { ...p, bucket: 'XS', parts: 1, estChars: 7 }, 'u < 0.3 / 0.4: XS');
+  assert.deepEqual(shortReactionPlan(p, stats, 0.9), { ...p, bucket: 'S', parts: 1, estChars: 25 });
+  assert.equal(shortReactionPlan({ ...p, bucket: 'XS' }, stats, 0.9).bucket, 'XS', 'never longer than the claim');
+  // an unknown ctxType row: the statement one; no row at all: S
+  assert.equal(shortReactionPlan({ ...p, ctxType: 'banter' }, stats, 0.5).bucket, 'XS');
+  assert.equal(shortReactionPlan(p, /** @type {any} */ ({ length: { byCtx: {} } }), 0.1).bucket, 'S');
+  // G8 repair 1: the messages follow the claim's at the short length's rate — P(≥ 2 | S) ÷ P(≥ 2 | M) = 0.3 / 0.6
+  const withParts = { ...stats, partsByBucket: { XS: [0.9, 0.1, 0, 0], S: [0.7, 0.3, 0, 0], M: [0.4, 0.4, 0.2, 0] } };
+  assert.equal(shortReactionPlan(p, withParts, 0.9, 0.49).parts, 2);
+  assert.equal(shortReactionPlan(p, withParts, 0.9, 0.51).parts, 1);
+  assert.equal(shortReactionPlan(p, withParts, 0.5, 0.15).parts, 2, 'XS: 0.1 / 0.6');
+  assert.equal(shortReactionPlan(p, withParts, 0.5, 0.2).parts, 1);
+  assert.equal(shortReactionPlan({ ...p, parts: 1 }, withParts, 0.9, 0).parts, 1, 'one message stays one');
+  assert.equal(shortReactionPlan({ ...p, bucket: 'S', parts: 3 }, withParts, 0.9, 0.99).parts, 2, 'same bucket: kept (2 at most)');
+  assert.equal(shortReactionPlan(p, withParts, 0.9).parts, 1, 'no draw given: one message');
+});
+
+test('G8 compose: the sent reply\'s echo share goes into the persona\'s echo ledger; a silence adds nothing', async () => {
+  const s = await scene({ capabilities: { n: false }, responder: () => ['grave le mode taiko est trop dur'] });
+  const before = { ...s.persona.echoLedger };
+  const res = await compose(makeClaim(), composeDeps(s));
+  assert.equal(res.kind, 'speak');
+  const won = res.meta.post.at(-1)?.candidates.find((c) => c.index === res.meta.post.at(-1)?.winner);
+  assert.equal(typeof won?.echo, 'number');
+  assert.equal(s.persona.echoLedger.n, before.n + 1);
+  assert.ok(Math.abs(s.persona.echoLedger.sum - (before.sum + /** @type {number} */ (won?.echo))) < 1e-12);
+  const quiet = await scene({ capabilities: { n: false }, responder: () => ['[rien]'] });
+  const mid = { ...quiet.persona.echoLedger };
+  const r2 = await compose(makeClaim({ id: 'c-quiet' }), composeDeps(quiet));
+  assert.equal(r2.kind, 'silence');
+  assert.deepEqual(quiet.persona.echoLedger, mid);
+});
+
+// ───────────────────────────── G8 B ─────────────────────────────
+
+test('G8 B gatherContext: the person answered by first name (a {NAME} tic) and the casing flags of the persona\'s session', async () => {
+  const s = await scene();
+  const deps = { ...composeDeps(s), config: s.config, channel: { id: 'c', name: 'x', kind: null } };
+  const claim = makeClaim();
+  const ctx = gatherContext(claim, deps, NOW);
+  const anchor = claim.anchorId ? s.transcript.get(claim.anchorId) : null;
+  const focus = anchor ?? s.transcript.turns().filter((t) => !(t.author.kind === 'persona' && t.author.personaId === s.persona.id)).at(-1);
+  const pid = focus?.author.personId ?? null;
+  assert.equal(ctx.addressee, pid && pid !== s.persona.personId ? s.people.displayName(pid) : null);
+  assert.ok(Array.isArray(ctx.casingHistory) && ctx.casingHistory.length <= 3);
+  const { sessionCasing } = require('../../src/post/forms');
+  const own = s.transcript.turns().filter((t) => t.author.kind === 'persona' && t.author.personaId === s.persona.id && !t.deleted);
+  assert.deepEqual(ctx.casingHistory, sessionCasing(own.map((t) => ({ text: t.text, ts: t.ts })), NOW));
+  // an opener answers nobody
+  assert.equal(gatherContext(makeClaim({ kind: 'initiative', anchorId: null }), deps, NOW).addressee, null);
+});
+
+test('G8 B compose: the multi-message draw is balanced for replies, never for an opener (the Director\'s plan)', async () => {
+  const s = await scene({ responder: () => ['ouais'] });
+  const persona = Object.create(s.persona);
+  persona.realRates = { ...s.persona.realRates, multi: 0.9 };
+  const ownOutputs = Array.from({ length: 30 }, (_, i) => `réponse ${i}`);
+  const ownReplyParts = Array.from({ length: 30 }, () => 1);
+  let moved = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = await compose(makeClaim({ id: `m${i}`, plan: makePlan({ parts: 1 }) }), { ...composeDeps({ ...s, persona }), ownOutputs, ownReplyParts });
+    if (r.meta.forms?.balanced.includes('multi')) moved++;
+  }
+  assert.ok(moved > 0, 'replies far below a 0.9 share: some 1-message plans move to 2');
+  const opener = await compose(makeClaim({ kind: 'initiative', anchorId: null, plan: makePlan({ parts: 1, ctxType: 'opener' }) }), { ...composeDeps({ ...s, persona }), ownOutputs, ownReplyParts });
+  assert.ok(!opener.meta.forms?.balanced.includes('multi'));
 });

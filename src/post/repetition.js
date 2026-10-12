@@ -15,6 +15,18 @@
  *   `reject` formula rejects the candidate (`tic-quota`: cutting a formula out of its sentence breaks it); a `remove`
  *   one is removed when pure, else rejects too. `formulasAtQuota` tells the composer which ones one more use would
  *   break (prompt hint, shots).
+ * - G8 (G7 REPORT §6.5 / §4b): an opener formula over quota that leaves cleanly is cut instead of rejecting the
+ *   candidate (`openerCuts`; the pipeline's flag `opener:<id>`): an interjection or discourse word ("bah", "et",
+ *   "mais"…) before at least two more words, a word followed by a comma, a name (or mention) before a first / second
+ *   person word ("Prénom t'as…", never "Prénom qui…"), a stressed pronoun before its subject ("moi je…"); the next word
+ *   takes the cut word's case. Any other opener ("t'as", "c'est"…: the sentence would lose its subject) still rejects.
+ * - G8 repair 1 (DEV check n° 1): a formula's first use comes as soon as the A12.2 gate's strict reading allows one
+ *   (floor(2 × rate × n) ≥ 1, formulaAllowance), the quotas count the outputs without GIF slots (quotaLines, as the
+ *   gate), and on the claim's last call an interjection opener is cut before a single word too.
+ * - G8 repair 2 (DEV check n° 2: formulas were the first cause of regenerations): a candidate over a formula quota loses
+ *   the MESSAGES holding the formula when the reply left stands on its own (dropFormulaLines, dangling.js standsAlone)
+ *   and passes the step untouched, instead of being rejected (`formulaLineCuts`); a mined tic removed at a line's edge is
+ *   reported (`ticCut`).
  * `rep` (max Jaccard) feeds the score. A candidate of ≤ 2 words is not judged by the two rules above ("mdr" or
  * "jsp" twice in a row is how people write), but it has no exemption either (AMENDMENTS A11.1, the smoke-1 eval: the
  * same two-word formula in 9 replies out of 30, an emote alone in half of them): over the last 40 outputs + the
@@ -25,6 +37,7 @@
 /** @typedef {import('../types').Lexicon} Lexicon */
 
 const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, isEmoteOnly, tidy, emojiTokenRe } = require('./text');
+const { standsAlone } = require('./dangling');
 
 const DUP_WINDOW = 50;
 const OWN_WINDOW = 30;
@@ -46,14 +59,34 @@ const ECHO_LINE_WORDS = 3;
 const FORMULA_WINDOW = 500;
 
 /**
+ * G8 repair 1: the canary gate's strict reading (AMENDMENTS A12.2: a formula's count ≤ floor(2 × rate × lines), eval/
+ * formulas.js strictMax). A formula's FIRST use is allowed as soon as that reading allows one.
+ */
+const FIRST_USE_RATIO = 2;
+
+/**
  * Uses of a formula allowed over `n` outputs (the window plus the candidate's lines): floor(1.5 × rate × n), no
- * minimum (a rate of 0.3 % allows the first use after 223 outputs).
+ * minimum (a rate of 0.3 % allowed the first use after 223 outputs).
+ * G8 repair 1 (DEV check n° 1: tic ratio 0.551, formulas at 0.06 × their real rate — the quota kept every formula out
+ * of a run's first 13 to 50 lines, where the A12.2 gate allows one use as soon as 2 × rate × lines ≥ 1): the first
+ * use comes when floor(2 × rate × n) ≥ 1 (FIRST_USE_RATIO), the long-run bound stays 1.5 × — a run of L lines still
+ * holds count ≤ floor(2 × rate × L) by construction (the allowance only grows with n). A rate of 0.3 % allows its first
+ * use after 167 outputs.
  * @param {number} rate  real rate per message
  * @param {number} n
  */
 function formulaAllowance(rate, n) {
-  return Math.floor(TIC_RATIO_MAX * (Number.isFinite(rate) ? Math.max(0, rate) : 0) * n + 1e-9);
+  const r = Number.isFinite(rate) ? Math.max(0, rate) : 0;
+  const base = Math.floor(TIC_RATIO_MAX * r * n + 1e-9);
+  return Math.max(base, Math.min(1, Math.floor(FIRST_USE_RATIO * r * n + 1e-9)));
 }
+
+/**
+ * G8 repair 1: the outputs a quota counts over — GIF slots and bare links left out, as the eval gate counts the
+ * generated lines (eval/formulas.js genLines: GIF slots skipped), so that a GIF never makes room for a formula.
+ * @param {readonly string[]} own  untagged own outputs
+ */
+const quotaLines = (own) => own.filter((o) => !isGifSlot(o) && !/^\s*https?:\/\/\S+\s*$/.test(o));
 
 /**
  * The formula tics (`mode` set) one more use of which would run over their quota now, in lexicon order (the composer
@@ -65,7 +98,7 @@ function formulaAllowance(rate, n) {
 function formulasAtQuota(ownOutputs, lexicon) {
   const formulas = (lexicon?.tics ?? []).filter((t) => t.mode);
   if (!formulas.length) return [];
-  const win = ownOutputs.slice(-FORMULA_WINDOW).map(untag);
+  const win = quotaLines(ownOutputs.slice(-FORMULA_WINDOW).map(untag));
   return formulas.filter((t) => {
     const re = compileTic(t.regex);
     return re !== null && win.filter((o) => testRe(re, o)).length + 1 > formulaAllowance(t.ratePerMsg, win.length + 1);
@@ -88,6 +121,16 @@ function formulasAtQuota(ownOutputs, lexicon) {
  *   rate of the multi-message quota (forms.multiAllowed)
  * @property {{ alone: number, start: number, end: number }} [laughAt]  G7: where the person's laughs sit (a message
  *   of its own, the start or the end of a line): where post/forms.js adds the laugh the plan drew
+ * @property {{ alone: number, start: number, end: number, inside: number }} [emojiAt]  G8: where the person's emojis sit
+ *   in a reply with words: where post/forms.js puts an emoji (never in front of a line's words)
+ * @property {number} [assistantese]  G8: the share of the person's replies holding a phrase of the assistantese lexicon
+ *   (the pipeline's assistant-tone quota)
+ * @property {number|null} [gifRepeat]  G8 B: the share of the person's GIFs that repeat one of their previous replies'
+ *   (post/gifs.js gifRepeatRate): a GIF is sent again within that rate only
+ * @property {Readonly<Record<string, number>>|null} [openerTop3]  G8 B: the person's mean share of their 3 most frequent
+ *   first words in windows of N messages (post/tics.js openerTop3): the opener diversity rule
+ * @property {readonly import('./tics').InsertTic[]} [insertTics]  G8 B: the tics the pipeline may add, with where the person
+ *   puts them (post/tics.js insertableTics)
  */
 
 /** Pseudo-replies at the overall rate added to each ctxType cell of RealRates.byCtx. */
@@ -111,6 +154,11 @@ const RATE_HALF_LIFE_MS = 540 * 86_400_000;
  * @property {string[]} [twinTexts]  the twin's recent messages, oldest first
  * @property {Lexicon|null} [lexicon]
  * @property {RealRates|null} [realRates]  absent → rate 0: no repeat of a short reply / emote alone within the window
+ * @property {ReadonlySet<string>|null} [names]  G8: folded first names of the window (post/dangling.js namesOf): an
+ *   opener formula that is one of them may be cut before a first / second person word
+ * @property {boolean} [lastCall]  G8 repair 1: the claim's last persona call — an interjection opener over quota is cut
+ *   before a single word too (DISCOURSE_MIN_REST otherwise): a regeneration that opens on one is no silence
+ * @property {boolean} [noLineDrop]  G8 repair 2: no formula line drop (dropFormulaLines; the second pass after one)
  */
 
 /**
@@ -204,6 +252,9 @@ const untag = (s) => s.replace(/<a?:([A-Za-z0-9_]{2,32}):\d+>/g, ':$1:').replace
  * @property {string} [reject]  'repeat' | 'echo' | 'tic-only' | 'tic-quota'
  * @property {string} [ticId]  with 'tic-quota': the formula over quota (an id of the data, never text)
  * @property {string[]} [ticIds]  with 'tic-quota': every formula over quota the candidate holds, `ticId` first (G7 repair 1)
+ * @property {string[]} [openerCuts]  G8: the opener formulas over quota cut from the start of a line (data ids)
+ * @property {string[]} [formulaLineCuts]  G8 repair 2: the formulas over quota whose messages were dropped (data ids)
+ * @property {boolean} [ticCut]  G8 repair 2: a mined tic over its window quota was removed from a line's edge
  * @property {number} ticOver
  * @property {number} rep
  * @property {string[]} lines  the lines after pure-tic removal
@@ -258,9 +309,31 @@ function repetitionCheck(lines, ctx) {
   }
 
   let ticOver = 0;
+  let ticCut = false;
   let out = lines;
   const window = own.slice(-TIC_WINDOW);
-  const history = own.slice(-FORMULA_WINDOW);
+  const history = quotaLines(own.slice(-FORMULA_WINDOW));
+  // G8: an opener formula over quota that leaves cleanly is cut first (until none is left: a cut may reveal another)
+  /** @type {string[]} */
+  const openerCuts = [];
+  for (let pass = 0; pass < 3; pass++) {
+    let cut = false;
+    for (const tic of ctx.lexicon?.tics ?? []) {
+      if (tic.kind !== 'opener' || tic.mode !== 'reject') continue;
+      const re = compileTic(tic.regex);
+      const texts = out.filter((l) => !isGifSlot(l));
+      if (!re || !texts.some((l) => testRe(re, l))) continue;
+      const hits = texts.filter((l) => testRe(re, l)).length;
+      const used = history.filter((o) => testRe(re, o)).length;
+      if (used + hits <= formulaAllowance(tic.ratePerMsg, history.length + texts.length)) continue;
+      const stripped = stripOpener(out, re, ctx.names ?? null, { minRest: ctx.lastCall ? 1 : DISCOURSE_MIN_REST });
+      if (!stripped) continue;
+      out = stripped;
+      openerCuts.push(tic.id);
+      cut = true;
+    }
+    if (!cut) break;
+  }
   /** G7 repair 1: every formula over quota the candidate holds (the regeneration cue names them all). @type {string[]} */
   const overQuota = [];
   for (const tic of ctx.lexicon?.tics ?? []) {
@@ -275,6 +348,7 @@ function repetitionCheck(lines, ctx) {
       const removed = tic.mode === 'remove' ? removePureTic(out, re) : null;
       if (removed) {
         out = removed;
+        ticCut = true;
         continue;
       }
       // rejected; the scan goes on only to name the other formulas over quota (final repair run: "T'as peur…" was
@@ -289,13 +363,162 @@ function repetitionCheck(lines, ctx) {
     const allowed = Math.max(1, TIC_RATIO_MAX * tic.ratePerMsg * (window.length + 1));
     if (inWindow + 1 <= allowed) continue;
     const removed = removePureTic(out, re);
-    if (removed) out = removed;
-    else ticOver++;
+    if (removed) {
+      out = removed;
+      ticCut = true;
+    } else ticOver++;
   }
-  if (overQuota.length) return { reject: 'tic-quota', ticId: overQuota[0], ticIds: overQuota, ticOver: ticOver + 1, rep, lines: out };
+  const cuts = { ...(openerCuts.length ? { openerCuts } : {}), ...(ticCut ? { ticCut } : {}) };
+  if (overQuota.length) {
+    // G8 repair 2 (DEV check n° 2: 10 first calls rejected for a formula, a third of the regenerations): the messages
+    // holding a formula over quota go when the reply left stands on its own (dangling.js standsAlone: ≥ 2 words, no
+    // message continuing a dropped one) and passes the step again untouched by another formula
+    const dropped = ctx.noLineDrop ? null : dropFormulaLines(out, overQuota, ctx);
+    if (dropped) {
+      const again = repetitionCheck(dropped, { ...ctx, noLineDrop: true });
+      if (!again.reject) {
+        const opener = [...openerCuts, ...(again.openerCuts ?? [])];
+        return {
+          ...again, formulaLineCuts: overQuota, ...(opener.length ? { openerCuts: opener } : {}), ...(ticCut || again.ticCut ? { ticCut: true } : {}),
+        };
+      }
+    }
+    return { reject: 'tic-quota', ticId: overQuota[0], ticIds: overQuota, ticOver: ticOver + 1, rep, lines: out, ...cuts };
+  }
   const textLeft = out.some((l) => !isGifSlot(l));
-  if (!textLeft && lines.some((l) => !isGifSlot(l))) return { reject: 'tic-only', ticOver, rep, lines: out };
-  return { ticOver, rep, lines: out };
+  if (!textLeft && lines.some((l) => !isGifSlot(l))) return { reject: 'tic-only', ticOver, rep, lines: out, ...cuts };
+  return { ticOver, rep, lines: out, ...cuts };
+}
+
+/**
+ * G8 repair 2: the candidate without its messages that hold one of the formulas `ids`, or null when nothing would be
+ * dropped or the reply left would not stand on its own (dangling.js standsAlone).
+ * @param {readonly string[]} lines
+ * @param {readonly string[]} ids  formula ids over quota
+ * @param {RepetitionContext} ctx
+ * @returns {string[]|null}
+ */
+function dropFormulaLines(lines, ids, ctx) {
+  const res = ids.map((id) => compileTic(ctx.lexicon?.tics.find((t) => t.id === id)?.regex ?? '')).filter((re) => re !== null);
+  if (!res.length) return null;
+  const keep = lines.map((l) => isGifSlot(l) || !res.some((re) => testRe(/** @type {RegExp} */ (re), l)));
+  if (keep.every(Boolean) || !standsAlone(lines, keep, isGifSlot)) return null;
+  return lines.filter((_, i) => keep[i]);
+}
+
+/**
+ * G8: words that must follow an interjection / discourse opener for it to be cut (the sentence stands). G8 repair 1:
+ * on the claim's last call one word is enough (DEV check n° 1: 2 of the 5 silences were a regenerated short reaction
+ * opening on an interjection at quota before a single word, which could not be cut).
+ */
+const DISCOURSE_MIN_REST = 2;
+/**
+ * G8: interjections and discourse words an opener may be (folded): cut before ≥ DISCOURSE_MIN_REST more words.
+ */
+const DISCOURSE_OPENERS = new Set((
+  'bah ben beh bon et mais donc alors ah oh eh euh bref enfin genre wsh wesh frr frere bro mec gros ouais ouai oui non nan '
+  + 'perso sinon quoi franchement tkt ptn putain serieux attends attend tiens voila'
+).split(' '));
+/** G8: a stressed pronoun before its own subject ("moi je", "toi t'as"): the pronoun goes, the subject stays. */
+const STRESSED_SUBJECT = Object.freeze(/** @type {Record<string, RegExp>} */ ({
+  moi: /^(?:je|j['’]|jsuis|chui)(?![\p{L}])|^j['’]/iu,
+  toi: /^(?:tu|t['’])(?![\p{L}])|^t['’]/iu,
+  nous: /^(?:on|nous)(?![\p{L}])/iu,
+  vous: /^vous(?![\p{L}])/iu,
+  lui: /^il(?![\p{L}])/iu,
+  eux: /^ils(?![\p{L}])/iu,
+}));
+/** G8: what may follow a name (or a mention) that is cut: a first / second person word, an interjection. */
+const AFTER_NAME = /^(?:t['’]|j['’]|c['’]|v['’]|y['’]?\s?a(?![\p{L}])|(?:tu|toi|ton|ta|tes|te|vous|je|moi|on|ça|ca|va|viens|arr[eê]te|regarde|[ée]coute|ouais|oui|non|nan|wsh|frr|mdr+|ptdr+)(?![\p{L}]))/iu;
+/** G8: a name before a relative pronoun is a caption ("Prénom qui…"): never cut. */
+const CAPTION_END = /\s(?:qui|que|qu['’]|dont)$/iu;
+
+/**
+ * G8 (G7 REPORT §6.5): the lines with the opener `re` cut from their start when every one of them can lose it cleanly
+ * (see the header), else null. The next word takes the cut word's case (removePureTic's rule).
+ * @param {readonly string[]} lines
+ * @param {RegExp} re  the opener tic (anchored at the start of the line)
+ * @param {ReadonlySet<string>|null} names  folded first names
+ * @param {{ minRest?: number }} [o]  openerCut's
+ * @returns {string[]|null}
+ */
+function stripOpener(lines, re, names, o = {}) {
+  /** @type {string[]} */
+  const out = [];
+  let any = false;
+  for (const line of lines) {
+    if (isGifSlot(line) || !testRe(re, line)) {
+      out.push(line);
+      continue;
+    }
+    // G8 repair 1: an interjection that is a message of its own ("Putain" then "t'as vu ça") goes with its message
+    // when another message with words is left (DEV repair run: a regeneration in two messages went silent on it)
+    if (aloneOpener(line, re)) {
+      any = true;
+      continue;
+    }
+    const cut = openerCut(line, re, names, o);
+    if (cut === null) return null;
+    out.push(cut);
+    any = true;
+  }
+  if (!out.some((l) => !isGifSlot(l) && /[\p{L}\p{N}]/u.test(l.replace(emojiTokenRe(), ' ')))) return null;
+  return any ? out : null;
+}
+
+/**
+ * G8 repair 1: the line is one interjection / discourse word of DISCOURSE_OPENERS matched by the opener `re`, with
+ * nothing but punctuation or emojis after it.
+ * @param {string} line @param {RegExp} re
+ */
+function aloneOpener(line, re) {
+  re.lastIndex = 0;
+  const m = re.exec(line);
+  re.lastIndex = 0;
+  if (!m || line.slice(0, m.index).trim()) return false;
+  const body = m[0].trim();
+  if (body.split(/\s+/).length !== 1 || !DISCOURSE_OPENERS.has(foldWord(body))) return false;
+  return !/[\p{L}\p{N}]/u.test(line.slice((m.index ?? 0) + m[0].length).replace(emojiTokenRe(), ' '));
+}
+
+/** @param {string} s */
+const foldWord = (s) => s.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase().replace(/^@/, '').replace(/[^\p{L}\p{N}'’-]/gu, '');
+
+/**
+ * @param {string} line
+ * @param {RegExp} re
+ * @param {ReadonlySet<string>|null} names
+ * @param {{ minRest?: number }} [o]  words that must follow an interjection / discourse opener (default
+ *   DISCOURSE_MIN_REST; G8 repair 1: 1 on the claim's last call)
+ * @returns {string|null}  the line without its opener, or null when it cannot go cleanly
+ */
+function openerCut(line, re, names, o = {}) {
+  const minRest = Math.max(1, o.minRest ?? DISCOURSE_MIN_REST);
+  re.lastIndex = 0;
+  const m = re.exec(line);
+  re.lastIndex = 0;
+  if (!m || line.slice(0, m.index).trim()) return null;
+  const body = m[0].trim();
+  const words = body.split(/\s+/);
+  const first = foldWord(words[0]);
+  const afterMatch = line.slice((m.index ?? 0) + m[0].length);
+  const afterFirst = line.trimStart().slice(words[0].length);
+  /** @type {string|null} */
+  let rest = null;
+  if (words.length === 1 && !/['’]/.test(body) && /^\s*[,!:…]/u.test(afterMatch)) rest = afterMatch;
+  else if ((body.startsWith('@') || names?.has(first)) && !CAPTION_END.test(body) && AFTER_NAME.test(afterMatch.trimStart())) rest = afterMatch;
+  else if (words.length === 1 && DISCOURSE_OPENERS.has(first) && countWords(afterMatch) >= minRest) rest = afterMatch;
+  else if (STRESSED_SUBJECT[first]?.test(afterFirst.trimStart())) rest = afterFirst;
+  if (rest === null) return null;
+  let l = tidy(rest.replace(/^[\s,;:!.…-]+/u, ''));
+  if (!/[\p{L}\p{N}]/u.test(l.replace(emojiTokenRe(), ' '))) return null;
+  // the cut word's case goes to the new first word (an ALLCAPS word or a mention was not drawn: nothing handed on)
+  const letters = words[0].replace(/[^\p{L}]/gu, '');
+  if (letters && !words[0].startsWith('@') && !(letters.length >= 2 && letters === letters.toUpperCase())) {
+    const lead = /\p{L}/u.exec(words[0])?.[0] ?? '';
+    l = withFirstCase(l, lead && lead === lead.toUpperCase() ? 'upper' : 'lower');
+  }
+  return l;
 }
 
 /**
@@ -396,6 +619,7 @@ function withFirstCase(line, which) {
 }
 
 module.exports = {
-  repetitionCheck, removePureTic, compileTic, realRates, emoteCapReached, formulasAtQuota, formulaAllowance, SHORT_WINDOW,
-  FORMULA_WINDOW,
+  repetitionCheck, removePureTic, stripOpener, openerCut, compileTic, testRe, untag, withFirstCase, realRates,
+  emoteCapReached, formulasAtQuota, formulaAllowance, quotaLines, DISCOURSE_OPENERS, DISCOURSE_MIN_REST, SHORT_WINDOW,
+  FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX, FIRST_USE_RATIO,
 };

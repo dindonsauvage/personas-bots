@@ -405,6 +405,8 @@
  * @property {LexiconTic[]} tics  mined (z > 4, ≥ 20 occurrences, no `mode`), then the formulas of pipeline step 15
  * @property {{ year: number, clock: number }} [dates]  step 15: share of the person's train messages naming a year /
  *   a clock time (post/dates.js), the real rates of the `invented-date` cap
+ * @property {{ start: number, seq: Record<string, number> }} [casing]  G8 B, step 15: session casing — P(lowercase start)
+ *   of a session's first message and after "k/m" (k lowercase among the session's last m ≤ 3), post/forms.js
  */
 
 /**
@@ -419,6 +421,9 @@
  * @property {'remove'|'reject'} [mode]
  * @property {'formula'|'opener'|'laugh'|'word'} [kind]
  * @property {string} [label]  short French label the composer may name in the prompt ("cette fois, évite : …")
+ * @property {string} [insert]  G8 B: the form post/tics.js adds when the persona uses the tic below its real rate
+ *   ("{NAME}": the first name of the person answered)
+ * @property {string} [when]  G8 B: a regex (folded text, flag i) the line must match for `insert`
  */
 
 /**

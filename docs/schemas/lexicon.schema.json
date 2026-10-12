@@ -66,6 +66,14 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 80
+              },
+              "insert": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40
+              },
+              "when": {
+                "type": "string"
               }
             },
             "required": [
@@ -93,6 +101,32 @@
           "required": [
             "year",
             "clock"
+          ],
+          "additionalProperties": false
+        },
+        "casing": {
+          "type": "object",
+          "properties": {
+            "start": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "seq": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "required": [
+            "start",
+            "seq"
           ],
           "additionalProperties": false
         }

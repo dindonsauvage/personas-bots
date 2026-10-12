@@ -52,19 +52,24 @@ test('inventedDate: a year or a time absent from the last 15 messages, over the 
   assert.equal(inventedDate(['en 2019 c’était mieux'], { recentTexts: [], ownOutputs: [], rates: null }), null);
   // no date: nothing to check
   assert.equal(inventedDate(['ok'], { rates }), null);
-  // the first invented year is allowed (at least one, like the A11.1 caps)
-  assert.equal(inventedDate(['en 2019 c’était mieux'], { recentTexts: filler(5), ownOutputs: filler(10), rates }), null);
-  // a second one within the window: 0.004 × 12 rounds to 0 → max 1, already used → invented
+  // G8: no minimum of one (the formula quota) — the first invented year is rejected while floor(1.5 × 0.004 × n) = 0
+  assert.equal(inventedDate(['en 2019 c’était mieux'], { recentTexts: filler(5), ownOutputs: filler(10), rates }), 'year');
+  // … and allowed once the A12.2 strict gate allows one (G8 repair 1: 2 × 0.004 × 125 = 1, n = 125 lines with the
+  // candidate's; it was 1.5 × rate × n, n = 167)
+  assert.equal(inventedDate(['en 2019 c’était mieux'], { recentTexts: filler(5), ownOutputs: filler(123), rates }), 'year');
+  assert.equal(inventedDate(['en 2019 c’était mieux'], { recentTexts: filler(5), ownOutputs: filler(124), rates }), null);
+  // a second one within the window
   assert.equal(inventedDate(['en 2017 aussi'], { recentTexts: filler(5), ownOutputs: [...filler(10), 'en 2019 c’était mieux'], rates }), 'year');
   // the same year named in the last 15 messages is not invented
   assert.equal(inventedDate(['en 2017 aussi'], { recentTexts: ['t’étais où en 2017 ?'], ownOutputs: [...filler(10), 'en 2019'], rates }), null);
   // … but one older than the last 15 messages is
   assert.equal(inventedDate(['en 2017 aussi'], { recentTexts: ['en 2017', ...filler(15)], ownOutputs: [...filler(10), 'en 2019'], rates }), 'year');
-  // a long history: 0.004 × 500 → 2 allowed
+  // a long history: floor(1.5 × 0.004 × 501) = 3 allowed
   const long = [...filler(DATE_WINDOW - 1), 'en 2019'];
   assert.equal(inventedDate(['en 2017 aussi'], { recentTexts: [], ownOutputs: long, rates }), null);
   // clock times: same mechanics with their own rate; a duration never counts
   assert.equal(inventedDate(['rdv 21h'], { recentTexts: [], ownOutputs: [...filler(20), 'à 18h30'], rates }), 'clock');
+  assert.equal(inventedDate(['rdv 21h'], { recentTexts: [], ownOutputs: filler(66), rates }), null, 'floor(1.5 × 0.01 × 67) = 1');
   assert.equal(inventedDate(['rdv 21h'], { recentTexts: ['on dit 21h ?'], ownOutputs: [...filler(20), 'à 18h30'], rates }), null);
   assert.equal(inventedDate(['1h de queue'], { recentTexts: [], ownOutputs: [...filler(20), 'à 18h30'], rates }), null);
   // GIF slots carry no date
@@ -87,12 +92,13 @@ test('G7 review: a time the context names without a cue ("3h" alone) is not inve
 
 test('G7 DEV check n° 2: a candidate of k dated lines is k uses, as the eval gate counts them (not one)', () => {
   const rates = { year: 0.004, clock: 0.0133 };
-  const own = Array.from({ length: 15 }, (_, i) => `message banal ${i}`);
-  // 15 lines without a date, 2 lines each with an invented time: 2 > max(1, round(0.0133 × 17)) = 1 (was 0 + 1 > 1: passed)
+  // G8: 50 lines without a date, so that floor(1.5 × 0.0133 × 51) = 1 use is allowed
+  const own = Array.from({ length: 50 }, (_, i) => `message banal ${i}`);
+  // 2 lines each with an invented time: 2 > floor(1.5 × 0.0133 × 52) = 1
   assert.equal(inventedDate(['on se capte à 21h', 'sinon demain 14h30'], { recentTexts: [], ownOutputs: own, rates }), 'clock');
-  // one dated line: the first one is still allowed
+  // one dated line: within the allowance
   assert.equal(inventedDate(['on se capte à 21h', 'sinon demain'], { recentTexts: [], ownOutputs: own, rates }), null);
-  // the same for years
+  // the same for years (rate 0.004: none allowed yet)
   assert.equal(inventedDate(['en 2017 déjà', 'et en 2019 pareil'], { recentTexts: [], ownOutputs: own, rates }), 'year');
   // one invented, one from the context: both lines count (the gate does not tell them apart)
   assert.equal(inventedDate(['ok pour 21h', 'ou à 18h30 alors'], { recentTexts: ['on dit 21h ?'], ownOutputs: own, rates }), 'clock');
@@ -102,34 +108,42 @@ test('G7 DEV check n° 2: a candidate of k dated lines is k uses, as the eval ga
   assert.equal(inventedDate(['à 21h ou à 22h30'], { recentTexts: [], ownOutputs: own, rates }), null);
   // GIF slots and blank lines are no lines: not in the candidate's count, nor in the history's
   assert.equal(inventedDate(['à 21h', '[gif: horloge]'], { recentTexts: [], ownOutputs: [...own, '[gif: 2019]', ''], rates }), null);
-  // 40 text lines + 35 GIF slots + 1 dated line, then 1 more: round(0.02 × 42) = 1 → used 2 > 1 (with the GIF slots
-  // counted as lines it would have been round(0.02 × 77) = 2: allowed)
+  // 40 text lines + 35 GIF slots + 1 dated line, then 1 more: floor(1.5 × 0.02 × 42) = 1 → used 2 > 1 (with the GIF
+  // slots counted as lines it would have been floor(1.5 × 0.02 × 77) = 2: allowed)
   const withGifs = [...Array.from({ length: 40 }, (_, i) => `message ${i}`), ...Array.from({ length: 35 }, () => '[gif: chat]'), 'à 18h30'];
   assert.equal(inventedDate(['rdv 21h'], { recentTexts: [], ownOutputs: withGifs, rates: { year: 0, clock: 0.02 } }), 'clock');
 });
 
-test('G7 DEV check n° 2: trimInventedDates cuts the dated lines in excess on the last call only, when words are left', () => {
+test('G8 repair 2: trimInventedDates cuts the invented date (its phrase, else its line) at every call, when the rest stands', () => {
   const rates = { year: 0.004, clock: 0.0133 };
-  const own = Array.from({ length: 15 }, (_, i) => `message banal ${i}`);
+  // G8 (no minimum): 60 undated lines, floor(1.5 × 0.0133 × 61..64) = 1 use allowed
+  const own = Array.from({ length: 60 }, (_, i) => `message banal ${i}`);
   const ctx = { recentTexts: [], ownOutputs: own, rates };
   const two = ['on se capte à 21h', 'sinon demain 14h30'];
-  // before the last call: rejected, lines untouched
-  assert.deepEqual(trimInventedDates(two, ctx), { lines: two, reject: 'clock', cut: 0 });
-  // the last call: the last line with an invented time goes, the first one (still allowed) stays
-  assert.deepEqual(trimInventedDates(two, { ...ctx, lastCall: true }), { lines: ['on se capte à 21h'], reject: null, cut: 1 });
-  // the line with the invented date goes, not the one the context licenses (whatever the order)
-  assert.deepEqual(trimInventedDates(['ou à 18h30', 'ok pour 21h'], { ...ctx, recentTexts: ['on dit 21h ?'], lastCall: true }),
-    { lines: ['ok pour 21h'], reject: null, cut: 1 });
-  // the history already used the allowance: every invented line goes, the undated ones are sent
+  // the last line with an invented time loses the time (an edge needs no preposition), the first one (allowed) stays —
+  // on the first call as on the last (G7: rejected before the last call)
+  assert.deepEqual(trimInventedDates(two, ctx), { lines: ['on se capte à 21h', 'sinon demain'], reject: null, cut: 1 });
+  assert.deepEqual(trimInventedDates(two, { ...ctx, lastCall: true }), { lines: ['on se capte à 21h', 'sinon demain'], reject: null, cut: 1 });
+  // the phrase goes with its preposition and a clock time's tail
   const used = [...own, 'rdv à 18h30'];
-  assert.deepEqual(trimInventedDates(['grave', 'on part à 21h', 'ça marche'], { ...ctx, ownOutputs: used, lastCall: true }),
-    { lines: ['grave', 'ça marche'], reject: null, cut: 1 });
+  assert.deepEqual(trimInventedDates(['grave', 'on part à 21h ce soir', 'ça marche'], { ...ctx, ownOutputs: used }),
+    { lines: ['grave', 'on part ce soir', 'ça marche'], reject: null, cut: 1 });
+  assert.deepEqual(trimInventedDates(['jsuis debout jusqu’à 3h du mat'], { ...ctx, ownOutputs: used }).lines, ['jsuis debout']);
+  assert.deepEqual(trimInventedDates(['j’ai vu pire depuis 2018 franchement'], { ...ctx, ownOutputs: used }).lines, ['j’ai vu pire franchement']);
+  // a year is a modifier inside a sentence; a clock time there without a preposition is left to the line rule
+  assert.deepEqual(trimInventedDates(['Shrek 2024 président'], { ...ctx, ownOutputs: used }).lines, ['Shrek président']);
+  // fewer than two words left once the phrase is cut: the line goes when the reply left stands (not « ou »)
+  assert.deepEqual(trimInventedDates(['ou à 18h30', 'ok pour 21h'], { ...ctx, recentTexts: ['on dit 21h ?'] }),
+    { lines: ['ok pour 21h'], reject: null, cut: 1 });
+  // the line left would continue the dropped one: rejected before the last call, dropped on it (words left is enough)
+  assert.equal(trimInventedDates(['21h30', 'et après on voit'], { ...ctx, ownOutputs: used }).reject, 'clock');
+  assert.deepEqual(trimInventedDates(['21h30', 'et après on voit'], { ...ctx, ownOutputs: used, lastCall: true }).lines, ['et après on voit']);
   // nothing would be left but a GIF, an emote or nothing at all: rejected even on the last call
-  assert.equal(trimInventedDates(['on part à 21h'], { ...ctx, ownOutputs: used, lastCall: true }).reject, 'clock');
-  assert.equal(trimInventedDates(['on part à 21h', '[gif: horloge]'], { ...ctx, ownOutputs: used, lastCall: true }).reject, 'clock');
-  assert.equal(trimInventedDates(['on part à 21h', ':pepe:'], { ...ctx, ownOutputs: used, lastCall: true }).reject, 'clock');
-  // years and clock times over the rate together: both are cut
-  assert.deepEqual(trimInventedDates(['bof', 'en 2017 déjà', 'à 21h'], { ...ctx, ownOutputs: [...used, 'en 2019'], lastCall: true }),
+  assert.equal(trimInventedDates(['21h30'], { ...ctx, ownOutputs: used, lastCall: true }).reject, 'clock');
+  assert.equal(trimInventedDates(['à 21h', '[gif: horloge]'], { ...ctx, ownOutputs: used, lastCall: true }).reject, 'clock');
+  assert.equal(trimInventedDates(['21h30', ':pepe:'], { ...ctx, ownOutputs: used, lastCall: true }).reject, 'clock');
+  // years and clock times over the rate together: both are cut (here whole lines: « déjà » alone, nothing after « à 21h »)
+  assert.deepEqual(trimInventedDates(['bof', 'en 2017 déjà', 'à 21h'], { ...ctx, ownOutputs: [...used, 'en 2019'] }),
     { lines: ['bof'], reject: null, cut: 2 });
   // within the rate, or no step-15 rates: nothing to do
   assert.deepEqual(trimInventedDates(['on se capte à 21h', 'ok'], { ...ctx, lastCall: true }), { lines: ['on se capte à 21h', 'ok'], reject: null, cut: 0 });

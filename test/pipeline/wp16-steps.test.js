@@ -260,6 +260,20 @@ test('13 again: a denylist file (written by hand) still removes its terms from e
   assert.ok(readManifest(D.dataDir, '13'));
 });
 
+test('G8 B 13: the formulas of step 15 (`mode`) are not listed as the person\'s tics (FIX7A §4)', async () => {
+  const file = path.join(D.dataDir, 'stats', 'camille.lexicon.json');
+  const lx = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...lx, tics: [...lx.tics, { id: 'formulezorg', regex: 'formulezorg', ratePerMsg: 0.02, mode: 'reject', kind: 'word' }] }));
+  try {
+    await runStep(step13, { args: args('13'), log: stepLogger('13', { quiet: true }), force: true });
+    const md = fs.readFileSync(path.join(D.dataDir, 'bibles', '_inputs', 'exemple', 'dossier.md'), 'utf8');
+    assert.match(md, /Tics \(mesurés, déjà dans la carte de style\)/);
+    assert.ok(!md.includes('formulezorg'), 'a formula is a quota, not the person\'s style');
+  } finally {
+    fs.writeFileSync(file, JSON.stringify(lx));
+  }
+});
+
 test('14 without any bible nor global list: report only, no denylist written', async () => {
   const bibles = path.join(D.dataDir, 'bibles');
   for (const f of ['exemple.md', 'autre.md', 'orpheline.md', '_global.md']) fs.rmSync(path.join(bibles, f), { force: true });

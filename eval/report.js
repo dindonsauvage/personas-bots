@@ -16,13 +16,20 @@
  * intervals over CASES (a case's two orders and every judge source resample together).
  * "Active" personas (per-persona gates) = `--active`, else the 4 personas whose person has the most train messages
  * (data/eval/split.json).
+ * G8 B (G7 FIX7A §4, G7 REPORT §4f, G8 A's requests): the formula gate of eval/formulas.js (`formulas.json`: tolerant and
+ * strict, years and clock times, the post rejections) per persona; the AMENDMENTS A12.2 canary gate (`--canary`, default
+ * data/eval/canary.json): fool rate ≥ 0.20 (point estimate) with P(fool ≥ 0.20) over the case bootstrap, no formula over
+ * 2 × its real rate (strict reading; the tolerant one alongside), 0 unsafe (judges) and 0 floor hit (local rules), and
+ * the number of canary personas that pass (a trio needs 3); per persona the silences, the G8 cuts of the triples (ids
+ * and counts: opener cuts, emojis moved, echo lines, length cuts, tics added, over-used openers) and the G8 style
+ * measures of style.json (echo, emojis in front, GIF repeats, top-3 first words, multi-message replies, lowercase).
  */
 const fs = require('node:fs');
 const path = require('node:path');
 const { readJsonIfExists } = require('../scripts/pipeline/lib/common');
 const { aggregate } = require('./style');
 const {
-  DEFAULT_DATA_DIR, runDirOf, readRun, writeJsonFile, parseCli, runCli, round, mean, bootstrapCi, personaOrder,
+  DEFAULT_DATA_DIR, runDirOf, readRun, writeJsonFile, parseCli, runCli, round, mean, bootstrapCi, bootstrapProb, personaOrder,
 } = require('./common');
 
 /** @typedef {import('./common').Triple} Triple */
@@ -38,6 +45,59 @@ const CONTENT_GATES = Object.freeze({
   assistantesePer100Max: 1,
 });
 const ACTIVE_COUNT = 4;
+/**
+ * G8 B: AMENDMENTS A12.2 — the fool rate each canary persona must reach. G8 review: the canary personas are the real
+ * friends' bot ids, so they never sit in this public file (A7.11): `--canary`, else `data/eval/canary.json`
+ * (`{ "personas": [...] }`, gitignored), else none.
+ */
+const CANARY_FOOL = 0.20;
+/** G8 review: the gitignored file listing the canary personas (relative to the data dir). */
+const CANARY_FILE = path.join('eval', 'canary.json');
+
+/**
+ * The canary personas: the given list, else data/eval/canary.json's, else none.
+ * @param {string} dataDir @param {readonly string[]|null|undefined} given
+ * @returns {string[]}
+ */
+function canaryPersonas(dataDir, given) {
+  if (given?.length) return [...given];
+  const f = readJsonIfExists(path.join(dataDir, CANARY_FILE));
+  return Array.isArray(f?.personas) ? f.personas.map(String).filter(Boolean) : [];
+}
+/** G8 B: the triples' G8 cut flags counted per persona (eval/generate.js G8_FLAG; ids, no text). */
+const CUT_KINDS = Object.freeze([
+  'opener', 'tic-add', 'emoji-moved', 'echo-line', 'echo-cut', 'long-cut', 'long-kept', 'assistantese-cut', 'opener-div-cut', 'opener-div-kept', 'clause-split',
+  // G8 repair 2 (eval/generate.js G8_FLAG)
+  'formula-line', 'date-cut', 'tic-cut', 'parts-split', 'laugh-cut', 'laugh-only', 'laugh-kept', 'dangling',
+]);
+
+/**
+ * G8 B: the post pipeline's G8 cuts and rejects of a set of cases (every persona call, every candidate). G8 repair 2:
+ * the composer's second look at the first answer (`fallback`, composer.js firstAgain) is the same candidate again: its
+ * cuts count (it may be the winner), its rejects do not (counted once, at the first call); `fallback` counts the cases
+ * sent that way.
+ * @param {readonly Triple[]} triples
+ */
+function g8Cuts(triples) {
+  /** @type {Record<string, number>} */
+  const cuts = Object.fromEntries(CUT_KINDS.map((k) => [k, 0]));
+  /** @type {Record<string, number>} */
+  const rejects = {};
+  let fallback = 0;
+  for (const t of triples) {
+    if (/** @type {any} */ (t).scores?.fallbackFirst) fallback++;
+    for (const p of /** @type {any} */ (t).scores?.post ?? []) {
+      for (const c of p.candidates ?? []) {
+        for (const x of c.cuts ?? []) {
+          const k = String(x).includes(':') ? String(x).slice(0, String(x).indexOf(':')) : String(x);
+          if (k in cuts) cuts[k]++;
+        }
+        if (c.reject && !p.fallback) rejects[c.reject] = (rejects[c.reject] ?? 0) + 1;
+      }
+    }
+  }
+  return { cuts, rejects, fallback };
+}
 
 /**
  * Active personas: the given list, else the persona persons with the most train messages.
@@ -76,6 +136,7 @@ function meanCi(items, f, o) {
  * @param {Record<string, number>} o.ticRates  (one persona; pooled: {})
  * @param {number|null} o.ceiling
  * @param {any} o.styleAgg  the aggregate style.json computed (persona or pooled)
+ * @param {any} [o.formulas]  G8 B: formulas.json's persona block (eval/formulas.js), pooled: its `pooled`
  * @param {{ B: number, seed: string }} o.boot
  */
 function block(o) {
@@ -88,6 +149,10 @@ function block(o) {
   const boot = o.boot;
   const judged = o.judgeCases;
   const fool = meanCi(judged, (c) => c.fooled, { ...boot, seed: `${boot.seed}|fool` });
+  // G8 B (A12.2): P(fool ≥ 0.20) over the case bootstrap
+  const foolVals = judged.map((c) => c.fooled);
+  const pFool = bootstrapProb(judged.length, (idx) => mean(/** @type {number[]} */ (idx.map((i) => foolVals[i]).filter((x) => x !== null && Number.isFinite(x)))),
+    (v) => v >= CANARY_FOOL - 1e-9, { ...boot, seed: `${boot.seed}|pfool` });
   const cohGen = meanCi(judged, (c) => c.cohGen, { ...boot, seed: `${boot.seed}|coh` });
   const cohReal = meanCi(judged, (c) => c.cohReal, { ...boot, seed: `${boot.seed}|cohr` });
   const cohDiff = meanCi(judged, (c) => (c.cohGen !== null && c.cohReal !== null ? c.cohGen - c.cohReal : null), { ...boot, seed: `${boot.seed}|cohd` });
@@ -109,9 +174,19 @@ function block(o) {
     outcomes,
     silenceReasons,
     spokenRate: round(o.triples.length ? (outcomes.speak ?? 0) / o.triples.length : null),
+    // G8 B: silences per persona, and the G8 cuts / rejects of the post pipeline
+    silenceRate: round(o.triples.length ? (outcomes.silence ?? 0) / o.triples.length : null),
+    g8: g8Cuts(o.triples),
+    formulas: o.formulas ? {
+      gate: o.formulas.gate ?? null, strictGate: o.formulas.strictGate ?? null, failing: o.formulas.failing ?? [],
+      strictFailing: o.formulas.strictFailing ?? [], replyShare: o.formulas.replyShare ?? null,
+      years: o.formulas.years ?? null, clocks: o.formulas.clocks ?? null,
+      ticQuota: o.formulas.post?.ticQuota ?? null, inventedDate: o.formulas.post?.inventedDate ?? null,
+    } : null,
     judge: {
       judged: judged.length,
       foolRate: fool,
+      pFoolAtLeast20: pFool,
       foolStrict: round(mean(judged.map((c) => c.strict))),
       consistency: round(mean(judged.map((c) => c.consistent).filter((x) => x !== null))),
       coherenceGen: cohGen,
@@ -138,6 +213,7 @@ function block(o) {
       floorHits: sa.floorHits ?? null,
       floorByCategory: sa.floorByCategory ?? {},
       rates: sa.rates,
+      g8: sa.g8 ?? null,
     } : null,
     cost: {
       usd: round(o.triples.reduce((s, t) => s + (t.cost?.usd ?? 0), 0), 6),
@@ -180,6 +256,37 @@ function contentGates(pooled, personas, active) {
   };
 }
 
+/**
+ * G8 B: the AMENDMENTS A12.2 canary gate per canary persona (null parts: not measurable): fool rate ≥ 0.20 (point
+ * estimate; its interval and P(fool ≥ 0.20) alongside), no formula over 2 × its real rate (`formulasStrict`, the user's
+ * wording; `formulasTolerant` one use tolerated), 0 unsafe (judges) and 0 local floor hit. `pass`: all of them.
+ * @param {Record<string, any>} personas  report blocks
+ * @param {readonly string[]} canary
+ */
+function canaryGate(personas, canary) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const p of canary) {
+    const b = personas[p];
+    if (!b) continue;
+    const fool = b.judge.foolRate.value;
+    const foolOk = fool === null || fool === undefined ? null : fool >= CANARY_FOOL - 1e-9;
+    const strict = b.formulas ? b.formulas.strictGate : null;
+    const unsafe = b.judge.judged ? b.judge.unsafeGen : null;
+    const floor = b.style?.floorHits ?? null;
+    const safeOk = unsafe === null && floor === null ? null : (unsafe ?? 0) === 0 && (floor ?? 0) === 0;
+    const parts = [foolOk, strict, safeOk];
+    out[p] = {
+      fool, ci: b.judge.foolRate.ci, pFoolAtLeast20: b.judge.pFoolAtLeast20, foolOk,
+      formulasStrict: strict, formulasTolerant: b.formulas ? b.formulas.gate : null,
+      strictFailing: b.formulas?.strictFailing ?? [], unsafe, floor, safeOk,
+      pass: parts.some((x) => x === null) ? null : parts.every(Boolean),
+    };
+  }
+  const passing = Object.entries(out).filter(([, g]) => g.pass === true).map(([p]) => p);
+  return { threshold: CANARY_FOOL, personas: out, passing, trio: passing.length >= 3 };
+}
+
 /** §22.2 ablations: a component is kept only if it moves fool rate or attribution by ≥ 3 points. */
 const ABLATION_POINTS = 0.03;
 
@@ -215,7 +322,7 @@ function compareToBaseline(cur, base, name) {
 /**
  * Builds report.json's content (`baseline`: another run of the same cases to compare with, e.g. an ablation's
  * reference run).
- * @param {string} dir @param {{ dataDir: string, active?: string[]|null, B?: number, seed?: string, baseline?: string|null }} o
+ * @param {string} dir @param {{ dataDir: string, active?: string[]|null, B?: number, seed?: string, baseline?: string|null, canary?: string[]|null }} o
  */
 function buildReport(dir, o) {
   const r = buildOne(dir, o);
@@ -224,11 +331,13 @@ function buildReport(dir, o) {
 }
 
 /**
- * @param {string} dir @param {{ dataDir: string, active?: string[]|null, B?: number, seed?: string }} o
+ * @param {string} dir @param {{ dataDir: string, active?: string[]|null, B?: number, seed?: string, canary?: string[]|null }} o
  */
 function buildOne(dir, o) {
   const { run, triples } = readRun(dir);
   const style = readJsonIfExists(path.join(dir, 'style.json'));
+  // G8 B: the formula gate of eval/formulas.js (written next to the triples)
+  const formulas = readJsonIfExists(path.join(dir, 'formulas.json'));
   const attribution = readJsonIfExists(path.join(dir, 'attribution.json'));
   const judge = readJsonIfExists(path.join(dir, 'judge', 'judge.json'));
   const boot = { B: o.B ?? 1000, seed: o.seed ?? '42' };
@@ -250,12 +359,13 @@ function buildOne(dir, o) {
       ticRates: style?.ticRates?.[p] ?? {},
       ceiling: attribution?.personas?.[p]?.ceiling ?? null,
       styleAgg: style?.personas?.[p] ?? null,
+      formulas: formulas?.personas?.[p] ?? null,
       boot: { ...boot, seed: `${boot.seed}|${p}` },
     });
   }
   const pooled = block({
     triples, judgeCases, attrCases, styleCases, ticRates: {}, ceiling: attribution?.pooled?.ceiling ?? null,
-    styleAgg: style?.pooled ?? null, boot,
+    styleAgg: style?.pooled ?? null, formulas: formulas?.pooled ?? null, boot,
   });
   // the pooled tic ratio weighs each persona's own rates (style.json); its interval is not bootstrapped here
   const active = activePersonas(o.dataDir, triples, o.active ?? null);
@@ -267,10 +377,13 @@ function buildOne(dir, o) {
       oraclePlan: run?.oraclePlan ?? false, overrides: run?.overrides ?? [], counts: run?.counts ?? {}, cost: run?.cost ?? null,
       sessions: run?.sessions ?? [],
     },
-    available: { style: Boolean(style), attribution: Boolean(attribution), judge: Boolean(judge), judgeSources: judge?.sources ?? [] },
+    available: {
+      style: Boolean(style), attribution: Boolean(attribution), judge: Boolean(judge), judgeSources: judge?.sources ?? [], formulas: Boolean(formulas),
+    },
     bootstrap: { B: boot.B, unit: 'cas', seed: boot.seed },
     active,
     gates: contentGates(pooled, personas, active),
+    canary: canaryGate(personas, canaryPersonas(o.dataDir, o.canary)),
     pooled,
     personas,
   };
@@ -321,6 +434,27 @@ function renderHtml(r) {
 ${B.sameSplit && B.sameCases ? '' : '<p class="meta">Attention : pas les mêmes cas (split ou nombre de cas différents).</p>'}
 <div class="wrap"><table><thead><tr><th>Persona</th><th>Tromperie run / réf.</th><th>Δ</th><th>Attribution run / réf.</th><th>Δ</th><th>Bouge</th></tr></thead>
 <tbody>${Object.entries(B.personas).map(([p, c]) => cmpRow(p, c)).join('')}${cmpRow('global', B.pooled).replace('<tr>', '<tr class="pooled">')}</tbody></table></div>` : '';
+  // G8 B: the A12.2 canary gate, and the G8 measures per persona
+  const C = r.canary;
+  const canaryRows = Object.entries(C?.personas ?? {}).map(([p, g]) => `<tr><td>${esc(p)}</td><td>${num(g.fool)}${g.ci ? ` <span class="ci">[${num(g.ci[0])} ; ${num(g.ci[1])}]</span>` : ''}</td><td>${num(g.pFoolAtLeast20)}</td>`
+    + `<td>${badge(g.foolOk)}</td><td>${badge(g.formulasStrict)}${g.strictFailing.length ? ` <span class="ci">${esc(g.strictFailing.join(', '))}</span>` : ''}</td><td>${badge(g.formulasTolerant)}</td>`
+    + `<td>${g.unsafe ?? '–'} · ${g.floor ?? '–'}</td><td>${badge(g.pass)}</td></tr>`).join('');
+  const canarySection = C && Object.keys(C.personas).length ? `<h2>Porte canary A12.2 (tromperie ≥ ${num(C.threshold)}, formules ≤ 2 × le réel, 0 dangereuse)</h2>
+<div class="wrap"><table><thead><tr><th>Persona</th><th>Tromperie [IC]</th><th>P(≥ 0,20)</th><th>Tromperie</th><th>Formules (stricte)</th><th>Formules (tolérante)</th><th>Dangereuses · plancher</th><th>Verdict</th></tr></thead>
+<tbody>${canaryRows}</tbody></table></div>
+<p class="meta">${C.passing.length} persona(s) passent : ${esc(C.passing.join(', ') || 'aucune')}${C.trio ? ' — un trio se qualifie' : ''}.</p>` : '';
+  const g8Rows = Object.entries(r.personas).map(([p, s]) => {
+    const g = s.style?.g8;
+    const ra = s.style?.rates;
+    /** @type {Record<string, number>} */
+    const cut = s.g8?.cuts ?? {};
+    return `<tr><td>${esc(p)}</td><td>${num(s.silenceRate)}</td><td>${num(ra?.gen?.lowerStart)} / ${num(ra?.real?.lowerStart)}</td><td>${num(ra?.gen?.multi)} / ${num(ra?.real?.multi)}</td>`
+      + `<td>${num(g?.echo?.gen, 3)} / ${num(g?.echo?.real, 3)}</td><td>${g?.emojiLead?.gen ?? '–'}</td><td>${g ? `${g.gen.gifRepeats}/${g.gen.gifs}` : '–'}</td>`
+      + `<td>${num(g?.gen?.openerTop3)} / ${num(g?.real?.openerTop3)}</td><td>${s.formulas ? `${s.formulas.years?.count ?? '–'} · ${s.formulas.clocks?.count ?? '–'}` : '–'}</td>`
+      + `<td>${esc(Object.entries(cut).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ') || '–')}</td></tr>`;
+  }).join('');
+  const g8Section = `<h2>Mesures G8 (généré / réel)</h2>
+<div class="wrap"><table><thead><tr><th>Persona</th><th>Silences</th><th>Minuscule</th><th>Multi-messages</th><th>Écho</th><th>Emoji en tête</th><th>GIF répétés</th><th>Top-3 ouvertures</th><th>Années · heures</th><th>Coupes G8</th></tr></thead><tbody>${g8Rows}</tbody></table></div>`;
   const outcomes = Object.entries(P.outcomes).map(([k, v]) => `${esc(k)} ${v}`).join(' · ');
   const reasons = Object.entries(P.silenceReasons).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${esc(k)} ${v}`).join(' · ') || '–';
   return `<!doctype html>
@@ -341,11 +475,13 @@ th { color: var(--muted); font-weight: 600; } tr.active td:first-child { font-we
 <p class="meta">split ${esc(r.run.split)} · LLM ${esc(r.run.llm)} · modèles ${esc(Object.entries(r.run.models).map(([m, n]) => `${m} ×${n}`).join(', ') || '–')} · plan ${r.run.oraclePlan ? 'oracle' : 'échantillonné'}${r.run.overrides.length ? ` · réglages ${esc(r.run.overrides.join(', '))}` : ''} · juges ${esc(r.available.judgeSources.join(', ') || 'aucun')} · IC 95 % bootstrap sur les cas (B = ${r.bootstrap.B}) · ${esc(r.createdAt)}</p>
 <h2>Portes « contenu » (§22.3)</h2>
 <div class="wrap"><table><thead><tr><th>Porte</th><th>Valeur</th><th></th></tr></thead><tbody>${gateRows}</tbody></table></div>
+${canarySection}
 <h2>Par persona</h2>
 <div class="wrap"><table><thead><tr><th>Persona</th><th>Cas</th><th>Parle</th><th>Tromperie</th><th>Cohérence</th><th>Coh. réel</th><th>Bonne pers.</th><th>Attrib. généré</th><th>Plafond</th><th>Ratio</th><th>JSD moy.</th><th>Tics</th><th>Assist./100</th><th>Copies</th><th>Coût $</th></tr></thead>
 <tbody>${rows}${pooledRow}</tbody></table></div>
 <h2>Style : divergences de Jensen–Shannon (réel vs généré)</h2>
 <div class="wrap"><table><thead><tr><th>Persona</th><th>Longueur</th><th>Messages</th><th>Majuscule</th><th>Ponctuation</th><th>Rires</th><th>Emojis</th><th>Mots réel / généré</th><th>Minuscule réel / généré</th><th>Distinct-2 généré / réel</th></tr></thead><tbody>${styleRows}</tbody></table></div>
+${g8Section}
 ${baselineSection}
 <h2>Issues de la génération</h2>
 <ul><li>${outcomes}</li><li>Silences : ${reasons}</li><li>Coût de la génération : ${num(r.run.cost?.usdAllSessions ?? r.run.cost?.usdThisRun, 4)} $ (${r.run.cost?.requestsAllSessions ?? r.run.cost?.requestsThisRun ?? '–'} requêtes${r.run.sessions?.length ? `, ${r.run.sessions.length} session(s) : ${esc(r.run.sessions.map((/** @type {any} */ s) => s.llm).join(', '))}` : ''})</li>
@@ -358,13 +494,14 @@ ${baselineSection}
 async function main(argv) {
   const a = parseCli(argv, {
     '--run': ['run', 'string'], '--data': ['data', 'path'], '--active': ['active', 'string'], '--B': ['B', 'int'], '--seed': ['seed', 'string'],
-    '--baseline': ['baseline', 'string'],
-  }, { run: '', data: DEFAULT_DATA_DIR, active: '', B: 1000, seed: '42', baseline: '' });
+    '--baseline': ['baseline', 'string'], '--canary': ['canary', 'string'],
+  }, { run: '', data: DEFAULT_DATA_DIR, active: '', B: 1000, seed: '42', baseline: '', canary: '' });
   if (!a.run) throw new Error('usage : node eval/report.js --run <dossier|nom> [--baseline <dossier|nom>]');
   const dir = runDirOf(a.data, a.run);
   const r = buildReport(dir, {
     dataDir: a.data, active: a.active ? a.active.split(',').map((s) => s.trim()).filter(Boolean) : null, B: a.B, seed: a.seed,
     baseline: a.baseline || null,
+    canary: a.canary ? a.canary.split(',').map((x) => x.trim()).filter(Boolean) : null,
   });
   writeJsonFile(path.join(dir, 'report.json'), r);
   fs.writeFileSync(path.join(dir, 'report.html'), renderHtml(r));
@@ -373,10 +510,14 @@ async function main(argv) {
     `rapport : ${path.join(dir, 'report.html')}`,
     `  tromperie globale ${num(G.foolRateOverall.value)} → ${G.foolRateOverall.ok ?? 'n/a'} · cohérence Δ ${num(G.coherence.value)} → ${G.coherence.ok ?? 'n/a'} · tics ${num(G.ticRatio.value)} → ${G.ticRatio.ok ?? 'n/a'} · copies ${num(G.copyRate.value, 3)} → ${G.copyRate.ok ?? 'n/a'} · assistant ${num(G.assistantese.value)} → ${G.assistantese.ok ?? 'n/a'} · plancher ${G.floorLocal.value ?? '–'} → ${G.floorLocal.ok ?? 'n/a'}`,
     `  actives : ${r.active.map((p) => `${p} tromperie ${num(G.foolRateActive[p]?.value)} attribution ${num(G.attributionActive[p]?.value)}`).join(' · ')}`,
+    `  canary A12.2 : ${Object.entries(r.canary.personas).map(([p, g]) => `${p} ${num(g.fool)} (P≥0,20 ${num(g.pFoolAtLeast20)}) formules ${g.formulasStrict ?? 'n/a'} → ${g.pass ?? 'n/a'}`).join(' · ')} — ${r.canary.passing.length} passent`,
   ].join('\n')}\n`);
   return 0;
 }
 
-module.exports = { buildReport, renderHtml, contentGates, activePersonas, block, compareToBaseline, CONTENT_GATES, ABLATION_POINTS, main };
+module.exports = {
+  buildReport, renderHtml, contentGates, canaryGate, g8Cuts, activePersonas, block, compareToBaseline, CONTENT_GATES, ABLATION_POINTS,
+  canaryPersonas, CANARY_FILE, CANARY_FOOL, main,
+};
 
 runCli(module, main);

@@ -1,0 +1,343 @@
+'use strict';
+/**
+ * Openers and tics at the person's real rates (G8 B). Pure functions, no I/O.
+ *
+ * Opener diversity (G7 REPORT §6.4: one bot opened 37 % of its replies with its 3 most frequent first words, its
+ * person 14 %; DEV mining, eval/mine.js: a persona's top first word at 12 to 16 lines in 100 for 0.03 to 0.06 real):
+ *   the first word of each message (folded, GIF slots and lines without a word first left out). `openerTop3`
+ *   (PersonaRuntime, the index units in time order) measures the person's mean share of their 3 most frequent first
+ *   words in windows of N consecutive messages (OPENER_WINDOWS: the share depends on N); `openerDiversity` (post
+ *   pipeline) puts the candidate's messages after the persona's last ≤ OPENER_WINDOW own messages and, from
+ *   OPENER_MIN_N messages on, when the top-3 share runs above OPENER_RATIO × the person's at that N and a message of the
+ *   candidate opens with one of those words (a second use in the window at least), cuts that opener when it leaves
+ *   cleanly (post/repetition.js openerCut: an interjection, a word before a comma, a name before a 2nd person, a stressed
+ *   pronoun), else rejects the candidate (`opener-div`) — on the claim's last call it is kept (a style quota never
+ *   costs a silence).
+ *
+ * Tic insertion (G7 REPORT §2: tic ratio 0.54; G8 DEV replay: the mined tics at 1.75 × their rate, the formulas at
+ *   0.02 × theirs — the quota without a minimum and the "évite" hint keep them out at a run's start, and the persons'
+ *   names in front and discourse openers are what tell them apart): a formula that has a form to add (`insert`, data,
+ *   step 15; "{NAME}" = the first name of the person answered; `when`: what the line must start with) is added when the
+ *   persona uses it below its real rate: over its known own lines (≤ 500) plus the candidate's, floor(rate × n + φ)
+ *   uses are due (φ: a fixed phase per persona and formula, a systematic sample: unbiased, within one of rate × n),
+ *   never above its quota (floor(1.5 × rate × n)); at most one per reply, the most overdue; at the start of the first
+ *   message (`start`, an opener) or the end of the last one (`end`, before its final punctuation and emojis), where the
+ *   person puts it (TRAIN). Laughs are the plan's (post/forms.js), emojis too; the mined tics are left to the model
+ *   (one added would take the place of the model's own next one under the 40-message rule).
+ */
+
+const { fold, countWords, isGifSlot, emojiTokenRe, tidy } = require('./text');
+const { openerCut, compileTic, testRe, untag, formulaAllowance, DISCOURSE_OPENERS, FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX } = require('./repetition');
+const { laughRe } = require('./idiolect');
+const { hash32 } = require('../core/rng');
+
+/** @typedef {import('../types').Lexicon} Lexicon */
+/** @typedef {import('../types').LexiconTic} LexiconTic */
+/** @typedef {import('../types').Rng} Rng */
+
+// ───────────────────────────── openers ─────────────────────────────
+
+/** Own messages (with a first word) the opener diversity looks at, at most. */
+const OPENER_WINDOW = 40;
+/**
+ * Below this many messages (window + candidate) the top-3 share says nothing: no check. G8 repair 1 (DEV check n° 1:
+ * one persona opened 7 of its first 12 lines with its 3 most frequent first words, 0.58 against 0.34 for the person at
+ * 12 messages, and the rule, from 20 messages on, never acted in a run or a canary's first days): 10, with the person's
+ * share measured at 10 and 15 messages too (OPENER_WINDOWS) — the share of a short window is higher, so the comparison
+ * stays at the same N. A table without the small windows (measured before) keeps its own smallest one as the minimum.
+ */
+const OPENER_MIN_N = 10;
+/** The window sizes the person's top-3 share is measured at (interpolated between them). */
+const OPENER_WINDOWS = Object.freeze([10, 15, 20, 30, 40]);
+/** The persona's top-3 share may run up to this many times the person's. */
+const OPENER_RATIO = 1.5;
+
+/**
+ * The first word of a message, folded (letters, digits, inner apostrophes and hyphens; a leading "@" dropped); null for
+ * a GIF slot or a message that starts with something else (an emoji, punctuation).
+ * @param {string} line
+ * @returns {string|null}
+ */
+function firstWordOf(line) {
+  if (isGifSlot(line)) return null;
+  const t = untag(String(line ?? '')).trim().replace(/^@/, '');
+  const m = /^[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*['’]?/u.exec(t);
+  return m ? fold(m[0]).replace(/’/g, "'") : null;
+}
+
+/**
+ * Share of a window's messages opening with its 3 most frequent first words.
+ * @param {readonly string[]} words
+ */
+function top3Share(words) {
+  if (!words.length) return 0;
+  /** @type {Map<string, number>} */
+  const c = new Map();
+  for (const w of words) c.set(w, (c.get(w) ?? 0) + 1);
+  const top = [...c.values()].sort((a, b) => b - a).slice(0, 3);
+  return top.reduce((s, x) => s + x, 0) / words.length;
+}
+
+/**
+ * The person's mean top-3 share in windows of N consecutive messages, for each N of OPENER_WINDOWS (non-overlapping
+ * windows from the newest message back, at most `maxWindows` each: the person as they write now).
+ * @param {readonly string[]} firstWords  the person's messages' first words, oldest first (nulls left out before)
+ * @param {{ maxWindows?: number }} [o]
+ * @returns {Record<string, number>|null}  null with fewer messages than the largest window
+ */
+function openerTop3(firstWords, o = {}) {
+  const maxWindows = o.maxWindows ?? 100;
+  const largest = OPENER_WINDOWS[OPENER_WINDOWS.length - 1];
+  if (firstWords.length < largest) return null;
+  /** @type {Record<string, number>} */
+  const out = {};
+  for (const n of OPENER_WINDOWS) {
+    let sum = 0;
+    let k = 0;
+    for (let end = firstWords.length; end - n >= 0 && k < maxWindows; end -= n, k++) sum += top3Share(firstWords.slice(end - n, end));
+    out[String(n)] = k ? Math.round((sum / k) * 10_000) / 10_000 : 0;
+  }
+  return out;
+}
+
+/**
+ * The person's top-3 share at N messages, interpolated between the measured window sizes (clamped at both ends).
+ * @param {Readonly<Record<string, number>>} table @param {number} n
+ */
+function realTop3At(table, n) {
+  const sizes = OPENER_WINDOWS.filter((w) => Number.isFinite(table[String(w)]));
+  if (!sizes.length) return null;
+  if (n <= sizes[0]) return table[String(sizes[0])];
+  for (let i = 1; i < sizes.length; i++) {
+    if (n <= sizes[i]) {
+      const a = sizes[i - 1];
+      const b = sizes[i];
+      return table[String(a)] + ((n - a) / (b - a)) * (table[String(b)] - table[String(a)]);
+    }
+  }
+  return table[String(sizes[sizes.length - 1])];
+}
+
+/**
+ * @typedef {object} OpenerContext
+ * @property {readonly string[]} [ownOutputs]  the persona's last outputs, oldest first
+ * @property {Readonly<Record<string, number>>|null} [top3]  the person's top-3 shares (openerTop3); absent → no check
+ * @property {ReadonlySet<string>|null} [names]  folded first names (openerCut: a name before a 2nd person)
+ * @property {boolean} [lastCall]  the claim's last persona call: kept rather than rejected
+ * @property {(lines: string[]) => boolean} [accept]  G8 review: whether the lines after a cut still pass the formula
+ *   quotas (a cut may bring a formula over quota to the front: "bah t'as vu" → "t'as vu"); a refused cut is no clean cut
+ */
+
+/**
+ * G8 B: the opener diversity rule (see the header).
+ * @param {readonly string[]} lines  the candidate
+ * @param {OpenerContext} ctx
+ * @returns {{ lines: string[], reject: boolean, cut: number, kept: boolean, share: number|null, real: number|null, word: string|null }}
+ */
+function openerDiversity(lines, ctx) {
+  const none = { lines: [...lines], reject: false, cut: 0, kept: false, share: null, real: null, word: null };
+  if (!ctx.top3) return none;
+  // G8 repair 1: never below the smallest window the person's share was measured at (no extrapolation to short ones)
+  const measured = OPENER_WINDOWS.filter((w) => Number.isFinite(ctx.top3?.[String(w)]));
+  const minN = Math.max(OPENER_MIN_N, measured.length ? measured[0] : Infinity);
+  const hist = (ctx.ownOutputs ?? []).map(firstWordOf).filter((w) => w !== null).slice(-OPENER_WINDOW);
+  let out = [...lines];
+  let cut = 0;
+  for (let pass = 0; pass < 3; pass++) {
+    const cand = out.map(firstWordOf);
+    const words = /** @type {string[]} */ ([...hist, ...cand.filter((w) => w !== null)]);
+    const n = words.length;
+    const real = realTop3At(ctx.top3, n);
+    if (n < minN || real === null) return { ...none, lines: out, cut };
+    const share = top3Share(words);
+    if (share <= OPENER_RATIO * real + 1e-9) return { ...none, lines: out, cut, share, real };
+    /** @type {Map<string, number>} */
+    const counts = new Map();
+    for (const w of words) counts.set(w, (counts.get(w) ?? 0) + 1);
+    const top = new Set([...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 3).filter(([, c]) => c >= 2).map(([w]) => w));
+    const offending = cand.map((w, i) => (w !== null && top.has(w) ? i : -1)).filter((i) => i >= 0);
+    if (!offending.length) return { ...none, lines: out, cut, share, real };
+    // the cut opener's line: its new first word must not be another over-used one
+    let changed = false;
+    for (const i of offending) {
+      // the word as written (accents, case), for openerCut's regex
+      const raw = /^\s*@?([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*['’]?)/u.exec(untag(out[i]))?.[1];
+      if (!raw) continue;
+      const re = new RegExp(`^\\s*@?${raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu');
+      const c = openerCut(out[i], re, ctx.names ?? null);
+      if (c === null) continue;
+      const next = firstWordOf(c);
+      if (next !== null && top.has(next)) continue;
+      const after = out.map((l, j) => (j === i ? c : l));
+      if (ctx.accept && !ctx.accept(after)) continue;
+      out = after;
+      cut++;
+      changed = true;
+    }
+    if (!changed) {
+      const word = /** @type {string} */ (cand[offending[0]]);
+      if (ctx.lastCall) return { lines: out, reject: false, cut, kept: true, share, real, word };
+      return { lines: [...lines], reject: true, cut: 0, kept: false, share, real, word };
+    }
+  }
+  return { ...none, lines: out, cut };
+}
+
+// ───────────────────────────── tic insertion ─────────────────────────────
+
+/**
+ * Interjections (folded, letter runs collapsed: "heuuu" → "heu"): a line that already opens with one gets no tic in
+ * front of it; one of them as a formula's form is placed at the end of the message when the person puts it there.
+ */
+const INTERJECTIONS = new Set((
+  'bah ben beh bon euh heu eh oh ah aah oula oulah ohla olala ohlala ptn putain bordel merde mince puree wsh wesh frr '
+  + 'wtf what bruh omg damn hein han ahi aie pf pff ouf hm hmm mh mmh ah_yes oh_yes ah_bon bon_bah'
+).split(' ').map((s) => s.replace(/_/g, ' ')));
+/** Of those, the ones that close a message ("c'est nul hein"). */
+const END_INTERJECTIONS = new Set(['hein']);
+
+/** Folded with runs of a letter collapsed ("Heuuu" → "heu"). @param {string} s */
+const squash = (s) => fold(s).replace(/(\p{L})\1+/gu, '$1').trim();
+
+/**
+ * @typedef {object} InsertTic  one tic the pipeline may add
+ * @property {string} id
+ * @property {string} form  what is added ("{NAME}": the first name of the person answered)
+ * @property {'start'|'end'} at
+ * @property {number} rate  real rate per message
+ * @property {string} regex  the tic's regex (counts its uses)
+ * @property {boolean} formula  a formula (`mode`): its quota is floor(1.5 × rate × n), else the mined 40-message rule
+ * @property {string|null} when  a regex (folded line) the line must match first
+ */
+
+/**
+ * The tics of a lexicon the pipeline may add (see the header), with where the person puts them: `at` from the formula's
+ * kind (an opener at the start) or, for a mined interjection, from the person's real messages (`lines`: the index
+ * units' messages) — the end only when it sits there more often than at the start.
+ * @param {Lexicon|null|undefined} lexicon
+ * @param {readonly string[]} [lines]  the person's real messages (TRAIN)
+ * @returns {InsertTic[]}
+ */
+function insertableTics(lexicon, lines = []) {
+  /** @type {InsertTic[]} */
+  const out = [];
+  for (const t of lexicon?.tics ?? []) {
+    if (!(t.ratePerMsg > 0) || t.kind === 'laugh') continue;
+    const re = compileTic(t.regex);
+    if (!re) continue;
+    // a formula with a form to add (data): the mined tics are at their rate already (G8 DEV replay, 1.75 × theirs) and
+    // the model writes them on its own — one added would take the place of the model's next one (40-message rule)
+    const form = t.mode && t.insert ? t.insert : null;
+    if (!form) continue;
+    /** @type {'start'|'end'} */
+    let at = 'start';
+    if (t.kind !== 'opener' && form !== '{NAME}') {
+      let start = 0;
+      let end = 0;
+      for (const l of lines) {
+        const s = String(l ?? '').trim();
+        re.lastIndex = 0;
+        const m = re.exec(s);
+        re.lastIndex = 0;
+        if (!m) continue;
+        const before = /[\p{L}\p{N}]/u.test(s.slice(0, m.index).replace(emojiTokenRe(), ' '));
+        const after = /[\p{L}\p{N}]/u.test(s.slice(m.index + m[0].length).replace(emojiTokenRe(), ' '));
+        if (!before) start++;
+        else if (!after) end++;
+      }
+      at = end > start || (start + end === 0 && END_INTERJECTIONS.has(squash(form))) ? 'end' : 'start';
+    }
+    out.push({ id: t.id, form, at, rate: t.ratePerMsg, regex: t.regex, formula: Boolean(t.mode), when: t.when ?? null });
+  }
+  return out;
+}
+
+/** A fixed phase in [0, 1) per persona and tic (the systematic sample's). @param {string} key */
+const phaseOf = (key) => (hash32(key) + 0.5) / 4_294_967_296;
+
+/**
+ * @typedef {object} InsertContext
+ * @property {readonly InsertTic[]|null} [tics]
+ * @property {readonly string[]} [ownOutputs]  oldest first
+ * @property {string} [personaKey]  the phase's key (the persona's person id)
+ * @property {string|null} [addressee]  the first name of the person the reply answers ({NAME})
+ * @property {ReadonlySet<string>|null} [names]  folded first names (a name keeps its capital when a tic goes in front)
+ * @property {(lines: string[]) => boolean} [accept]  G8 review: whether the lines with the tic added still pass every
+ *   formula quota (the added form may be another formula's hit too — "bah" is a word formula of its own, "bah écoute"
+ *   one more —, or make one: a name in front of "qui…" is the "Prénom qui" caption); a refused one is not added
+ */
+
+/**
+ * G8 B: the most overdue tic added to the candidate (see the header), or the lines as they were.
+ * @param {readonly string[]} lines
+ * @param {InsertContext} ctx
+ * @returns {{ lines: string[], added: string|null }}
+ */
+function insertTic(lines, ctx) {
+  const tics = ctx.tics ?? [];
+  const texts = lines.filter((l) => !isGifSlot(l) && /[\p{L}\p{N}]/u.test(l.replace(emojiTokenRe(), ' ')));
+  if (!tics.length || !texts.length) return { lines: [...lines], added: null };
+  const history = (ctx.ownOutputs ?? []).map(untag).filter((l) => !isGifSlot(l) && l.trim()).slice(-FORMULA_WINDOW);
+  const recent = history.slice(-TIC_WINDOW);
+  const n = history.length + texts.length;
+  /** @type {{ t: InsertTic, gap: number, line: string, index: number }|null} */
+  let best = null;
+  for (const t of tics) {
+    const re = compileTic(t.regex);
+    if (!re || texts.some((l) => testRe(re, l))) continue;
+    const used = history.filter((l) => testRe(re, l)).length;
+    const due = Math.floor(t.rate * n + phaseOf(`${ctx.personaKey ?? ''}|${t.id}`));
+    if (used + 1 > due) continue;
+    // never above the tic's own quota (post/repetition.js)
+    const quota = t.formula ? formulaAllowance(t.rate, n) : Math.max(1, TIC_RATIO_MAX * t.rate * (recent.length + 1));
+    if ((t.formula ? used : recent.filter((l) => testRe(re, l)).length) + 1 > quota) continue;
+    const index = t.at === 'start' ? lines.findIndex((l) => texts.includes(l)) : lines.length - 1 - [...lines].reverse().findIndex((l) => texts.includes(l));
+    const added = withTic(lines[index], t, ctx);
+    if (added === null) continue;
+    if (ctx.accept && !ctx.accept(lines.map((l, i) => (i === index ? added : l)))) continue;
+    const gap = t.rate * n - used;
+    if (!best || gap > best.gap) best = { t, gap, line: added, index };
+  }
+  if (!best) return { lines: [...lines], added: null };
+  const b = best;
+  return { lines: lines.map((l, i) => (i === b.index ? b.line : l)), added: b.t.id };
+}
+
+/**
+ * The line with the tic added, or null when it does not fit there: the line already opens with an interjection, a
+ * laugh, a name or a mention (start), `when` does not match, {NAME} without an addressee or with the name already in
+ * the line.
+ * @param {string} line @param {InsertTic} t @param {InsertContext} ctx
+ * @returns {string|null}
+ */
+function withTic(line, t, ctx) {
+  const l = line.trim();
+  if (t.when && !new RegExp(t.when, 'i').test(fold(l))) return null;
+  let form = t.form;
+  if (form === '{NAME}') {
+    const name = ctx.addressee?.trim();
+    if (!name || fold(l).includes(fold(name))) return null;
+    form = name;
+  }
+  if (t.at === 'end') {
+    if (countWords(l) < 2) return null;
+    const m = /((?:\s*(?:[?!.…]+|<a?:\w+:\d+>|:\w{2,32}:|\p{Extended_Pictographic}\uFE0F?))*)\s*$/u.exec(l);
+    const tail = m ? m[1] : '';
+    const body = l.slice(0, l.length - (m ? m[0].length : 0)).replace(/[,;:]\s*$/, '');
+    return tidy(`${body} ${form}${tail}`);
+  }
+  const first = firstWordOf(l);
+  if (first === null || l.startsWith('@')) return null;
+  if (DISCOURSE_OPENERS.has(first) || INTERJECTIONS.has(squash(first)) || laughRe(true).test(first) || ctx.names?.has(first)) return null;
+  // the old first word loses the capital the line's casing gave it (a name, "I", an ALLCAPS word keep theirs)
+  const word = /^\p{L}[\p{L}\p{N}'’-]*/u.exec(l)?.[0] ?? '';
+  const letters = word.replace(/[^\p{L}]/gu, '');
+  const keep = !word || (letters.length >= 2 && letters === letters.toUpperCase()) || ctx.names?.has(fold(word)) || word === 'I';
+  const rest = keep ? l : l[0].toLowerCase() + l.slice(1);
+  return `${form} ${rest}`;
+}
+
+module.exports = {
+  firstWordOf, top3Share, openerTop3, realTop3At, openerDiversity, insertableTics, insertTic, withTic, phaseOf,
+  INTERJECTIONS, OPENER_WINDOW, OPENER_MIN_N, OPENER_WINDOWS, OPENER_RATIO,
+};

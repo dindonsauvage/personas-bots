@@ -117,6 +117,9 @@ test('step 15 on the synthetic export: train rates, dates, merge into the lexico
       camille: [
         { id: 'legende', kind: 'opener', pattern: '@?{NAME}\\s+qui', label: '« Prénom qui… »' },
         { id: 'hihi', kind: 'laugh', pattern: 'h+i+(?:h+i+)+', mode: 'remove' },
+        // G8 B: a class of openers ({INF}), and a formula with a form to add and its condition
+        { id: 'infinitif', kind: 'opener', pattern: '{INF}', label: 'un infinitif en tête' },
+        { id: 'prenom', kind: 'opener', pattern: '@?{NAME}', insert: '{NAME}', when: '^t' },
         ...(minedId ? [{ id: 'couvre', kind: 'word', pattern: 'zzzz', replaces: [minedId] }] : []),
       ],
       personne: [{ id: 'x', kind: 'word', pattern: 'x' }],
@@ -133,6 +136,12 @@ test('step 15 on the synthetic export: train rates, dates, merge into the lexico
     assert.ok(legend && legend.mode === 'reject' && legend.kind === 'opener' && legend.label === '« Prénom qui… »');
     assert.ok(/** @type {any} */ (legend).ratePerMsg > 0, 'the legend is measured on her train messages');
     assert.equal(after.tics.find((t) => t.id === 'hihi')?.mode, 'remove');
+    // G8 B: {INF} expanded, `insert` / `when` copied, the session casing table written (P in [0, 1], every "k/m" key)
+    const inf = /** @type {import('../../src/types').LexiconTic} */ (after.tics.find((t) => t.id === 'infinitif'));
+    assert.ok(hit(inf.regex, 'Manger des pâtes') && !hit(inf.regex, 'hier soir'));
+    assert.deepEqual([after.tics.find((t) => t.id === 'prenom')?.insert, after.tics.find((t) => t.id === 'prenom')?.when], ['{NAME}', '^t']);
+    assert.ok(after.casing && after.casing.start >= 0 && after.casing.start <= 1);
+    assert.deepEqual(Object.keys(/** @type {any} */ (after.casing).seq).sort(), ['0/1', '0/2', '0/3', '1/1', '1/2', '1/3', '2/2', '2/3', '3/3']);
     if (minedId) assert.ok(!after.tics.some((t) => t.id === minedId), 'a replaced mined tic is dropped');
     assert.ok(after.dates && after.dates.year > 0 && after.dates.clock > 0);
     // the style card still lists only mined tics
@@ -156,4 +165,18 @@ test('step 15 on the synthetic export: train rates, dates, merge into the lexico
   } finally {
     fs.rmSync(D.root, { recursive: true, force: true });
   }
+});
+
+test('G8 B: {INF} — French infinitives at the start of a message, not the usual nouns, adjectives and English words', () => {
+  const re = F.formulaRegex({ id: 'inf', kind: 'opener', pattern: '{INF}' }, F.namesSource(PEOPLE));
+  for (const s of ['Manger des pâtes', 'écouter ça', 'Être ou pas', 'Prendre le train', 'voir ça', 'dormir un peu', 'Croire en lui', 'jouer']) {
+    assert.ok(hit(re, s), `infinitive: ${s}`);
+  }
+  for (const s of ['hier soir', 'super', 'Histoire de fou', 'désir', 'je mange', 'premier', 'Never', 'Joueur', 'parlé', 'ok manger']) {
+    assert.ok(!hit(re, s), `not one: ${s}`);
+  }
+  assert.ok(compileTic(re) !== null);
+  // the schema: insert / when (a valid regex)
+  assert.ok(F.FormulaSchema.safeParse({ id: 'a', kind: 'opener', pattern: 'a', insert: 'bah', when: '^je(?![a-z])' }).success);
+  assert.ok(!F.FormulaSchema.safeParse({ id: 'a', kind: 'opener', pattern: 'a', when: '(' }).success);
 });

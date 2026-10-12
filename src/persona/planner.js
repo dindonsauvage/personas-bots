@@ -216,4 +216,4 @@ function normalizePlan(adjusted, original, stats) {
   return { ...adjusted, bucket, parts, estChars, twin: original.twin, noCommit: original.noCommit || adjusted.noCommit === true };
 }
 
-module.exports = { samplePlan, shiftBuckets, drawIndex, emoteOnlyRate, replyFormRates, BUCKETS };
+module.exports = { samplePlan, shiftBuckets, drawIndex, emoteOnlyRate, replyFormRates, bucketProbs, BUCKETS };

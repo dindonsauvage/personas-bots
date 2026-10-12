@@ -4,16 +4,23 @@
  * 1. merge or truncate lines to `plan.parts` (±1 tolerated);
  * 2. total words > p95 × 1.3 → cut at a sentence boundary (`trimToLastSentence`, ported from b4d1674); a line
  *    with no boundary inside the budget is dropped, never cut mid-sentence (AMENDMENTS A11.1);
- * 3. a single line, with `plan.parts ≥ 2`, longer than p75 → split at `.`/`?`/`!`/` mais `, never on commas.
+ * 3. (G8 B, G8 repair 1: a single line with `plan.parts ≥ 2` was split here at a sentence end or a clause boundary.)
+ *    G8 repair 2: no longer here — `fillParts` splits at the end of the candidate pipeline, where the new messages are
+ *    checked against step 5 (a split here gave step 5 new message starts, and later steps removed its pieces).
  * G7: before 1., when the reply must be one message (`o.oneMessage`: the plan asks for one, or the person's
  * multi-message quota is used up), its text lines are joined (`joinText`) and 3. does not split.
  * GIF slot lines count as parts but are never merged, cut or split.
+ * G8 (G7 REPORT §6.1: replies of ≤ 2 words fooled the judges at 0.29, of ≥ 7 words at 0.08; the plan's length is drawn
+ * from the person's real replies in the context type): `enforceLength`, right after `shape`, holds the plan's length —
+ * a candidate longer than the plan's bucket by more than a margin (LENGTH_MARGIN) loses its last messages, or the end
+ * of its line at a sentence boundary (. ! ? …), when that leaves it within the limit; otherwise it is rejected (`long`).
  */
 
 /** @typedef {import('../types').Plan} Plan */
 /** @typedef {import('../types').PersonStats} PersonStats */
 
-const { countWords, isGifSlot } = require('./text');
+const { countWords, isGifSlot, emojiTokenRe } = require('./text');
+const { endsDangling, continuesPrevious } = require('./dangling');
 
 /** Indexes in the 21-point quantile arrays (q0, q5, …, q100). */
 const Q50 = 10;
@@ -51,24 +58,160 @@ function trimToLastSentence(text) {
  * @param {Plan} plan
  * @param {PersonStats} stats
  * @param {Set<string>} [flags]  receives 'long' when the length cut fired, 'multi' when the text lines became one
- * @param {{ oneMessage?: boolean }} [o]  G7: the reply must be one message (the plan asks for one, or the person's
+ * @param {{ oneMessage?: boolean, maxParts?: number }} [o]  G7: the reply must be one message (the plan asks for one, or the person's
  *   multi-message quota is used up, post/forms.js multiAllowed): its text lines are joined when they fit the budget
- *   together (else the budget cut keeps the first ones), and a long line is never split
+ *   together (else the budget cut keeps the first ones), and a long line is never split. `maxParts` (G8 review): the
+ *   messages the claim reserved — a plan the multi-message balance raised by one keeps no extra tolerance beyond them
+ *   (the Director drops what exceeds its reservation)
  * @returns {string[]}
  */
 function shape(lines, plan, stats, flags, o = {}) {
-  const budget = Math.max(1, Math.round((stats.length.words[Q95] ?? 20) * LENGTH_SLACK));
+  // G8 repair 1: the word budget never below the plan's own length limit (enforceLength's) — the person's per-message
+  // p95 × 1.3 (13 to 25 words) cut the reply of a plan drawn long (21–45 words) before the plan's rule could judge it
+  const budget = Math.max(1, Math.round((stats.length.words[Q95] ?? 20) * LENGTH_SLACK), lengthLimit(plan.bucket));
   let out = o.oneMessage ? joinText(lines, budget, flags) : lines;
-  out = fitParts(out, plan.parts, stats.length.words[Q50] ?? 5);
+  out = fitParts(out, plan.parts, stats.length.words[Q50] ?? 5, o.maxParts ?? Infinity);
   const cut = cutToBudget(out, budget);
   if (cut.length !== out.length || cut.some((l, i) => l !== out[i])) flags?.add('long');
   // G7 review: lines too long to join before the cut may leave two (the second trimmed to a sentence): one message
   // still, they fit the budget together now
-  out = o.oneMessage ? joinText(cut, budget, flags) : cut;
-  if (!o.oneMessage && out.length === 1 && plan.parts >= 2 && !isGifSlot(out[0]) && countWords(out[0]) > (stats.length.words[Q75] ?? 10)) {
-    out = splitSentences(out[0], plan.parts);
+  // G8 repair 2: a plan of ≥ 2 messages answered in one line is no longer split here but at the end of the pipeline
+  // (fillParts): a split made here gave new message starts to step 5 (« Trop tard » / « j'ai déjà… » rejected for an
+  // opener formula the one line did not hold) and pieces later steps removed (a laugh the plan did not draw, an
+  // interjection at quota: DEV check n° 2, 5 clause splits, all back to one message)
+  return o.oneMessage ? joinText(cut, budget, flags) : cut;
+}
+
+/**
+ * G8 repair 2 (DEV check n° 2: replies of several messages 0.194 against 0.304 expected — the model wrote one line for
+ * 18 of the 35 first answers to a plan of ≥ 2 messages, and the shape step's splits never survived): the plan's
+ * messages hold at the end of the candidate pipeline, after every cut and quota, before the session casing. While the
+ * candidate has fewer messages than `target`, its longest text line that has a boundary is split there — a sentence end
+ * (. ! ? …, and « mais » in a line longer than `maisWords`), else a clause boundary (clauseCut: a comma, a connector, an
+ * opening interjection) — and the split is kept only when `accept` takes the new messages as they are (the pipeline:
+ * step 5 again, untouched — no formula opening a new message over its quota, no tic left alone) and the last message does
+ * not dangle. A line without such a boundary stays one message.
+ * @param {readonly string[]} lines  the candidate (GIF slots are messages, never split)
+ * @param {number} target  the messages the plan asks for (≤ what the claim reserved)
+ * @param {{ accept?: (lines: string[]) => boolean, maisWords?: number, names?: ReadonlySet<string> }} [o]
+ * @returns {{ lines: string[], split: number }}
+ */
+function fillParts(lines, target, o = {}) {
+  let out = [...lines];
+  let split = 0;
+  const accept = o.accept ?? (() => true);
+  while (out.length < Math.min(4, target)) {
+    const order = out.map((l, i) => ({ i, w: isGifSlot(l) ? -1 : countWords(l) })).filter((x) => x.w > 0).sort((a, b) => b.w - a.w || a.i - b.i);
+    let done = false;
+    for (const { i } of order) {
+      for (const pieces of splitsOf(out[i], o.maisWords ?? 10)) {
+        const next = [...out.slice(0, i), ...pieces, ...out.slice(i + 1)];
+        const lastText = [...next].reverse().find((l) => !isGifSlot(l)) ?? '';
+        if (endsDangling(lastText, { names: o.names })) continue;
+        if (!accept(next)) continue;
+        out = next;
+        split++;
+        done = true;
+        break;
+      }
+      if (done) break;
+    }
+    if (!done) break;
+  }
+  return { lines: out, split };
+}
+
+/**
+ * G8 repair 2: the ways one line may become two messages, the most natural first: its sentences (two balanced groups),
+ * then its best clause cut (clauseCut).
+ * @param {string} line @param {number} maisWords  « mais » splits a line longer than this
+ * @returns {[string, string][]}
+ */
+function splitsOf(line, maisWords) {
+  /** @type {[string, string][]} */
+  const out = [];
+  const s = splitSentences(line, 2, { mais: countWords(line) > maisWords });
+  if (s.length === 2) out.push([s[0], s[1]]);
+  const c = clauseCut(line);
+  if (c && !out.some(([a]) => a === c[0])) out.push(c);
+  // each message has words (an emoji is placed by the emoji rule, never split off here), and the second does not hang
+  // on the first (« Putain » / « de merde »), unless it opens on one of the connectors a message opens with
+  return out.filter(([a, b]) => hasWords(a) && hasWords(b) && (!continuesPrevious(b) || CONNECTOR_START_RE.test(b)));
+}
+
+/** @param {string} s */
+const hasWords = (s) => countWords(s.replace(emojiTokenRe(), ' ')) > 0;
+/** G8 repair 2: a message opening on a connector of CLAUSE_CONNECTOR_RE (« parce que… », « car… »). */
+const CONNECTOR_START_RE = /^\s*(?:mais|genre|parce\s+que|pcq|psk|donc|du\s+coup|dcp|en\s+vrai|sinon|car|apr[eè]s|enfin|bref)(?![\p{L}\p{N}])/iu;
+
+/**
+ * G8 repair 1: the connectors a second message may open with (TRAIN, eval index units: 13 % of the real replies of ≥ 2
+ * messages open their second message with one of these).
+ */
+const CLAUSE_CONNECTOR_RE = /\s+(?=(?:mais|genre|parce\s+que|pcq|psk|donc|du\s+coup|dcp|en\s+vrai|sinon|car|apr[eè]s|enfin|bref)(?![\p{L}\p{N}]))/giu;
+/** G8 repair 1: an interjection or a laugh that opens a line and may be a message of its own (TRAIN: 12 % of them). */
+const LEAD_INTERJECTION_RE = /^((?:ah\s+(?:ouais|bon|oui)|oh\s+(?:putain|ptn|la)|ah|oh|eh|bah|ben|beh|bon|euh|heu|ouais|ouai|oui|non|nan|wsh|wesh|ptn|putain|bordel|merde|mdr+|ptdr+|xd+|lol|jpp|ok|okay|(?:ha){2,}h?)[!?.…]*)\s+(?=\S)/iu;
+
+/**
+ * G8 repair 1: a line of a plan of ≥ 2 messages cut into `parts` messages at clause boundaries, where people split a
+ * thought (TRAIN, eval index units of ≥ 2 messages: the first message has ≤ 2 words in 37 % of them, the first never
+ * ends on a comma — the comma goes —, the second opens with a connector in 13 %, the first is an interjection or a laugh
+ * in 12 %): a comma first (the cut nearest the middle), else before a connector, else after an opening interjection;
+ * the first piece keeps ≥ 1 word, the second ≥ 2. The longest piece is cut again while the plan asks for more. A line
+ * without such a boundary stays one message.
+ * @param {string} line
+ * @param {number} parts
+ * @returns {string[]}
+ */
+function splitClauses(line, parts) {
+  /** @type {string[]} */
+  const out = [line.trim()];
+  while (out.length < parts) {
+    /** @type {{ i: number, pieces: [string, string] }|null} */
+    let best = null;
+    out.forEach((piece, i) => {
+      const c = clauseCut(piece);
+      if (c && (!best || countWords(piece) > countWords(out[best.i]))) best = { i, pieces: c };
+    });
+    if (!best) break;
+    const b = /** @type {{ i: number, pieces: [string, string] }} */ (best);
+    out.splice(b.i, 1, ...b.pieces);
   }
   return out;
+}
+
+/**
+ * The best clause cut of one piece (see splitClauses), or null.
+ * @param {string} s
+ * @returns {[string, string]|null}
+ */
+function clauseCut(s) {
+  const t = s.trim();
+  if (countWords(t) < 3) return null;
+  /** @type {[string, string][]} */
+  const commas = [];
+  for (const m of t.matchAll(/,\s+/g)) {
+    const i = m.index ?? 0;
+    if (/\d$/.test(t.slice(0, i)) && /^\d/.test(t.slice(i + m[0].length))) continue;
+    commas.push([t.slice(0, i).trim(), t.slice(i + m[0].length).trim()]);
+  }
+  /** @type {[string, string][]} */
+  const connectors = [];
+  for (const m of t.matchAll(CLAUSE_CONNECTOR_RE)) {
+    const i = m.index ?? 0;
+    connectors.push([t.slice(0, i).trim(), t.slice(i).trim()]);
+  }
+  /** @type {[string, string][]} */
+  const leads = [];
+  const lead = LEAD_INTERJECTION_RE.exec(t);
+  if (lead) leads.push([lead[1].trim(), t.slice(lead[0].length).trim()]);
+  // before a connector, two words at least on its left ("bien mais non" stays one message, G8 B)
+  for (const [cuts, minLeft] of /** @type {[[string, string][], number][]} */ ([[commas, 1], [connectors, 2], [leads, 1]])) {
+    const ok = cuts.filter(([a, b]) => countWords(a) >= minLeft && countWords(b) >= 2);
+    if (!ok.length) continue;
+    return ok.sort((x, y) => Math.abs(countWords(x[0]) - countWords(x[1])) - Math.abs(countWords(y[0]) - countWords(y[1])))[0];
+  }
+  return null;
 }
 
 /**
@@ -99,11 +242,14 @@ function joinText(lines, budget, flags) {
  * @param {string[]} lines
  * @param {number} parts
  * @param {number} mergeMaxWords
+ * @param {number} [maxParts]  G8 review: the messages the claim reserved (default: no limit beyond parts + 1)
  */
-function fitParts(lines, parts, mergeMaxWords) {
-  if (lines.length <= parts + 1) return lines;
+function fitParts(lines, parts, mergeMaxWords, maxParts = Infinity) {
+  // G8 review: the ±1 tolerance never goes beyond the messages the claim reserved (`maxParts`)
+  const top = Math.max(1, Math.min(parts + 1, maxParts));
+  if (lines.length <= top) return lines;
   const out = [...lines];
-  while (out.length > parts) {
+  while (out.length > Math.min(parts, top)) {
     let best = -1;
     let bestWords = Infinity;
     for (let i = 0; i + 1 < out.length; i++) {
@@ -117,7 +263,7 @@ function fitParts(lines, parts, mergeMaxWords) {
     if (best < 0) break;
     out.splice(best, 2, `${out[best]} ${out[best + 1]}`);
   }
-  return out.length <= parts + 1 ? out : out.slice(0, parts);
+  return out.length <= top ? out : out.slice(0, Math.min(parts, top));
 }
 
 /** A cut that ends like a finished message: final punctuation, a closing bracket/quote or an emoji. */
@@ -183,11 +329,12 @@ function firstWords(s, n) {
  * segments than parts, neighbours are grouped so that the groups stay balanced.
  * @param {string} line
  * @param {number} parts
+ * @param {{ mais?: boolean }} [o]  G8 B: split before " mais " too (default true)
  * @returns {string[]}
  */
-function splitSentences(line, parts) {
+function splitSentences(line, parts, o = {}) {
   const segs = line
-    .split(/(?<=[.?!…])\s+|\s+(?=mais\s)/iu)
+    .split(o.mais === false ? /(?<=[.?!…])\s+/u : /(?<=[.?!…])\s+|\s+(?=mais\s)/iu)
     .map((s) => s.trim())
     .filter(Boolean);
   if (segs.length <= 1) return [line];
@@ -212,4 +359,74 @@ function splitSentences(line, parts) {
   return groups;
 }
 
-module.exports = { shape, trimToLastSentence, fitParts, cutToBudget, splitSentences, joinText };
+/** G8: the largest word count of each bucket (§3; XL is open). @type {Readonly<Record<import('../types').Bucket, number>>} */
+const BUCKET_UPPER = Object.freeze({ XS: 3, S: 8, M: 20, L: 45, XL: Infinity });
+
+/**
+ * G8: words a candidate may have above its plan's bucket: max(2, ⌈0.3 × the bucket's upper bound⌉) — XS 3 + 2, S 8 + 3,
+ * M 20 + 6, L 45 + 14 (a reply a little longer than planned reads fine; one twice as long is the "prepared" reply).
+ * @param {import('../types').Bucket} bucket
+ */
+function lengthLimit(bucket) {
+  const up = BUCKET_UPPER[bucket] ?? BUCKET_UPPER.S;
+  return Number.isFinite(up) ? up + Math.max(2, Math.ceil(0.3 * up)) : Infinity;
+}
+
+/**
+ * G8: the plan's length enforced (see the header). Cuts keep whole messages first (the last ones go), then a sentence
+ * boundary inside the first message that crosses the limit; never a comma or a word (A11.1: no line cut mid-sentence).
+ * @param {string[]} lines  the candidate after shape
+ * @param {import('../types').Bucket} bucket  the bucket the limit comes from (the plan's)
+ * @returns {{ lines: string[], cut: boolean, reject: 'long'|null, words: number, limit: number }}
+ */
+function enforceLength(lines, bucket) {
+  const limit = lengthLimit(bucket);
+  const words = lines.filter((l) => !isGifSlot(l)).reduce((s, l) => s + countWords(l), 0);
+  if (words <= limit) return { lines, cut: false, reject: null, words, limit };
+  /** @type {string[]} */
+  const out = [];
+  let used = 0;
+  for (const line of lines) {
+    if (isGifSlot(line)) {
+      out.push(line);
+      continue;
+    }
+    const w = countWords(line);
+    if (used + w <= limit) {
+      out.push(line);
+      used += w;
+      continue;
+    }
+    // the line that crosses the limit: its longest head ending on a sentence boundary that fits
+    const head = sentenceHead(line, limit - used);
+    if (head) {
+      out.push(head);
+      used += countWords(head);
+    }
+    break;
+  }
+  if (used === 0) return { lines, cut: false, reject: 'long', words, limit };
+  return { lines: out, cut: true, reject: null, words: used, limit };
+}
+
+/**
+ * The longest head of `line` that ends on a sentence boundary (. ! ? … then a space) and has 1..maxWords words; null
+ * when there is none.
+ * @param {string} line @param {number} maxWords
+ */
+function sentenceHead(line, maxWords) {
+  if (maxWords < 1) return null;
+  let best = null;
+  for (const m of line.matchAll(/[.!?…]+(?=\s)/g)) {
+    const head = line.slice(0, (m.index ?? 0) + m[0].length).trim();
+    const w = countWords(head);
+    if (w >= 1 && w <= maxWords) best = head;
+    if (w > maxWords) break;
+  }
+  return best;
+}
+
+module.exports = {
+  shape, trimToLastSentence, fitParts, cutToBudget, splitSentences, splitClauses, clauseCut, joinText, enforceLength,
+  lengthLimit, sentenceHead, fillParts, splitsOf, BUCKET_UPPER, Q75,
+};

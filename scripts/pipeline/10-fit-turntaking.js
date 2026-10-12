@@ -118,11 +118,13 @@ function fingerprint(ctx) {
   const m04 = requireManifest(ctx.args.dataDir, '04', '10');
   const m05 = requireManifest(ctx.args.dataDir, '05', '10');
   const people = readJsonIfExists(ctx.paths.people);
+  // G7 FIX7A §4 (applied G8 B): the fit reads the lexicon's `terms` only (core/features.js `topic`): the fingerprint
+  // hashes them alone, so step 15 (formula tics, dates, casing in the same file) never makes step 10 stale
   /** @type {Record<string, string>} */
   const lexicons = {};
   for (const p of /** @type {{ personId: string }[]} */ (people?.persons ?? [])) {
-    const h = hashFile(lexiconFile(ctx.paths.statsDir, p.personId));
-    if (h) lexicons[p.personId] = h;
+    const lx = readJsonIfExists(lexiconFile(ctx.paths.statsDir, p.personId));
+    if (lx) lexicons[p.personId] = hashJson(lx.terms ?? []);
   }
   const inputs = {
     split: m04.outputHash,

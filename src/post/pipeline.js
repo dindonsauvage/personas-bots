@@ -19,6 +19,28 @@
  * the plan did not draw that cannot be cut is kept (forms.js `laugh-kept`) rather than costing a silence; a repeated
  * short reply is quoted in the regeneration cue, and so is a reply rejected for a formula ("Ta réponse « … » ne va pas :
  * réécris-la autrement, sans …": naming the formula alone kept it in the regeneration)
+ * G8 (G7 REPORT §6): right after step 3 the plan's length holds (shape.js enforceLength: a candidate longer than its
+ * bucket by more than a margin is cut at a message or sentence boundary, else rejected `long` — kept on the
+ * regeneration, `long-kept`, G8 review); an emoji never leads a
+ * line with words (forms.js placeEmojis, after the forms step and again after step 5); step 5 cuts an opener formula over
+ * quota that leaves cleanly (`opener:<id>`); after step 5 the echo rules (echo.js echoBudget: an echo line goes, and the
+ * persona's echo share stays within 1.3 × the person's — `echo-line`, `echo-cut`, else `echo`) and the assistant-tone
+ * quota (`assistantese`: the person's real rate of the lexicon's phrases, the formula quota's mechanics; a line that holds
+ * one goes when other words are left); the regeneration asks for a reaction rather than a rewrite (G8 repair 1: with the
+ * claim's plan when the rejections cannot recur on the last call, regenKeepsPlan; else a short one).
+ * G8 B (G7 REPORT §6.4, §2 tic ratio): after the assistant-tone quota, a tic the persona uses below the person's real
+ * rate is added (post/tics.js insertTic, `tic-add:<id>`); the opener diversity holds (openerDiversity: an over-used
+ * first word is cut when it leaves cleanly, `opener-div-cut`, else the candidate is rejected, `opener-div` — kept on the
+ * regeneration, `opener-div-kept`); last, the message starts get the session casing (forms.js applySessionCasing:
+ * P(lowercase | the persona's last messages of the session), step 15's table). A GIF the persona sent within its known
+ * outputs is sent again only within the person's real reuse rate (gifs.js recentGifKeys, at the selection and step 9).
+ * G8 repair 2 (DEV check n° 2: 10 silences in 108 cases, replies of several messages 0.19 for 0.30): a formula over
+ * quota or an invented date costs its message or its phrase rather than the reply when the rest stands on its own
+ * (repetition.js `formula-line:<id>`, dates.js `date-cut`, at every call); no rule leaves a reply that continues a
+ * dropped message (dangling.js standsAlone); the plan's messages hold at the end, before the casing (shape.js fillParts,
+ * `parts-split`: a sentence end or a clause boundary whose new messages pass step 5 untouched); a reply rejected for its
+ * echo is asked again without the words it echoed (named in the cue). The composer judges the first answer again by the
+ * last call's rules when the regeneration leaves no survivor (composer.js firstAgain).
  * Selection (`selectCandidates`): a majority `[rien]` among the VALID candidates is silence (invalid ones —
  * truncated, empty, unusable reaction — abstain, AMENDMENTS A7.7); otherwise the best non-rejected candidate with
  * S ≥ threshold_P, a candidate of the form the plan drew (an emote alone, a GIF) first; no survivor → regenerate
@@ -49,20 +71,21 @@
 
 const { parseGrammar, resolveReaction } = require('./grammar');
 const { clean } = require('./clean');
-const { shape } = require('./shape');
+const { shape, enforceLength, fillParts, Q75 } = require('./shape');
 const { idiolect } = require('./idiolect');
-const { repetitionCheck, formulasAtQuota, compileTic } = require('./repetition');
+const { repetitionCheck, formulasAtQuota, compileTic, formulaAllowance, FORMULA_WINDOW } = require('./repetition');
 const { trimInventedDates } = require('./dates');
 const { anticopy } = require('./anticopy');
-const { scoreBreakdown, assistanteseHits } = require('./score');
-const { echoExcess } = require('./echo');
-const { resolveGifs } = require('./gifs');
+const { scoreBreakdown, assistanteseHits, withNeDropped } = require('./score');
+const { echoExcess, echoBudget, echoAllowance, echoedWords } = require('./echo');
+const { resolveGifs, recentGifKeys } = require('./gifs');
 const { resolveEmojis } = require('./emojis');
 const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
-const { applyPlanForms, sendableEmojis, multiAllowed } = require('./forms');
+const { applyPlanForms, sendableEmojis, multiAllowed, placeEmojis, applySessionCasing } = require('./forms');
 const { dropDangling, namesOf } = require('./dangling');
-const { isGifSlot, countWords, bucketOf, bucketIndex, formOfLines, formOfPlan } = require('./text');
+const { insertTic, openerDiversity, firstWordOf } = require('./tics');
+const { isGifSlot, countWords, bucketOf, bucketIndex, formOfLines, formOfPlan, fold } = require('./text');
 
 /** The plan with the A11.1 `emoteOnly` draw (planner.js; to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
 
@@ -103,7 +126,17 @@ const STEPS = Object.freeze([
  * @property {readonly number[]|null} [ownReplyParts]  G7: messages of each of the persona's earlier replies, oldest
  *   first (≤ 500; the multi-message quota, post/forms.js multiAllowed); absent → no quota
  * @property {string|null} [lastText]  the message the reply answers (the claim's anchor, else the last turn of
- *   someone else): the score's echo term (post/echo.js)
+ *   someone else): the score's echo term and the G8 echo rules (post/echo.js)
+ * @property {import('./echo').EchoLedger|null} [echoLedger]  G8: the persona's sent replies and their summed echo share
+ *   (PersonaRuntime.echoLedger, the composer adds each reply it sends); absent → no echo budget (the line rule only)
+ * @property {number} [maxParts]  G8 review: the messages the claim reserved (the Director sends no more): shape's ±1
+ *   tolerance and the typo correction stay within them once the multi-message balance raised plan.parts; absent → plan.parts + 1
+ * @property {import('../types').Bucket} [lengthBucket]  G8: the bucket of the length limit (shape.js enforceLength);
+ *   default plan.bucket (the regeneration asks for a short reaction and keeps the claim's plan as its limit)
+ * @property {{ model: import('./forms').CasingModel, history?: readonly boolean[] }|null} [casing]  G8 B: the session
+ *   casing (forms.js applySessionCasing) — the person's model and the lowercase flags of the persona's last messages of
+ *   the session (forms.js sessionCasing); absent → the idiolect's per-line draw stays
+ * @property {string|null} [addressee]  G8 B: the first name of the person the reply answers (a `{NAME}` tic, tics.js)
  * @property {import('./repetition').RealRates|null} [realRates]  the person's real reply rates (A11.1 caps)
  * @property {{ has(h: string): boolean }|null} [copyset]
  * @property {{ target: string[] }[]} [shots]
@@ -113,6 +146,8 @@ const STEPS = Object.freeze([
  * @property {number} [threshold]  threshold_P (10th percentile of S on real dev replies); absent = no threshold
  * @property {boolean} [isRegen]  this is the one regeneration: no survivor → silence
  * @property {number} [regenTempBump]  generation.regenTempBump (default 0.1)
+ * @property {'short'|'keep'} [regenPlan]  G8 repair 1: generation.regenPlan, the regeneration's plan (regenKeepsPlan;
+ *   default 'short')
  * @property {Mode|null} [mode]
  * @property {ModeContext} [modeCtx]
  * @property {GifBank|null} [gifs]
@@ -135,6 +170,7 @@ const STEPS = Object.freeze([
  * @property {number} rep
  * @property {ScoreBreakdown|null} score
  * @property {number} S  −Infinity unless scored
+ * @property {number|null} [echo]  G8: the echo share of the lines kept (post/echo.js echoShare; null: no content word)
  */
 
 /**
@@ -146,9 +182,10 @@ const STEPS = Object.freeze([
 
 /**
  * @typedef {object} PostMeta  trace material: ids, reasons and numbers only, never text
- * @property {{ index: number, kind: Candidate['kind'], reject: string|null, S: number|null, flags: string[] }[]} candidates
+ * @property {{ index: number, kind: Candidate['kind'], reject: string|null, S: number|null, flags: string[], echo?: number|null }[]} candidates
  * @property {number|null} winner
  * @property {string[]} blocked  reasons of the winners refused by finalize (moderation, empty)
+ * @property {boolean} [fallback]  G8 repair 2: the composer's second look at the first answer under the last call's rules
  */
 
 /**
@@ -220,7 +257,18 @@ function runCandidate(raw, ctx, index = 0) {
 
   // 3. shape — G7: one message when the plan asks for one or the person's multi-message quota is used up (forms.js)
   const oneMessage = ctx.plan.parts === 1 || !multiAllowed(ctx.ownReplyParts, ctx.realRates?.multi);
-  lines = shape(lines, ctx.plan, ctx.stats, flags, { oneMessage });
+  lines = shape(lines, ctx.plan, ctx.stats, flags, { oneMessage, maxParts: ctx.maxParts });
+  // G8 (G7 REPORT §6.1): the plan's length holds — cut at a message or sentence boundary, else rejected
+  const len = enforceLength(lines, ctx.lengthBucket ?? ctx.plan.bucket);
+  // G8 review: on the claim's last call a reply that cannot be cut at a message or sentence boundary is kept (a style
+  // draw never costs a silence there, like a laugh or an opener: G8 DEV stub replay, 6 of the 41 silences were `long`
+  // regenerations); the regeneration already asked for a short reaction
+  if (len.reject && ctx.isRegen) flags.add('long-kept');
+  else if (len.reject) return rejected('long', lines);
+  if (len.cut) {
+    flags.add('long-cut');
+    lines = len.lines;
+  }
   step('shape', lines);
   const assistantesePre = assistanteseHits(lines, ctx.assistantese);
 
@@ -242,14 +290,20 @@ function runCandidate(raw, ctx, index = 0) {
   const pf = applyPlanForms(lines, ctx.plan, {
     laughForms: ctx.stats.laughs.forms, banter, rng: ctx.rng.fork('forms', regen, index),
     emojis: sendableEmojis(ctx.stats.emoji.repertoire, ctx.guildEmojis), laughAt: ctx.realRates?.laughAt ?? null,
+    // G8: where the person's emojis sit; one message when the shape step made one; the case draw of a moved emoji's line
+    emojiAt: ctx.realRates?.emojiAt ?? null, parts: oneMessage ? 1 : ctx.plan.parts, lowerStart: ctx.stats.casing.lowerStart,
     // a laugh / an emoji step 5 would cut again (a formula at quota) is never added (only computed when one may be)
     blocked: ctx.plan.laugh === true || /** @type {PlanA11} */ (ctx.plan).emoji === true
       ? formulasAtQuota(ctx.ownOutputs ?? [], ctx.lexicon).map((t) => compileTic(t.regex)).filter((re) => re !== null)
       : [],
     // G7 repair 1: on the regeneration a laugh that cannot be cut is kept rather than costing a silence
     lastCall: Boolean(ctx.isRegen),
+    // G8 B: with the session casing (it redraws every message start last), a drawn laugh may go in front
+    startOk: Boolean(ctx.casing?.model),
+    names: new Set([...namesOf([ctx.firstName, ...(ctx.labels ?? [])])].map(fold)),
   });
-  for (const f of pf.flags) if (f === 'laugh-only' || f === 'laugh-kept') flags.add(f);
+  // G8 repair 2: `laugh-cut` kept too (the eval traces what undid a message: DEV check n° 2 §4)
+  for (const f of pf.flags) if (f === 'laugh-only' || f === 'laugh-kept' || f === 'laugh-cut' || f === 'emoji-moved') flags.add(f);
   if (pf.reject) return rejected(pf.reject, lines);
   lines = pf.lines;
   step('forms', lines);
@@ -261,11 +315,17 @@ function runCandidate(raw, ctx, index = 0) {
   if (metaBot(lines, ctx)) return rejected('meta-bot', lines);
 
   // 5. repetition
+  const names = namesOf([ctx.firstName, ...(ctx.labels ?? [])]);
   const rep = repetitionCheck(lines, {
     ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, recentTexts: ctx.recentTexts, twinTexts: ctx.twinTexts,
-    lexicon: ctx.lexicon, realRates: ctx.realRates,
+    lexicon: ctx.lexicon, realRates: ctx.realRates, names, lastCall: Boolean(ctx.isRegen),
   });
   lines = rep.lines;
+  // G8: the opener formulas over quota cut instead of a regeneration (data ids)
+  for (const id of rep.openerCuts ?? []) flags.add(`opener:${id}`);
+  // G8 repair 2: the messages of a formula over quota dropped instead of a regeneration; a tic removed at a line's edge
+  for (const id of rep.formulaLineCuts ?? []) flags.add(`formula-line:${id}`);
+  if (rep.ticCut) flags.add('tic-cut');
   step('repetition', lines);
   if (rep.reject) {
     // G7: which formula was over quota (a data id, never text): the regeneration cue names it, the meta counts it
@@ -288,12 +348,93 @@ function runCandidate(raw, ctx, index = 0) {
   // G7 (G6 REPORT §4 item 5): no message ends on a dangling function word ("Prénom qui"), whatever cut it there — the
   // model's stop, a tic, a laugh or an emoji removed at the end of a line: such a line goes, or the candidate when no
   // other line is left (post/dangling.js)
-  const dg = dropDangling(lines, isGifSlot, { names: namesOf([ctx.firstName, ...(ctx.labels ?? [])]) });
+  const dg = dropDangling(lines, isGifSlot, { names });
   if (dg.dangling) return { ...rejected('dangling', lines), rep: rep.rep };
   if (dg.dropped) {
     flags.add('dangling');
     lines = dg.lines;
   }
+  // G8: a tic or a laugh cut from the start of a line may have left an emoji there: moved again
+  const placed = placeEmojis(lines, {
+    at: ctx.realRates?.emojiAt ?? null, parts: oneMessage ? 1 : ctx.plan.parts, u: ctx.rng.fork('emoji-place', regen, index).u(),
+    lowerStart: ctx.stats.casing.lowerStart, uCase: ctx.rng.fork('emoji-case', regen, index).u(),
+  });
+  if (placed.moved) {
+    flags.add('emoji-moved');
+    lines = placed.lines;
+  }
+  // G8 (G7 REPORT §6.2): an echo line goes; the persona's echo share stays within 1.3 × the person's (post/echo.js)
+  const eb = echoBudget(lines, ctx.lastText, {
+    realShare: ctx.realRates?.echo ?? null, ledger: ctx.echoLedger ?? null, lastCall: Boolean(ctx.isRegen),
+  });
+  if (eb.reject) return { ...rejected('echo', lines), rep: rep.rep, echo: eb.share };
+  if (eb.lineCut) flags.add('echo-line');
+  if (eb.cut) flags.add('echo-cut');
+  lines = eb.lines;
+  // G8 (G7 §2, the assistant-tone replies): the lexicon's phrases at the person's real rate at most
+  const as = assistanteseQuota(lines, assistantesePre, ctx);
+  if (as.reject) return { ...rejected('assistantese', lines), rep: rep.rep, echo: eb.share };
+  if (as.cut) {
+    flags.add('assistantese-cut');
+    lines = as.lines;
+  }
+  // G8 review: the steps below change the lines after step 5's formula quotas — a tic added in front, an opener cut —
+  // and may bring a formula over its quota ("bah" is a word formula of its own, a name in front of "qui…" is the
+  // "Prénom qui" caption, "bah t'as vu" cut to "t'as vu" opens on another formula): what they make must pass step 5
+  // again, untouched, or it is not done
+  /** @param {string[]} ls */
+  const passesStep5 = (ls) => {
+    const r = repetitionCheck(ls, {
+      ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, recentTexts: ctx.recentTexts, twinTexts: ctx.twinTexts,
+      lexicon: ctx.lexicon, realRates: ctx.realRates, names, noLineDrop: true,
+    });
+    return !r.reject && !r.openerCuts?.length && r.lines.length === ls.length && r.lines.every((l, i) => l === ls[i]);
+  };
+  // G8 B: a tic the persona uses below the person's real rate (an interjection, a name in front: post/tics.js)
+  const folded = new Set([...names].map(fold));
+  const ins = insertTic(lines, {
+    tics: ctx.realRates?.insertTics ?? null, ownOutputs: ctx.ownOutputs, personaKey: ctx.lexicon?.personId ?? ctx.firstName,
+    addressee: ctx.addressee ?? null, names: folded, accept: passesStep5,
+  });
+  if (ins.added) {
+    flags.add(`tic-add:${ins.added}`);
+    lines = ins.lines;
+  }
+  // G8 B: no first word over-used against the person's top-3 share (cut when it leaves cleanly)
+  const od = openerDiversity(lines, {
+    ownOutputs: ctx.ownOutputs, top3: ctx.realRates?.openerTop3 ?? null, names: folded, lastCall: Boolean(ctx.isRegen),
+    accept: passesStep5,
+  });
+  if (od.reject) return { ...rejected('opener-div', lines), rep: rep.rep, echo: eb.share };
+  if (od.cut) flags.add('opener-div-cut');
+  if (od.kept) flags.add('opener-div-kept');
+  lines = od.lines;
+  // G8 review: an opener cut there may leave an emoji in front of the line ("ouais 😂 grave" → "😂 grave"): moved again
+  if (od.cut) {
+    const again = placeEmojis(lines, {
+      at: ctx.realRates?.emojiAt ?? null, parts: oneMessage ? 1 : ctx.plan.parts, u: ctx.rng.fork('emoji-place', regen, index).u(),
+      lowerStart: ctx.stats.casing.lowerStart, uCase: ctx.rng.fork('emoji-case', regen, index).u(),
+    });
+    if (again.moved) {
+      flags.add('emoji-moved');
+      lines = again.lines;
+    }
+  }
+  // G8 repair 2: the plan's messages hold — a reply in fewer messages than the plan asks (within what the claim
+  // reserved and the multi-message quota) is split at a sentence end or a clause boundary whose new messages pass step 5
+  // untouched (shape.js fillParts)
+  const wanted = oneMessage ? 1 : Math.min(MAX_PARTS, ctx.plan.parts, ctx.maxParts ?? MAX_PARTS);
+  if (wanted >= 2 && lines.length < wanted) {
+    // a new message must also keep clear of the echo line rule (a piece made only of the other's words)
+    const accept = (/** @type {string[]} */ ls) => passesStep5(ls) && !echoBudget(ls, ctx.lastText, {}).lineCut;
+    const fp = fillParts(lines, wanted, { accept, maisWords: ctx.stats.length.words[Q75] ?? 10, names });
+    if (fp.split) {
+      flags.add('parts-split');
+      lines = fp.lines;
+    }
+  }
+  // G8 B: the session casing, last (nothing after this moves a message's first letter)
+  if (ctx.casing?.model) lines = applySessionCasing(lines, ctx.casing, ctx.rng.fork('casing', regen, index));
 
   // 6. local safety
   const verdict = ctx.checkLocal(lines.join('\n'));
@@ -305,8 +446,12 @@ function runCandidate(raw, ctx, index = 0) {
   step('anticopy', lines);
   if (copy) return rejected(copy, lines);
 
-  // 8. score (echo: the words taken from the message answered, above the person's own share, REPORT2 P1 item 8)
-  const echo = echoExcess(lines, ctx.lastText, ctx.realRates?.echo);
+  // 8. score (echo: the words taken from the message answered, above the person's own share, REPORT2 P1 item 8; G8:
+  // above what the persona's echo budget has left of it, when the budget applies)
+  const real = ctx.realRates?.echo;
+  const free = ctx.echoLedger && Number.isFinite(real)
+    ? Math.min(/** @type {number} */ (real), Math.max(0, echoAllowance(ctx.echoLedger, real))) : real;
+  const echo = echoExcess(lines, ctx.lastText, free);
   const score = scoreBreakdown({ lines, ticOver: rep.ticOver, rep: rep.rep, assistantese: assistantesePre, echo }, {
     stats: ctx.stats, plan: ctx.plan, charLm: ctx.charLm, serverLm: ctx.serverLm, assistantese: ctx.assistantese,
     weights: ctx.scoreWeights,
@@ -315,7 +460,54 @@ function runCandidate(raw, ctx, index = 0) {
   if (score.assistantese > 0) flags.add('assistantese');
   const words = lines.filter((l) => !isGifSlot(l)).reduce((s, l) => s + countWords(l), 0);
   if (bucketIndex(bucketOf(words)) > bucketIndex(ctx.plan.bucket) + 1) flags.add('long');
-  return make({ lines, ticOver: rep.ticOver, rep: rep.rep, score, S: score.S });
+  return make({ lines, ticOver: rep.ticOver, rep: rep.rep, score, S: score.S, echo: eb.share });
+}
+
+/**
+ * G8 (G7 REPORT §2: two assistant-tone replies of one persona — with n = 1 and no threshold_P the score's penalty never
+ * removed a candidate): a candidate holding a phrase of the assistantese lexicon passes only within the person's real
+ * rate of such replies (`realRates.assistantese`, the index units), counted over the persona's known outputs like a
+ * formula (floor(1.5 × rate × (N + 1)), no minimum); over it, the lines holding one go when other words are left
+ * (`assistantese-cut`), else the candidate is rejected (`assistantese`). Unknown rate (no index): no rule (the score's
+ * penalty only, as before).
+ * @param {string[]} lines
+ * @param {number} pre  hits counted before idiolect (dropping « ne » turns « n'hésite pas » into « hésite pas »)
+ * @param {PostContext} ctx
+ * @returns {{ lines: string[], reject: boolean, cut: boolean }}
+ */
+function assistanteseQuota(lines, pre, ctx) {
+  const rate = ctx.realRates?.assistantese;
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return { lines, reject: false, cut: false };
+  const terms = withNeDropped(ctx.assistantese);
+  const perLine = lines.map((l) => (isGifSlot(l) ? 0 : assistanteseHits([l], terms)));
+  const hits = perLine.reduce((s, n) => s + n, 0);
+  if (hits === 0 && pre === 0) return { lines, reject: false, cut: false };
+  const history = (ctx.ownOutputs ?? []).slice(-FORMULA_WINDOW);
+  const used = history.filter((o) => assistanteseHits([o], terms) > 0).length;
+  if (used + 1 <= formulaAllowance(rate, history.length + 1)) return { lines, reject: false, cut: false };
+  const kept = lines.filter((l, i) => perLine[i] === 0);
+  if (hits > 0 && kept.some((l) => !isGifSlot(l) && /[\p{L}\p{N}]/u.test(l)) && assistanteseHits(kept, terms) === 0) {
+    return { lines: kept, reject: false, cut: true };
+  }
+  return { lines, reject: true, cut: false };
+}
+
+/** @type {WeakMap<object, string[]>} */
+const GIF_EXCLUDE = new WeakMap();
+
+/**
+ * G8 B: the GIF keys the persona may not send again now (gifs.js recentGifKeys over its known outputs), once per context.
+ * @param {PostContext} ctx
+ */
+function gifExcludeOf(ctx) {
+  const rate = ctx.realRates?.gifRepeat;
+  if (typeof rate !== 'number' || !ctx.ownOutputs?.length) return [];
+  let out = GIF_EXCLUDE.get(ctx.ownOutputs);
+  if (!out) {
+    out = recentGifKeys(ctx.ownOutputs, rate, ctx.gifs);
+    GIF_EXCLUDE.set(ctx.ownOutputs, out);
+  }
+  return out;
 }
 
 /** The self-identification verbs of the meta-bot rule ("je suis", "jsuis", "chui", "c'est moi", "en tant qu'"). */
@@ -390,7 +582,7 @@ function selectCandidates(cands, ctx) {
   // a GIF fits only if the bank can send it: finalize (step 9) drops an unresolvable slot and would send the
   // candidate's leftover text, which must compete on S and threshold_P like any other text
   const fits = (/** @type {Candidate} */ c) => form !== 'text' && formOfLines(c.lines) === form
-    && (form !== 'gif' || resolveGifs(c.lines.filter(isGifSlot), ctx.gifs).length > 0);
+    && (form !== 'gif' || resolveGifs(c.lines.filter(isGifSlot), ctx.gifs, { exclude: gifExcludeOf(ctx) }).length > 0);
   const ranked = cands
     .filter((c) => c.kind === 'speak' && c.reject === null && (c.S >= threshold || fits(c)))
     .sort((a, b) => Number(fits(b)) - Number(fits(a)) || b.S - a.S || a.index - b.index);
@@ -423,9 +615,46 @@ function noSurvivor(cands, ctx) {
   // run: the 3 remaining silences wrote the named formula again at the regeneration — "sans tes formules habituelles
   // (« X »)" and "n'utilise pas : « X »" kept it in 12 re-asks of 12, quoting the rejected reply removed it in 6 of 6)
   const overQuota = cands.filter((c) => c.reject === 'tic-quota').map(textOf).find((t) => t && countWords(t) <= QUOTA_QUOTE_WORDS) ?? null;
+  // G8: a reply rejected for its echo is quoted too (the formula quote kept the formula out of the regeneration)
+  const echoCand = cands.find((c) => c.reject === 'echo' && textOf(c) && countWords(textOf(c)) <= QUOTA_QUOTE_WORDS) ?? null;
+  const echoed = echoCand ? textOf(echoCand) : null;
+  // G8 repair 2: and its echoed words named (the quote alone: the same word again in 3 regenerations of 3)
+  const echoWords = echoCand ? echoedWords(echoCand.lines, ctx.lastText) : [];
+  // G8 B: the over-used first word of a reply rejected for its opener (the model's own word, to the model only)
+  const openers = cands.filter((c) => c.reject === 'opener-div')
+    .map((c) => c.lines.map(firstWordOf).find((w) => w !== null) ?? null).filter((w) => w !== null);
+  // G8 repair 1: the reaction keeps the claim's plan only when the rejections cannot recur on the last call (the
+  // composer's regeneration plan likewise, regenKeepsPlan); otherwise it is asked short
+  const short = !regenKeepsPlan(cands, ctx.regenPlan);
   return {
-    kind: 'regenerate', cueSuffix: buildRegenCue(reasons, labels, repeated, overQuota), temperatureBump: ctx.regenTempBump ?? 0.1,
+    kind: 'regenerate',
+    cueSuffix: buildRegenCue(reasons, labels, repeated, overQuota, echoed, /** @type {string[]} */ (openers), { short, echoWords }),
+    temperatureBump: ctx.regenTempBump ?? 0.1,
   };
+}
+
+/**
+ * G8 repair 1: the rejections the claim's last call never repeats (a style draw kept there rather than a silence: a
+ * laugh the plan did not draw, `laugh-kept`; an over-used opener, `opener-div-kept`). After them the regeneration keeps
+ * the claim's plan — its length and messages, drawn from the person — since the same failure cannot cost the silence.
+ * After any other one (a formula, an echo, a date, a repeat, a tic alone, too long…) the model, asked again at the same
+ * length, mostly wrote the same failure again (DEV repair run with every plan kept, 84 cases: 12 regenerations saved of
+ * 23, 10 silences; the short reaction on the same cases: 25 of 28, 2 silences), so the reaction is asked short (G8).
+ */
+const REGEN_KEEP_PLAN_REJECTS = Object.freeze(new Set(['laugh', 'opener-div']));
+
+/**
+ * G8 repair 1: whether the regeneration keeps the claim's plan — some candidate was rejected, and (config
+ * `generation.regenPlan`) `short`: every rejection is one the last call keeps (REGEN_KEEP_PLAN_REJECTS); `keep`: none
+ * was too long for the plan (`long`). A moderation block (no candidate rejected) asks a short reaction either way.
+ * @param {readonly { reject: string|null }[]} cands
+ * @param {'short'|'keep'} [mode]  default 'short'
+ */
+function regenKeepsPlan(cands, mode = 'short') {
+  const rejects = cands.map((c) => c.reject).filter((r) => r !== null);
+  if (!rejects.length) return false;
+  if (mode === 'keep') return !rejects.includes('long');
+  return rejects.every((r) => REGEN_KEEP_PLAN_REJECTS.has(/** @type {string} */ (r)));
 }
 
 /** G7 repair 1: a repeated reply of at most this many words is quoted in the regeneration cue. */
@@ -441,9 +670,11 @@ function mostCommon(xs) {
   return [...counts].sort((a, b) => b[1] - a[1])[0][0];
 }
 
-/** Reject reasons / flags → the French cue fragments appended to the final user message on regeneration. */
+/**
+ * Reject reasons / flags → the French cue fragments appended to the final user message on regeneration. G8: the
+ * regeneration asks for a short reaction (REGEN_LEAD), so 'long' needs no fragment of its own.
+ */
 const CUES = /** @type {const} */ ([
-  [['long'], 'plus court'],
   [['assistantese'], "pas de formule d'assistant"],
   [['quotes'], 'pas de guillemets'],
   [['markdown', 'stage'], 'pas de mise en forme ni d’actions entre astérisques'],
@@ -456,35 +687,61 @@ const CUES = /** @type {const} */ ([
   [['tic-quota'], 'sans tes formules habituelles'],
   [['invented-date'], 'sans date ni heure précise'],
   [['laugh-only'], 'avec des mots, pas juste un rire'],
+  // G8 repair 1: a reply left with nothing once its tics over quota went (DEV repair run: twice in a row, uncued)
+  [['tic-only'], 'avec des mots, pas juste une interjection'],
   [['laugh'], 'sans rire ni « mdr »'],
   [['dangling'], 'des phrases finies'],
+  [['opener-div'], 'commence ta phrase autrement'],
 ]);
 
 /**
- * e.g. ['long', 'quotes'] → " Plus court, pas de guillemets." ('' when nothing applies).
+ * G8 (G7 REPORT §6.5: the regenerated replies fooled the judges at 0.10 against 0.18; the G7 cue asked to rewrite the
+ * rejected reply, which kept it long and built): the regeneration asks for a spontaneous reaction, not a rewrite.
+ * G8 repair 1 (DEV check n° 1: 33 % of the cases regenerated, every regeneration asked "en quelques mots" in one
+ * message — 3.5 words against 6.4 at the first call, no reply of several messages —, the words fell short of the
+ * person's for 9 personas and the replies of several messages for 4): the reaction keeps the claim's plan (its length
+ * and messages, in the cue line) when the rejections cannot recur on the last call (regenKeepsPlan), else it is asked
+ * short (REGEN_LEAD_SHORT).
+ */
+const REGEN_LEAD = 'Réagis plutôt à chaud';
+/** G8: the regeneration's lead when it asks a short reaction (the composer's short plan then). */
+const REGEN_LEAD_SHORT = 'Réagis plutôt en quelques mots, à chaud';
+
+/**
+ * e.g. ['quotes'] → " Réagis plutôt à chaud, pas de guillemets." — the spontaneous reaction always (`o.short`: in a
+ * few words), then the fragments of the reasons.
  * @param {string[]} reasons reject reasons and clean/shape flags of the failed candidates
  * @param {readonly string[]} [formulaLabels]  G7: labels of the formulas over quota, named after the tic-quota cue
  * @param {readonly string[]} [repeatTexts]  G7 repair 1: the short replies rejected as repeats, quoted after the repeat cue
- * @param {string|null} [quotaText]  G7 repair 1: a reply rejected for a formula: with the formulas' labels, the cue ends
- *   with « Ta réponse « … » ne va pas : réécris-la autrement, sans … » instead of the tic-quota fragment
+ * @param {string|null} [quotaText]  G7 repair 1: a reply rejected for a formula: with the formulas' labels, it is quoted
+ *   first (« Ta réponse « … » ne va pas. », which kept the formula out of the regeneration) and the short reaction is
+ *   asked « sans … » the formulas (G8: no longer « réécris-la autrement »)
+ * @param {string|null} [echoText]  G8: a reply rejected for its echo, quoted the same way (« Ta réponse « … » reprend ses
+ *   mots. ») when no formula quote is there
+ * @param {readonly string[]} [openerWords]  G8 B: the over-used first words of the replies rejected for their opener
+ * @param {{ short?: boolean, echoWords?: readonly string[] }} [o]  G8 repair 1: `short` — the regeneration asks a short
+ *   reaction (not regenKeepsPlan): in a few words. G8 repair 2: `echoWords` — the words a reply rejected for its echo
+ *   took from the message answered, named after the echo fragment (« sans reprendre … (pas « X ») »)
  */
-function buildRegenCue(reasons, formulaLabels = [], repeatTexts = [], quotaText = null) {
+function buildRegenCue(reasons, formulaLabels = [], repeatTexts = [], quotaText = null, echoText = null, openerWords = [], o = {}) {
   const set = new Set(reasons);
   const named = [...new Set(formulaLabels)].slice(0, 3);
   const quoted = [...new Set(repeatTexts)].slice(0, 2).map((t) => `« ${t} »`);
-  const rewrite = quotaText && named.length && set.has('tic-quota')
-    ? ` Ta réponse « ${quotaText} » ne va pas : réécris-la autrement, sans ${named.join(', ')}.` : '';
+  const openers = [...new Set(openerWords)].slice(0, 2).map((t) => `« ${t} »`);
+  const echoWords = [...new Set(o.echoWords ?? [])].slice(0, 3).map((t) => `« ${t} »`);
+  const rewrite = Boolean(quotaText && named.length && set.has('tic-quota'));
   const parts = CUES.filter(([keys]) => keys.some((k) => set.has(k)))
-    .filter(([keys]) => !(rewrite && (/** @type {readonly string[]} */ (keys)).includes('tic-quota')))
     .map(([keys, text]) => {
       const k = /** @type {readonly string[]} */ (keys);
-      if (k.includes('tic-quota') && named.length) return `${text} (${named.join(', ')})`;
+      if (k.includes('tic-quota') && named.length) return rewrite ? `sans ${named.join(', ')}` : `${text} (${named.join(', ')})`;
       if (k.includes('repeat') && quoted.length) return `${text} (pas ${quoted.join(' ni ')})`;
+      if (k.includes('opener-div') && openers.length) return `${text} (pas par ${openers.join(' ni ')})`;
+      if (k.includes('echo') && echoWords.length) return `${text} (pas ${echoWords.join(' ni ')})`;
       return text;
     });
-  if (parts.length === 0) return rewrite;
-  const s = parts.join(', ');
-  return ` ${s[0].toUpperCase()}${s.slice(1)}.${rewrite}`;
+  const head = rewrite ? ` Ta réponse « ${quotaText} » ne va pas.`
+    : echoText && set.has('echo') ? ` Ta réponse « ${echoText} » reprend ses mots.` : '';
+  return `${head} ${[o.short ? REGEN_LEAD_SHORT : REGEN_LEAD, ...parts].join(', ')}.`;
 }
 
 // ───────────────────────────── on the winner: steps 9–13 ─────────────────────────────
@@ -499,8 +756,8 @@ async function finalize(best, ctx) {
   const step = (name, lines) => ctx.onStep?.(name, lines, best.index);
   let lines = best.lines;
 
-  // 9. gifs
-  lines = resolveGifs(lines, ctx.gifs);
+  // 9. gifs (G8 B: a GIF sent within the known outputs only within the person's reuse rate)
+  lines = resolveGifs(lines, ctx.gifs, { exclude: gifExcludeOf(ctx) });
   step('gifs', lines);
   // 10. emojis
   lines = resolveEmojis(lines, ctx.guildEmojis, ctx.stats.emoji.repertoire, { inlineEmojiMap: ctx.inlineEmojiMap });
@@ -535,7 +792,7 @@ async function finalize(best, ctx) {
   // 13. typos (flag); a `*mot` correction part must fit the claim's reserved parts (plan.parts + 1, at most 4)
   if (ctx.typosEnabled) {
     parts = applyTypos(parts, ctx.stats, ctx.rng.fork('typos', ctx.isRegen ? 1 : 0, best.index), {
-      maxParts: Math.min(MAX_PARTS, ctx.plan.parts + 1),
+      maxParts: Math.min(MAX_PARTS, ctx.plan.parts + 1, ctx.maxParts ?? MAX_PARTS),
     });
     step('typos', parts.map((p) => p.text));
   }
@@ -556,7 +813,11 @@ async function postProcess(raws, ctx) {
   const cands = raws.map((r, i) => runCandidate(r, ctx, i));
   /** @type {PostMeta} */
   const meta = {
-    candidates: cands.map((c) => ({ index: c.index, kind: c.kind, reject: c.reject, S: Number.isFinite(c.S) ? c.S : null, flags: c.flags })),
+    candidates: cands.map((c) => ({
+      index: c.index, kind: c.kind, reject: c.reject, S: Number.isFinite(c.S) ? c.S : null, flags: c.flags,
+      // G8: the echo share (a number) — the composer adds the sent one to the persona's echo ledger
+      ...(c.echo !== undefined ? { echo: c.echo } : {}),
+    })),
     winner: null,
     blocked: [],
   };
@@ -573,4 +834,4 @@ async function postProcess(raws, ctx) {
   return { kind: 'regenerate', cueSuffix: '', temperatureBump: ctx.regenTempBump ?? 0.1, meta };
 }
 
-module.exports = { STEPS, runCandidate, selectCandidates, finalize, postProcess, buildRegenCue };
+module.exports = { STEPS, runCandidate, selectCandidates, finalize, postProcess, buildRegenCue, regenKeepsPlan, REGEN_KEEP_PLAN_REJECTS };

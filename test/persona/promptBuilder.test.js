@@ -236,10 +236,11 @@ test('a multi-line real message stays one assistant line (one line = one message
   const [user, assistant] = shotMessages(shot, { firstName: 'Camille', people, tz: 'Europe/Paris' });
   assert.equal(assistant.content, 'ligne un ligne deux\nok');
   assert.ok(!assistant.content.includes('\n\n'));
-  assert.match(user.content, /Longueur : court \(4–8 mots\), 2 messages\.$/);
+  // G8 repair 2: the shot's cue gives its real reply's length (5 words)
+  assert.match(user.content, /Longueur : court \(environ 5 mots\), 2 messages\.$/);
 });
 
-test('G7: the cue says "un seul message", names a drawn emoji (live: the favourites; shots: what the real reply had), quotes the message answered', async () => {
+test('G7: the cue says "un seul message", a drawn emoji goes at the end (G8: no emote named; shots: what the real reply had), quotes the message answered', async () => {
   const { people } = await setup();
   const shot = (/** @type {string[]} */ target) => ({
     unitId: 901, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
@@ -249,17 +250,18 @@ test('G7: the cue says "un seul message", names a drawn emoji (live: the favouri
   const [plain] = shotMessages(shot(['ouais tranquille']), { firstName: 'Camille', people, tz: 'Europe/Paris' });
   assert.match(plain.content, /Longueur : très court \(1–3 mots\), un seul message\.$/);
   const [withEmoji] = shotMessages(shot(['ouais tranquille 😎']), { firstName: 'Camille', people, tz: 'Europe/Paris' });
-  assert.match(withEmoji.content, /un seul message\. Avec un emote\.$/);
+  assert.match(withEmoji.content, /un seul message\. Avec un emote à la fin\.$/);
   // an emote alone keeps its own form text, without the emoji phrase
   const [emote] = shotMessages(shot(['😎']), { firstName: 'Camille', people, tz: 'Europe/Paris' });
   assert.doesNotMatch(emote.content, /Avec un emote/);
 
-  assert.equal(cueLine('Camille', 'Alex te parle', 'S', 1, 'text', { emoji: true, emotes: [':kek:', '😂'] }),
-    '— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), un seul message. Avec un de tes emotes (:kek: · 😂).');
+  // G8 (G7 REPORT §6.3: the model led with the favourites the cue listed): where the emote goes, no emote named
+  assert.equal(cueLine('Camille', 'Alex te parle', 'S', 1, 'text', { emoji: true }),
+    '— à toi (Camille). Alex te parle. Longueur : court (4–8 mots), un seul message. Avec un emote à la fin.');
   assert.equal(cueLine('Camille', 'Alex te parle', 'S', 2, 'text', { focus: { who: 'Alex', text: 'tu viens  ce soir\nou pas' } }),
-    '— à toi (Camille). Alex te parle. Son message : « tu viens ce soir ou pas ». Longueur : court (4–8 mots), 2 messages.');
+    '— à toi (Camille). Alex te parle. Son message : « tu viens ce soir ou pas » (sans reprendre ses mots). Longueur : court (4–8 mots), 2 messages.');
   assert.equal(cueLine('Camille', "tu rebondis si t'as un truc à dire", 'XS', 1, 'text', { focus: { who: 'Sam', text: 'un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize dix-sept dix-huit dix-neuf vingt vingt-et-un' } }),
-    "— à toi (Camille). tu rebondis si t'as un truc à dire. Dernier message, de Sam : « un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize dix-sept dix-huit dix-neuf vingt… ». Longueur : très court (1–3 mots), un seul message.");
+    "— à toi (Camille). tu rebondis si t'as un truc à dire. Dernier message, de Sam : « un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize dix-sept dix-huit dix-neuf vingt… » (sans reprendre ses mots). Longueur : très court (1–3 mots), un seul message.");
   // nothing to quote (a media alone): no quote
   assert.equal(cueLine('Camille', 'Alex a posté un truc', 'XS', 1, 'text', { focus: { who: 'Alex', text: '  ' } }),
     '— à toi (Camille). Alex a posté un truc. Longueur : très court (1–3 mots), un seul message.');
@@ -332,7 +334,8 @@ test('reply forms: a drawn emote alone or GIF replaces the length hint, in the l
   const uses = (/** @type {string} */ d) => Math.max(...(persona.gifs?.gifs ?? []).filter((g) => g.tokens.slice(0, 4).join(' ') === d).map((g) => g.uses));
   assert.ok(favs.every((d, i) => i === 0 || uses(favs[i - 1]) >= uses(d)), 'most used first');
   assert.deepEqual(gifFavourites(null), []);
-  assert.equal(await cueOf({ gifOk: false, emoteOnly: false }), '— à toi (Camille). Alex te pose une question. Longueur : moyen (9–20 mots), 2 messages.');
+  // G8 repair 2: the person's mean length in the bucket (styleRates.wordsByBucket of the fixture index)
+  assert.equal(await cueOf({ gifOk: false, emoteOnly: false }), '— à toi (Camille). Alex te pose une question. Longueur : moyen (environ 10 mots), 2 messages.');
   // the shots teach the same mapping, from their real reply
   const shot = (/** @type {string[]} */ target) => shotMessages({
     unitId: 901, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
@@ -342,4 +345,27 @@ test('reply forms: a drawn emote alone or GIF replaces the length hint, in the l
   assert.ok(shot(['[gif: chat qui danse]']).endsWith(FORM_TEXT.gif));
   assert.ok(shot(['mdr', '[gif: chat qui danse]']).endsWith(FORM_TEXT.gif));
   assert.match(shot(['mdr trop bien']), /Longueur : très court \(1–3 mots\), un seul message\.$/);
+});
+
+test('G8 B: a shot\'s header gives its relative age, never a month nor a year (G7 FIX7A §4)', async () => {
+  const { relativeAge } = require('../../src/persona/promptBuilder');
+  const DAYMS = 86_400_000;
+  const now = Date.UTC(2026, 5, 1);
+  assert.equal(relativeAge(now - 10 * DAYMS, now), 'récemment');
+  assert.equal(relativeAge(now - 100 * DAYMS, now), 'il y a quelques mois');
+  assert.equal(relativeAge(now - 400 * DAYMS, now), 'il y a un an environ');
+  assert.equal(relativeAge(now - 1000 * DAYMS, now), 'il y a quelques années');
+  assert.equal(relativeAge(now - 2000 * DAYMS, now), 'il y a longtemps');
+  const { people } = await setup();
+  const shot = {
+    unitId: 902, isAnchor: false, channelId: SPAM.id, channelName: SPAM.name, ts: paris(20, 0), interlocutor: 'alex', convId: 1,
+    ctxRender: '[20:00] Alex : ça dit quoi', target: ['ouais'], bucket: /** @type {const} */ ('XS'), parts: 1,
+    ctxType: /** @type {const} */ ('statement'), score: 0.5,
+  };
+  const [user] = shotMessages(shot, { firstName: 'Camille', people, tz: 'Europe/Paris', now: shot.ts + 800 * DAYMS });
+  assert.match(user.content, /^\[exemple réel — #[^,\]]+, il y a quelques années\]\n/);
+  assert.doesNotMatch(user.content.split('\n')[0], /(?:19|20)\d\d|janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre/);
+  // without `now`: no age at all
+  const [bare] = shotMessages(shot, { firstName: 'Camille', people, tz: 'Europe/Paris' });
+  assert.match(bare.content, /^\[exemple réel — #[^,\]]+\]\n/);
 });

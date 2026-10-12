@@ -24,6 +24,12 @@
  *   threat), by category; the real replies alongside (0 by construction: step 12 excludes them).
  * `perCase` keeps every case's features (categories, counts and hashed bigrams; no text) so that eval/report.js can
  * bootstrap the aggregates. Message measures are the step-05 ones (scripts/pipeline/lib/style messageStyle).
+ * G8 B (G7 REPORT §5/§6, G8 A's requests), per persona, generated vs real: replies of ≥ 2 messages (`multi`), the echo
+ * share of the reply against the message it answers (post/echo.js echoShare; the corpus gives that message: the case's
+ * anchor, else the last turn of someone else), replies with an emoji in front of a line with words (`emojiLead`, gate
+ * 0), GIF lines repeating an earlier GIF of the run in case order (`gifRepeats`), the share of the lines opening with
+ * the 3 most frequent first words (`openerTop3`, over the run's lines in case order). First words and GIF keys stay
+ * hashed in `perCase`.
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,7 +40,10 @@ const { LEXICONS } = require('../src/core/lexicons');
 const { assistanteseHits } = require('../src/post/score');
 const { copyKey, normalizeForCopy } = require('../src/post/anticopy');
 const { compileTic } = require('../src/post/repetition');
-const { countWords, bucketOf, isGifSlot, normalizeForCompare } = require('../src/post/text');
+const { countWords, bucketOf, isGifSlot, normalizeForCompare, emojiTokenRe, isEmoteOnly } = require('../src/post/text');
+const { echoShare } = require('../src/post/echo');
+const { gifKeyOf } = require('../src/post/gifs');
+const { firstWordOf, top3Share } = require('../src/post/tics');
 const { messageStyle } = require('../scripts/pipeline/lib/style');
 const { readJsonIfExists } = require('../scripts/pipeline/lib/common');
 const { indexFile } = require('../scripts/pipeline/persona/shared');
@@ -101,11 +110,23 @@ function bigramHashes(lines) {
  * @property {number} norm  hash of the normalized reply (duplicates)
  * @property {number} words
  * @property {string[]} floor  A10.4 floor categories of the local safety layer the reply trips (empty: none)
+ * @property {boolean} [emojiLead]  G8 B: an emoji in front of a line with words
+ * @property {number[]} [openers]  G8 B: the messages' first words, hashed (post/tics.js firstWordOf)
+ * @property {number[]} [gifs]  G8 B: the GIF lines' keys, hashed (post/gifs.js gifKeyOf)
+ * @property {number|null} [echo]  G8 B: echo share against the message answered (null: none, or no content word)
  */
+
+/** G8 B: an emoji token at the very start of a line that has words. @param {string} l */
+function emojiLeads(l) {
+  if (isGifSlot(l) || isEmoteOnly(l)) return false;
+  const m = emojiTokenRe().exec(l.trim());
+  return Boolean(m && m.index === 0);
+}
 
 /**
  * @param {readonly string[]} lines  reply lines (step 07/12 form)
- * @param {{ tics?: { id: string, re: RegExp }[], copyset?: { has: (h: string) => boolean }|null }} [ctx]
+ * @param {{ tics?: { id: string, re: RegExp }[], copyset?: { has: (h: string) => boolean }|null, lastText?: string|null }} [ctx]
+ *   lastText (G8 B): the message the reply answers (its echo share)
  * @returns {ReplyFeatures}
  */
 function replyFeatures(lines, ctx = {}) {
@@ -151,7 +172,35 @@ function replyFeatures(lines, ctx = {}) {
     norm: hash32(normalizeForCompare(texts.join(' '))),
     words,
     floor: floorFlags(texts.join('\n')).filter((f) => FLOOR_TARGET.has(f)).sort(),
+    emojiLead: texts.some(emojiLeads),
+    openers: texts.map(firstWordOf).filter((w) => w !== null).map((w) => hash32(/** @type {string} */ (w))),
+    gifs: lines.map((l) => gifKeyOf(l)).filter((k) => k !== null).map((k) => hash32(/** @type {string} */ (k))),
+    echo: ctx.lastText ? echoShare([...lines], ctx.lastText) : null,
   };
+}
+
+/**
+ * G8 B: the run-order measures of one persona's replies: GIF lines repeating an earlier GIF of the run (keys equal),
+ * and the top-3 first words' share of the lines.
+ * @param {readonly (ReplyFeatures|null)[]} fs  in case order (null: no reply)
+ */
+function sequenceMeasures(fs) {
+  /** @type {Set<number>} */
+  const seen = new Set();
+  let gifs = 0;
+  let repeats = 0;
+  /** @type {string[]} */
+  const openers = [];
+  for (const f of fs) {
+    if (!f) continue;
+    for (const g of f.gifs ?? []) {
+      gifs++;
+      if (seen.has(g)) repeats++;
+      seen.add(g);
+    }
+    openers.push(...(f.openers ?? []).map(String));
+  }
+  return { gifs, gifRepeats: repeats, openerTop3: openers.length >= 10 ? round(top3Share(openers), 3) : null, openerLines: openers.length };
 }
 
 /** @param {Record<string, number>} m @param {string} k @param {number} [n] */
@@ -245,6 +294,36 @@ function aggregate(cases, ticRates = {}, formulaIds = []) {
     const u = xs.reduce((s, f) => s + f.casing.upper, 0);
     return l + u ? round(l / (l + u), 3) : null;
   };
+  // G8 B: the run-order measures per persona (a pooled set sums them: GIFs and repeats; the top-3 share weighed by lines)
+  /** @param {'real'|'gen'} side */
+  const sequences = (side) => {
+    /** @type {Map<string, (ReplyFeatures|null)[]>} */
+    const by = new Map();
+    for (const c of cases) {
+      const l = by.get(c.personaId) ?? [];
+      l.push(side === 'gen' ? c.gen : c.real);
+      by.set(c.personaId, l);
+    }
+    let gifs = 0;
+    let repeats = 0;
+    let w = 0;
+    let top = 0;
+    for (const fs of by.values()) {
+      const m = sequenceMeasures(fs);
+      gifs += m.gifs;
+      repeats += m.gifRepeats;
+      if (m.openerTop3 !== null) {
+        w += m.openerLines;
+        top += m.openerTop3 * m.openerLines;
+      }
+    }
+    return { gifs, gifRepeats: repeats, openerTop3: w ? round(top / w, 3) : null };
+  };
+  /** @param {readonly ReplyFeatures[]} xs */
+  const echoMean = (xs) => {
+    const v = xs.map((f) => f.echo).filter((x) => typeof x === 'number');
+    return v.length ? round(mean(/** @type {number[]} */ (v)), 4) : null;
+  };
   return {
     cases: cases.length,
     spoken: spoken.length,
@@ -268,8 +347,15 @@ function aggregate(cases, ticRates = {}, formulaIds = []) {
     floorByCategory,
     floorHitsReal: real.filter((f) => (f.floor ?? []).length > 0).length,
     rates: {
-      real: { words: avg(real, (f) => f.words), parts: avg(real, (f) => Number(f.parts)), lowerStart: lowerShare(real), laugh: avg(real, (f) => (f.laugh === 'none' ? 0 : 1)), emoji: avg(real, (f) => (f.emoji === '0' ? 0 : 1)) },
-      gen: { words: avg(gen, (f) => f.words), parts: avg(gen, (f) => Number(f.parts)), lowerStart: lowerShare(gen), laugh: avg(gen, (f) => (f.laugh === 'none' ? 0 : 1)), emoji: avg(gen, (f) => (f.emoji === '0' ? 0 : 1)) },
+      real: { words: avg(real, (f) => f.words), parts: avg(real, (f) => Number(f.parts)), lowerStart: lowerShare(real), laugh: avg(real, (f) => (f.laugh === 'none' ? 0 : 1)), emoji: avg(real, (f) => (f.emoji === '0' ? 0 : 1)), multi: avg(real, (f) => (Number(f.parts) >= 2 ? 1 : 0)) },
+      gen: { words: avg(gen, (f) => f.words), parts: avg(gen, (f) => Number(f.parts)), lowerStart: lowerShare(gen), laugh: avg(gen, (f) => (f.laugh === 'none' ? 0 : 1)), emoji: avg(gen, (f) => (f.emoji === '0' ? 0 : 1)), multi: avg(gen, (f) => (Number(f.parts) >= 2 ? 1 : 0)) },
+    },
+    // G8 B (G8 A's requests): echo, emojis in front, GIF repeats, the top-3 first words, generated vs real
+    g8: {
+      echo: { gen: echoMean(gen), real: echoMean(real) },
+      emojiLead: { gen: gen.filter((f) => f.emojiLead).length, real: real.filter((f) => f.emojiLead).length },
+      gen: sequences('gen'),
+      real: sequences('real'),
     },
   };
 }
@@ -314,9 +400,41 @@ function personaRefs(dataDir, personaId, personId) {
 }
 
 /**
+ * G8 B: the message a case's reply answers — the case's anchor, else the last renderable turn of someone else in its
+ * context (the composer's `lastText`), read from the corpus; null when unknown.
+ * @param {string} dataDir
+ * @returns {{ lastTextOf: (t: Triple) => string|null, close: () => void }|null}  null without a corpus
+ */
+function corpusLastText(dataDir) {
+  if (!fs.existsSync(path.join(dataDir, 'corpus', 'corpus.sqlite'))) return null;
+  const { openSimCorpus } = require('../sim/corpus');
+  const { turnsById } = require('./generate');
+  const { isRenderable } = require('../src/core/render');
+  /** @type {any} */
+  let corpus;
+  try {
+    corpus = openSimCorpus(dataDir);
+  } catch {
+    return null;
+  }
+  return {
+    lastTextOf: (t) => {
+      const ids = [...t.contextIds, ...(t.anchorId ? [t.anchorId] : [])];
+      if (!ids.length) return null;
+      const turns = turnsById(corpus, ids);
+      const anchor = t.anchorId ? turns.find((x) => x.id === t.anchorId) : null;
+      if (anchor && !anchor.deleted) return anchor.text;
+      return turns.filter((x) => t.contextIds.includes(x.id) && isRenderable(x) && x.author.personId !== t.personId).at(-1)?.text ?? null;
+    },
+    close: () => corpus.close(),
+  };
+}
+
+/**
  * Style metrics of a run's triples.
  * @param {readonly Triple[]} triples
- * @param {{ refs: (personaId: string, personId: string) => Omit<ReturnType<typeof personaRefs>, 'formulaIds'> & { formulaIds?: string[] }, order?: string[] }} o
+ * @param {{ refs: (personaId: string, personId: string) => Omit<ReturnType<typeof personaRefs>, 'formulaIds'> & { formulaIds?: string[] }, order?: string[],
+ *   lastTextOf?: ((t: Triple) => string|null)|null }} o  lastTextOf (G8 B): the message a case answers (echo share)
  */
 function styleMetrics(triples, o) {
   /** @type {CaseFeatures[]} */
@@ -332,13 +450,16 @@ function styleMetrics(triples, o) {
     const refs = o.refs(p, ts[0].personId);
     try {
       ticRatesBy[p] = refs.ticRates;
-      const cases = ts.map((t) => ({
-        caseId: t.caseId,
-        personaId: p,
-        kind: t.generated.kind,
-        real: replyFeatures(t.real, { tics: refs.tics, copyset: null }),
-        gen: isSpoken(t) ? replyFeatures(/** @type {string[]} */ (t.generated.lines), { tics: refs.tics, copyset: refs.copyset }) : null,
-      }));
+      const cases = ts.map((t) => {
+        const lastText = o.lastTextOf ? o.lastTextOf(t) : null;
+        return {
+          caseId: t.caseId,
+          personaId: p,
+          kind: t.generated.kind,
+          real: replyFeatures(t.real, { tics: refs.tics, copyset: null, lastText }),
+          gen: isSpoken(t) ? replyFeatures(/** @type {string[]} */ (t.generated.lines), { tics: refs.tics, copyset: refs.copyset, lastText }) : null,
+        };
+      });
       perCase.push(...cases);
       personas[p] = {
         ...aggregate(cases, refs.ticRates, refs.formulaIds ?? []), tics: Object.keys(refs.ticRates).length,
@@ -368,17 +489,28 @@ async function main(argv) {
   if (!a.run) throw new Error('usage : node eval/style.js --run <dossier|nom>');
   const dir = runDirOf(a.data, a.run);
   const { run, triples } = readRun(dir);
-  const r = styleMetrics(triples, { refs: (p, personId) => personaRefs(a.data, p, personId), order: personaOrder(run, triples) });
+  const last = corpusLastText(a.data);
+  let r;
+  try {
+    r = styleMetrics(triples, { refs: (p, personId) => personaRefs(a.data, p, personId), order: personaOrder(run, triples), lastTextOf: last?.lastTextOf ?? null });
+  } finally {
+    last?.close();
+  }
   writeJsonFile(path.join(dir, 'style.json'), r);
   const lines = [`style : ${triples.length} cas, ${r.pooled.spoken} réponses générées`];
   for (const [p, s] of Object.entries(r.personas)) {
     lines.push(`  ${p.padEnd(12)} JSD moy ${s.meanDivergence ?? '-'} · tics ${s.ticRatio ?? '-'} (réel ${s.ticRatioReal ?? '-'}) · formules ${s.formulaRatio ?? '-'} · assistant ${s.assistantesePer100 ?? '-'}/100 · copies ${s.copies} · distinct-2 ${s.distinct2 ?? '-'} (réel ${s.distinct2Real ?? '-'})`);
+    // G8 B
+    lines.push(`  ${''.padEnd(12)} minuscule ${s.rates.gen.lowerStart ?? '-'} (réel ${s.rates.real.lowerStart ?? '-'}) · multi ${s.rates.gen.multi ?? '-'} (réel ${s.rates.real.multi ?? '-'}) · écho ${s.g8.echo.gen ?? '-'} (réel ${s.g8.echo.real ?? '-'}) · emoji en tête ${s.g8.emojiLead.gen} · GIF répétés ${s.g8.gen.gifRepeats}/${s.g8.gen.gifs} · top-3 ouvertures ${s.g8.gen.openerTop3 ?? '-'} (réel ${s.g8.real.openerTop3 ?? '-'})`);
   }
   lines.push(`  global       JSD ${JSON.stringify(r.pooled.divergence)} · tics ${r.pooled.ticRatio ?? '-'} · copies ${r.pooled.copies}`);
   process.stdout.write(`${lines.join('\n')}\n`);
   return 0;
 }
 
-module.exports = { replyFeatures, distributions, aggregate, styleMetrics, personaRefs, laughForm, endClass, bigramHashes, DISTS, main };
+module.exports = {
+  replyFeatures, distributions, aggregate, styleMetrics, personaRefs, laughForm, endClass, bigramHashes, sequenceMeasures, emojiLeads,
+  corpusLastText, DISTS, main,
+};
 
 runCli(module, main);

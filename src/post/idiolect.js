@@ -32,8 +32,12 @@ const ACCENT_WORDS = [
 ];
 const ACCENT_RE = new RegExp(`(?<![\\p{L}\\p{N}])(?:${ACCENT_WORDS.map(escapeRe).join('|')})(?![\\p{L}\\p{N}])`, 'giu');
 
-/** Laugh words: haha, ahah, mdr, ptdr, lol, xd, hihi, jpp. */
-const LAUGH_SRC = '(?<![\\p{L}\\p{N}])(?:p?tdr+|mdr+|l+o+l+|x+d+|(?:a?h)?(?:ha){2,}h?|(?:ah){2,}h?|hi(?:hi)+|jpp)(?![\\p{L}\\p{N}])';
+/**
+ * Laugh words: haha, ahah, mdr, ptdr, lol, xd, hihi, jpp. G8 repair 2 (DEV replay: « sans jouer à LoL ? » became « sans
+ * jouer à mdr », the laugh spelling of the person put in place of the game): « LoL » written so (L, o, L) is the game,
+ * never a laugh.
+ */
+const LAUGH_SRC = '(?<![\\p{L}\\p{N}])(?!(?-i:LoL)(?![\\p{L}\\p{N}]))(?:p?tdr+|mdr+|l+o+l+|x+d+|(?:a?h)?(?:ha){2,}h?|(?:ah){2,}h?|hi(?:hi)+|jpp)(?![\\p{L}\\p{N}])';
 /** A run of laughing emojis counts as one laugh. */
 const LAUGH_EMOJI_SRC = '(?:😂|🤣)+';
 
@@ -198,6 +202,23 @@ const isLoudForm = (form) => {
 };
 
 /**
+ * G8 B: a loud form (ALLCAPS, elongated) that is a habit of the person — at least this share of their laughs — is not
+ * an emphasis: allowed outside banter too (TRAIN: one person laughs "XD" in 55 % of their laughs, another "Mdrrr" in
+ * 25 %; calm-only, their bots laughed with their rarer forms, and the attribution model missed the person's laugh).
+ */
+const LOUD_HABIT_SHARE = 0.2;
+
+/**
+ * The calm laugh forms of a distribution (outside banter): not loud, or loud as a habit (LOUD_HABIT_SHARE).
+ * @param {Record<string, number>} all  form → share (> 0)
+ * @returns {Record<string, number>}
+ */
+function calmForms(all) {
+  const total = Object.values(all).reduce((s, p) => s + p, 0) || 1;
+  return Object.fromEntries(Object.entries(all).filter(([f, p]) => !isLoudForm(f) || p / total >= LOUD_HABIT_SHARE));
+}
+
+/**
  * @param {string} line
  * @param {Record<string, number>} forms
  * @param {boolean} banter
@@ -206,7 +227,7 @@ const isLoudForm = (form) => {
 function resampleLaughs(line, forms, banter, rng) {
   const all = Object.fromEntries(Object.entries(forms ?? {}).filter(([, p]) => p > 0));
   if (Object.keys(all).length === 0) return line;
-  const calm = Object.fromEntries(Object.entries(all).filter(([f]) => !isLoudForm(f)));
+  const calm = calmForms(all);
   const dist = banter || Object.keys(calm).length === 0 ? all : calm;
   let k = 0;
   return line.replace(laughReFor(forms), (m, /** @type {number} */ offset, /** @type {string} */ whole) => {
@@ -280,7 +301,8 @@ function resampleCasing(line, lowerStart, u) {
 }
 
 /**
- * - a final `?` is kept w.p. endQuestionGivenQ, written ` ?` w.p. spaceBeforeQ;
+ * - a final `?` is kept w.p. endQuestionGivenQ, written ` ?` w.p. spaceBeforeQ; G8 B: a final `!` gets a space before it
+ *   w.p. spaceBeforeQ too;
  * - a final single `.` is kept w.p. endPeriod; a line ending in a letter/digit (not a laugh nor a URL, which a
  *   period would break) gets one w.p. endPeriod.
  * @param {string} line
@@ -293,7 +315,18 @@ function resampleEndPunct(line, punct, rng) {
     const body = line.slice(0, q.index);
     if (!body.trim()) return line;
     if (rng.fork('q').u() >= punct.endQuestionGivenQ) return body.trimEnd();
+    // G8 review: "!?" stays glued (the space goes before a run of marks, never inside it: "quoi! ?")
+    if (/[!.…]$/.test(body)) return line;
     return body + (rng.fork('qspace').u() < punct.spaceBeforeQ ? ' ' : '') + q[1];
+  }
+  // G8 B: a final "!" gets the space the person puts before a "?" (French typing: TRAIN, the share of "!" with a space
+  // before it follows the "?" one within a few points for 9 persons of 11 — 0.98 / 0.99, 0.09 / 0.09…); G8 review: a
+  // "!" after another mark ("?!", "…!") is left as written ("quoi ? !" is nobody's typing)
+  const e = /\s*(!+)$/.exec(line);
+  if (e) {
+    const body = line.slice(0, e.index);
+    if (!body.trim() || /[?.…]\s*$/.test(body)) return line;
+    return body.trimEnd() + (rng.fork('espace').u() < punct.spaceBeforeQ ? ' ' : '') + e[1];
   }
   const keep = rng.fork('period').u() < punct.endPeriod;
   if (/(?<![.…])\.$/.test(line)) return keep || line.length === 1 ? line : line.slice(0, -1).trimEnd();
@@ -335,5 +368,7 @@ module.exports = {
   laughRe,
   laughReFor,
   isLoudForm,
+  calmForms,
   EMOJI_MIN_P,
+  LOUD_HABIT_SHARE,
 };

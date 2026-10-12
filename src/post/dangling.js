@@ -16,6 +16,8 @@
  * « ! », « : » (it introduces the next one) or an emoji is never dangling, nor is a one-word message.
  */
 
+const { countWords, emojiTokenRe } = require('./text');
+
 /** Lowercase, curly apostrophes straightened; accents kept (« dû », « né », « dé » are not « du », « ne », « de »). @param {string} s */
 const low = (s) => s.toLowerCase().replace(/’/g, "'");
 
@@ -102,6 +104,54 @@ function dropDangling(lines, isSkipped, o = {}) {
 }
 
 /**
+ * G8 repair 2: first words with which a message continues the one before it (a coordination, a relative, a preposition
+ * the line hangs on, a third-person subject whose referent was there): « et qui nous… », « comme un vrai… », « pour
+ * montrer… », « de l'humanité entière », « il va… ». Folded (« à » is « a »), apostrophe kept (« qu' », « d' »). Not
+ * « mais », « donc », « alors », « genre », « en »: a chat message opens on them on its own (« mais non », « en vrai »).
+ */
+const CONTINUATION = new Set([
+  'et', 'ou', 'ni', 'car', 'puisque', 'parce', 'comme', 'qui', 'que', "qu'", 'dont', 'pour', 'avec', 'sans', 'sauf', 'puis',
+  'ensuite', 'il', 'elle', 'ils', 'elles', 'de', 'du', 'des', "d'", 'a', 'au', 'aux', 'par', 'sur', 'dans', 'chez', 'vers',
+  'contre',
+]);
+
+/**
+ * G8 repair 2: whether a message reads as the continuation of a previous one (its first word is in CONTINUATION, once
+ * leading emojis, punctuation and a laugh-free space are skipped). A rule that drops a reply's earlier message (a dated
+ * line, a formula line, an echo line) keeps the reply only when what becomes its first message does not continue the
+ * dropped one: « il a qu'à jouer à X » / « comme un vrai gamer » never becomes « comme un vrai gamer » alone.
+ * @param {string} line
+ * @returns {boolean}
+ */
+function continuesPrevious(line) {
+  const t = low(String(line ?? '').replace(emojiTokenRe(), ' ')).normalize('NFD').replace(/\p{M}+/gu, '');
+  const m = /^[^\p{L}\p{N}]*(\p{L}+'?)/u.exec(t);
+  if (!m || !CONTINUATION.has(m[1])) return false;
+  return !OPENING_PHRASE_RE.test(t.slice(m.index + m[0].length - m[1].length));
+}
+
+/** G8 repair 2: set phrases a message opens on although their first word is in CONTINUATION (folded). */
+const OPENING_PHRASE_RE = /^(?:du coup|de base|de toute fa[cç]on|de rien|de ouf|des fois|par contre|par exemple|sur le coup|sur ma vie|a la base|a mon avis|a part [cç]a|a plus|dans tous les cas|avec plaisir|pour moi|pour le coup|pour de vrai|comme d'hab|comme toujours|comme quoi|que dalle|qui sait|qui ca|il y a|il faut|il parait)(?![\p{L}])/u;
+
+/**
+ * G8 repair 2: a reply left by dropping some of its messages stands on its own: words are left (at least `minWords`), and
+ * when a dropped message came before the first one left, that one does not continue it (continuesPrevious).
+ * @param {readonly string[]} before  the reply's messages
+ * @param {readonly boolean[]} keep  per message, kept or dropped
+ * @param {(line: string) => boolean} isSkipped  messages that are no text (GIF slots)
+ * @param {{ minWords?: number }} [o]  default 2
+ * @returns {boolean}
+ */
+function standsAlone(before, keep, isSkipped, o = {}) {
+  const words = before.reduce((s, l, i) => s + (keep[i] && !isSkipped(l) ? countWords(l.replace(emojiTokenRe(), ' ')) : 0), 0);
+  if (words < (o.minWords ?? 2)) return false;
+  const first = before.findIndex((l, i) => keep[i] && !isSkipped(l));
+  if (first < 0) return false;
+  const droppedBefore = before.some((l, i) => i < first && !keep[i] && !isSkipped(l));
+  return !(droppedBefore && continuesPrevious(before[first]));
+}
+
+/**
  * Lowercase first words of labels (« Alex », « Sam (bot) ») for the « qui » rule.
  * @param {readonly (string|null|undefined)[]|null|undefined} labels
  * @returns {Set<string>}
@@ -110,4 +160,4 @@ function namesOf(labels) {
   return new Set((labels ?? []).map((l) => low(String(l ?? '').replace(/\s*\(.*\)\s*$/u, '').trim().split(/\s+/)[0] ?? '')).filter((x) => x.length >= 2));
 }
 
-module.exports = { endsDangling, dropDangling, namesOf };
+module.exports = { endsDangling, dropDangling, namesOf, continuesPrevious, standsAlone, CONTINUATION };

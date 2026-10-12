@@ -784,6 +784,14 @@
               "type": "number",
               "minimum": 0
             },
+            "regenPlan": {
+              "default": "short",
+              "type": "string",
+              "enum": [
+                "short",
+                "keep"
+              ]
+            },
             "scoreWeights": {
               "default": {},
               "type": "object",

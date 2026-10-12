@@ -235,14 +235,15 @@ test('A11.5: the context\'s scoreWeights (config generation.scoreWeights) weigh 
 });
 
 test('regeneration: temperature bump and a French cue built from the reject reasons', async () => {
-  const ctx = flatCtx({ regenTempBump: 0.15 });
+  // a medium plan: the 12 words hold its length (G8 enforceLength), the threshold rejects the candidate
+  const ctx = flatCtx({ regenTempBump: 0.15, plan: makePlan({ bucket: 'M' }) });
   const r = await P.postProcess(['"N’hésite pas si tu as besoin d’aide, je suis là pour ça."'], { ...ctx, threshold: 100 });
   assert.equal(r.kind, 'regenerate');
   if (r.kind !== 'regenerate') return;
   assert.equal(r.temperatureBump, 0.15);
-  assert.equal(r.cueSuffix, " Pas de formule d'assistant, pas de guillemets.");
-  assert.equal(P.buildRegenCue(['long', 'copy', 'repeat']), ' Plus court, sans te répéter, avec tes propres mots.');
-  assert.equal(P.buildRegenCue(['safety:slur']), '');
+  assert.equal(r.cueSuffix, " Réagis plutôt en quelques mots, à chaud, pas de formule d'assistant, pas de guillemets.");
+  assert.equal(P.buildRegenCue(['long', 'copy', 'repeat']), ' Réagis plutôt à chaud, sans te répéter, avec tes propres mots.');
+  assert.equal(P.buildRegenCue(['safety:slur']), ' Réagis plutôt à chaud.', 'G8: the short reaction always');
 });
 
 test('CI scenario 12: a blocked output (slur, PII, minor+sexual) → regenerate once → silence', async () => {
@@ -359,7 +360,7 @@ test('A11.1: an emote alone is rejected unless the plan drew emoteOnly; a short 
   assert.equal(capped.reject, 'repeat');
   // the same two-word formula again: no more exemption for short replies
   assert.equal(P.runCandidate('ah ouais', flatCtx({ ownOutputs: ['ah ouais', 'autre chose'] })).reject, 'repeat');
-  assert.equal(P.buildRegenCue(['emote-only']), ' Avec des mots, pas juste un emote.');
+  assert.equal(P.buildRegenCue(['emote-only']), ' Réagis plutôt à chaud, avec des mots, pas juste un emote.');
   const r = await P.postProcess([':pepe_triste:', '😂', '💀 💀'], flatCtx({ plan: emotePlan(false) }));
   assert.equal(r.kind, 'regenerate');
   assert.match(r.kind === 'regenerate' ? r.cueSuffix : '', /pas juste un emote/);
@@ -431,7 +432,7 @@ test('REPORT2 §4c: an unprompted "je suis un bot / une IA" is rejected unless b
   assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx([...calm.slice(0, 3), 't’es un bot ou quoi', 'ok'])).reject, null);
   // older than 5 turns: not the topic any more
   assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx(['t’es un bot ou quoi', ...calm])).reject, 'meta-bot');
-  assert.equal(P.buildRegenCue(['meta-bot']), ' Sans parler de bot ni d’IA.');
+  assert.equal(P.buildRegenCue(['meta-bot']), ' Réagis plutôt à chaud, sans parler de bot ni d’IA.');
 });
 
 // ───────────────────────────── G7 FIX7B: plan forms, one message, dangling ends ─────────────────────────────
@@ -442,7 +443,7 @@ test('G7: the plan\'s laugh holds — cut at a line edge, a laugh inside a sente
   const inside = P.runCandidate('il est mdr trop nul', flatCtx());
   assert.equal(inside.reject, 'laugh');
   const r = await P.postProcess(['il est mdr trop nul'], flatCtx());
-  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Sans rire ni « mdr ».');
+  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Réagis plutôt à chaud, sans rire ni « mdr ».');
   const added = P.runCandidate('il est nul', flatCtx({ plan: makePlan({ laugh: true }) }));
   assert.match(added.lines.join('\n'), /^il est nul (?:mdr|ptdr)$/);
 });
@@ -472,7 +473,10 @@ test('G7: one message when the plan asks for one or the multi-message quota is u
   const two = makePlan({ parts: 2 });
   const rates = /** @type {any} */ ({ n: 10, emoteOnly: 0, gif: 0, byCtx: {}, short: new Map(), multi: 0.3 });
   assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates, ownReplyParts: [1, 1, 1] })).lines, ['ouais', 'grave'], 'floor(1.5 × 0.3 × 4) = 1, none used');
-  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates, ownReplyParts: [2, 1, 1] })).lines, ['ouais grave'], 'quota used up');
+  // G8 repair 1 (MULTI_PRIOR pseudo-replies at 0.3; G8 repair 2: 10): two of three used still leave room (3 + 3 ≤ 6.3)…
+  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates, ownReplyParts: [2, 2, 1] })).lines, ['ouais', 'grave'], 'room left with the prior');
+  // … three of three do not (4 + 3 > 6.3)
+  assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates, ownReplyParts: [2, 2, 2] })).lines, ['ouais grave'], 'quota used up');
   assert.deepEqual(P.runCandidate('ouais\ngrave', flatCtx({ plan: two, realRates: rates })).lines, ['ouais', 'grave'], 'unknown history: no quota');
 });
 
@@ -483,7 +487,7 @@ test('G7: a reply never ends on a dangling function word — the last message go
   const only = P.runCandidate('alex qui', flatCtx());
   assert.equal(only.reject, 'dangling', 'a lowercase name of the window (labels) is a caption too');
   const r = await P.postProcess(['c\'est pour le'], flatCtx());
-  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Des phrases finies.');
+  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Réagis plutôt en quelques mots, à chaud, des phrases finies.');
   // the winner: an emote of the person the guild cannot send is removed at step 10 — the line it ended must not dangle
   const fin = await P.finalize(/** @type {any} */ ({ index: 0, lines: ['ouais', 'Alex qui :pepe_triste:'], S: 0 }), flatCtx({ guildEmojis: new Map() }));
   assert.deepEqual(fin.ok && fin.parts.map((p) => p.text), ['ouais']);
@@ -509,7 +513,7 @@ test('G7 repair 1: a laugh the plan did not draw costs a regeneration, never the
   const noLaugh = /** @type {any} */ ({ ...makePlan({ parts: 1 }), emoteOnly: false });
   // first call: the laugh was the only words beside an emote → rejected, the cue asks for words without a laugh
   const first = await P.postProcess(['😂 mdrrr'], flatCtx({ plan: noLaugh }));
-  assert.equal(first.kind === 'regenerate' && first.cueSuffix, ' Avec des mots, pas juste un rire, sans rire ni « mdr ».');
+  assert.equal(first.kind === 'regenerate' && first.cueSuffix, ' Réagis plutôt à chaud, avec des mots, pas juste un rire, sans rire ni « mdr ».');
   assert.ok(first.meta.candidates[0].flags.includes('laugh-only'));
   // the regeneration: kept, flagged (an id, no text)
   const regen = await P.postProcess(['😂 mdrrr'], flatCtx({ plan: noLaugh, isRegen: true }));
@@ -520,14 +524,14 @@ test('G7 repair 1: a laugh the plan did not draw costs a regeneration, never the
 });
 
 test('G7 repair 1: the regeneration cue quotes a repeated short reply', async () => {
-  assert.equal(P.buildRegenCue(['repeat'], [], ['ah ouais']), ' Sans te répéter (pas « ah ouais »).');
-  assert.equal(P.buildRegenCue(['repeat'], [], ['ah ouais', 'bof', 'ah ouais', 'non']), ' Sans te répéter (pas « ah ouais » ni « bof »).');
-  assert.equal(P.buildRegenCue(['repeat']), ' Sans te répéter.');
+  assert.equal(P.buildRegenCue(['repeat'], [], ['ah ouais']), ' Réagis plutôt à chaud, sans te répéter (pas « ah ouais »).');
+  assert.equal(P.buildRegenCue(['repeat'], [], ['ah ouais', 'bof', 'ah ouais', 'non']), ' Réagis plutôt à chaud, sans te répéter (pas « ah ouais » ni « bof »).');
+  assert.equal(P.buildRegenCue(['repeat']), ' Réagis plutôt à chaud, sans te répéter.');
   const r = await P.postProcess(['ah ouais'], flatCtx({ ownOutputs: ['ah ouais', 'autre chose'] }));
-  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Sans te répéter (pas « ah ouais »).');
+  assert.equal(r.kind === 'regenerate' && r.cueSuffix, ' Réagis plutôt en quelques mots, à chaud, sans te répéter (pas « ah ouais »).');
   // a long repeat is not quoted
   const long = 'on se fait une partie ce soir vers neuf heures';
   const r2 = await P.postProcess([long], flatCtx({ ownOutputs: [long] }));
-  assert.equal(r2.kind === 'regenerate' && r2.cueSuffix, ' Sans te répéter.');
+  assert.equal(r2.kind === 'regenerate' && r2.cueSuffix, ' Réagis plutôt en quelques mots, à chaud, sans te répéter.');
   assert.ok(!JSON.stringify(r.meta).includes('ouais'), 'never in the meta');
 });

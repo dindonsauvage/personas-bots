@@ -15,7 +15,9 @@
  *
  * G7 repair 1: before the prompt, the plan's laugh / emoji draws are balanced over the persona's own earlier replies
  * (post/forms.js balancePlanForms: the person's share holds over a few replies, not only on average); `meta.forms`
- * gives the draws the pipeline enforced.
+ * gives the draws the pipeline enforced. G8 repair 2: the length bucket too (balanceLength, post/forms.js
+ * balancedBucket: the persona's mean words per reply against the person's), first; and when the claim's last call
+ * leaves no survivor, the first answer is judged again by the last call's rules (no further call, A8.4).
  *
  * Failure always means silence: an LLM error (budget, breaker, 429…), a moderation outage, an unexpected error.
  * Nothing here logs or returns text in `meta`: ids, reasons and numbers only.
@@ -33,7 +35,7 @@
  */
 const { LlmError } = require('../llm/errors');
 const { isTruncated } = require('../llm/providers/common');
-const { postProcess } = require('../post/pipeline');
+const { postProcess, regenKeepsPlan } = require('../post/pipeline');
 const { checkLocal, checkModeration } = require('../safety/safety');
 const { LEXICONS } = require('../core/lexicons');
 const { isRenderable } = require('../core/render');
@@ -41,9 +43,11 @@ const { nullLogger } = require('../obs/log');
 const { buildMessages, peopleInWindow, windowFoldedOf, reasonText } = require('./promptBuilder');
 const { keyText } = require('./retrieval');
 const { formOfPlan } = require('../post/text');
+const { lengthLimit } = require('../post/shape');
 const { emoteCapReached, formulasAtQuota, FORMULA_WINDOW } = require('../post/repetition');
-const { balancePlanForms, formHistory } = require('../post/forms');
-const { replyFormRates } = require('./planner');
+const { balancePlanForms, formHistory, sessionCasing, balancedBucket, replyWords, DEFAULT_BUCKET_WORDS } = require('../post/forms');
+const { recordEcho } = require('../post/echo');
+const { replyFormRates, bucketProbs, shiftBuckets, drawIndex, BUCKETS } = require('./planner');
 
 /** A plan with the planner's A11.1 `emoteOnly` draw (planner.js PlanA11). @typedef {import('../types').Plan & { emoteOnly?: boolean }} PlanForm */
 
@@ -102,24 +106,36 @@ const HINT_FORMULAS = 8;
 const PRESSURE_DECAY = 0.9;
 
 /**
+ * G8 repair 1: labels the regeneration's hint names at most, the opener formulas first (hintedFormulas `regen`). DEV
+ * check n° 1 and the repair run: the 6 regenerations that went silent on a formula all wrote an opener formula, 4 of
+ * them one the hint had not named (a short reaction opens on a discourse word; the lexicon order put those openers past
+ * the 8th label).
+ */
+const REGEN_HINT_FORMULAS = 12;
+
+/**
  * The at-quota formulas the hint names, in order (see formulaHint), at most HINT_FORMULAS distinct labels.
  * @param {readonly import('../types').LexiconTic[]} atQuota
  * @param {ReadonlyMap<string, number>|null} [pressure]
  * @param {ReadonlySet<string>|null} [exclude]
+ * @param {{ regen?: boolean }} [o]  G8 repair 1: the regeneration's hint — the opener formulas first (after the
+ *   pressure), at most REGEN_HINT_FORMULAS labels
  * @returns {import('../types').LexiconTic[]}
  */
-function hintedFormulas(atQuota, pressure = null, exclude = null) {
+function hintedFormulas(atQuota, pressure = null, exclude = null, o = {}) {
   const p = (/** @type {import('../types').LexiconTic} */ t) => pressure?.get(t.id) ?? 0;
+  const opener = (/** @type {import('../types').LexiconTic} */ t) => (o.regen && t.kind === 'opener' ? 1 : 0);
   const ordered = atQuota.map((t, i) => ({ t, i }))
     .filter(({ t }) => Boolean(t.label) && !exclude?.has(t.id))
-    .sort((a, b) => p(b.t) - p(a.t) || Number(a.t.mode === 'remove') - Number(b.t.mode === 'remove') || a.i - b.i)
+    .sort((a, b) => p(b.t) - p(a.t) || opener(b.t) - opener(a.t) || Number(a.t.mode === 'remove') - Number(b.t.mode === 'remove') || a.i - b.i)
     .map(({ t }) => t);
+  const max = o.regen ? REGEN_HINT_FORMULAS : HINT_FORMULAS;
   /** @type {Set<string>} */
   const labels = new Set();
   return ordered.filter((t) => {
     const label = /** @type {string} */ (t.label);
     if (labels.has(label)) return true;
-    if (labels.size >= HINT_FORMULAS) return false;
+    if (labels.size >= max) return false;
     labels.add(label);
     return true;
   });
@@ -135,9 +151,10 @@ function hintedFormulas(atQuota, pressure = null, exclude = null) {
  * @param {readonly import('../types').LexiconTic[]} atQuota  post/repetition.js formulasAtQuota
  * @param {ReadonlyMap<string, number>|null} [pressure]
  * @param {ReadonlySet<string>|null} [exclude]
+ * @param {{ regen?: boolean }} [o]  hintedFormulas'
  */
-function formulaHint(atQuota, pressure = null, exclude = null) {
-  const labels = [...new Set(hintedFormulas(atQuota, pressure, exclude).map((t) => /** @type {string} */ (t.label)))];
+function formulaHint(atQuota, pressure = null, exclude = null, o = {}) {
+  const labels = [...new Set(hintedFormulas(atQuota, pressure, exclude, o).map((t) => /** @type {string} */ (t.label)))];
   return labels.length ? ` Cette fois, évite : ${labels.join(', ')}.` : '';
 }
 
@@ -235,7 +252,10 @@ function recordFormulaPressure(pressure, postMeta) {
  * @property {PostMeta[]} post
  * @property {{ route: string, priority: number, n: number, maxTokens: number, temperature: number }|null} params
  * @property {string[][]} [hinted]  G7 review: the formula ids the "évite : …" hint named, per persona call (data ids)
- * @property {{ laugh: boolean|null, emoji: boolean|null, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
+ * @property {boolean} [fallbackFirst]  G8 repair 2: the sent reply is the first answer, judged again by the last call's
+ *   rules once the regeneration left no survivor (its post meta is the last of `post`, `fallback: true`)
+ * @property {{ session: number, lower: number, model: boolean }} [casing]  G8 B: the session casing's history (counts)
+ * @property {{ laugh: boolean|null, emoji: boolean|null, parts?: number, bucket?: import('../types').Bucket, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
  *   draws the post pipeline enforced (after the balance) and which of them the balance changed
  */
 
@@ -356,6 +376,39 @@ function maxTokensFor(stats, gen) {
 }
 
 /**
+ * G8 repair 1: the random_seed of the claim's k-th persona call (k = 0 the first): the caller's seed for the first, a
+ * distinct one for the regeneration (k > 0), within the 31-bit range the eval draws from; none without a seed (live).
+ * @param {number|undefined} seed
+ * @param {number} k
+ * @returns {number|undefined}
+ */
+function regenSeed(seed, k) {
+  if (typeof seed !== 'number' || !Number.isFinite(seed)) return undefined;
+  return k > 0 ? (Math.trunc(seed) + 7919 * k) % 2_147_483_647 : seed;
+}
+
+/**
+ * G8 repair 1: output tokens per word a plan's max_tokens allows for (Large 3's answers on DEV: 1.53 on average, 2.0 at
+ * the 90th percentile, 269 answers of ≥ 5 words).
+ */
+const TOKENS_PER_WORD = 2;
+
+/**
+ * G8 repair 1 (DEV check n° 1: the words of the replies fell short of the persons' for 9 personas): §13.2 max_tokens
+ * comes from the person's p99 tokens per MESSAGE (40 to 150), which a plan of several messages and 21–45 words can
+ * overrun; it is raised to what the plan's length limit needs (post/shape.js lengthLimit × TOKENS_PER_WORD; an open
+ * bucket: maxTokensMax), never above maxTokensMax and never below the §13.2 value.
+ * @param {number} base  callParams' maxTokens
+ * @param {import('../types').Bucket} bucket  the plan's
+ * @param {{ maxTokensMax: number }} gen
+ */
+function planMaxTokens(base, bucket, gen) {
+  const limit = lengthLimit(bucket);
+  const need = Number.isFinite(limit) ? Math.ceil(TOKENS_PER_WORD * limit) : gen.maxTokensMax;
+  return Math.min(gen.maxTokensMax, Math.max(base, need));
+}
+
+/**
  * §13.2 parameters of the persona call (before the regeneration bump).
  * @param {Claim} claim
  * @param {PersonaRuntime} persona
@@ -450,7 +503,13 @@ function gatherContext(claim, deps, now) {
   // the message the reply answers: the anchor, else the last turn of someone else; an opener answers nobody
   const focusTurn = claim.kind === 'initiative' ? null
     : anchor && !anchor.deleted ? anchor : visible.filter((t) => !isOwn(t)).at(-1) ?? null;
+  // G8 B: the person answered by first name (a `{NAME}` tic, post/tics.js): a known person other than the persona's own
+  const addresseePid = focusTurn?.author.personId ?? null;
   return {
+    addressee: addresseePid && addresseePid !== persona.personId ? people.displayName(addresseePid) : null,
+    // G8 B: the persona's own turns of the channel (live: what it sent; teacher-forced eval: the person's real turns of
+    // the prefix), the session casing's history (post/forms.js sessionCasing)
+    casingHistory: sessionCasing(visible.filter(isOwn).map((t) => ({ text: t.text, ts: t.ts })), now),
     anchor,
     pinIds,
     windowTurns,
@@ -584,16 +643,25 @@ async function composeInner(claim, deps, meta) {
   // G7 repair 1: the laugh / emoji draws balanced over the persona's earlier replies (post/forms.js balancePlanForms)
   const balanced = deps.formBalance === false
     ? { plan: claim.plan, changed: [] }
-    : balanceForms(claim.plan, persona, ctx, deps.rng.fork('forms-balance', claim.id));
+    : balanceForms(claim.plan, persona, ctx, deps.rng.fork('forms-balance', claim.id), { multi: claim.kind !== 'initiative' });
   // A11.1: a drawn emote alone the cap would reject (the persona's quota of emotes alone is used up) is asked as words
   const basePlan = /** @type {PlanForm} */ (balanced.plan).emoteOnly && emoteCapReached(ctx.ownOutputs, persona.realRates ?? null)
     ? asText(balanced.plan) : balanced.plan;
+  // G8 B: the session casing the reply continues (numbers only: own messages of the session, lowercase among them)
+  meta.casing = { session: ctx.casingHistory.length, lower: ctx.casingHistory.filter(Boolean).length, model: Boolean(persona.casingModel) };
   meta.forms = {
     laugh: typeof basePlan.laugh === 'boolean' ? basePlan.laugh : null,
     emoji: typeof basePlan.emoji === 'boolean' ? basePlan.emoji : null,
+    // G8 B: the messages the plan asks for, after the multi-message balance
+    parts: basePlan.parts,
+    // G8 repair 2: the length bucket, after the length balance
+    bucket: basePlan.bucket,
     balanced: [...balanced.changed],
   };
   const plan = { ...basePlan, reasonText: liveReason(claim, ctx.anchor, persona, people, now) };
+  // G8 repair 1: room for the plan's length (a per-message p99 left 40 tokens to a plan of 2 messages and 21–45 words)
+  params.maxTokens = planMaxTokens(params.maxTokens, basePlan.bucket, config.generation);
+  if (meta.params) meta.params.maxTokens = params.maxTokens;
   // §16: the opener's hint (memory hook or seed) and its allowed ping come first, a regeneration cue after them
   const openerCue = claim.kind === 'initiative' ? deps.initiative?.cue ?? '' : '';
   /** @param {string} extraCue @param {typeof plan} [p] */
@@ -627,6 +695,11 @@ async function composeInner(claim, deps, meta) {
   /** @param {ChatMessage[]} messages @param {number} temperature @returns {Promise<RawChoice[]>} */
   const call = async (messages, temperature) => {
     meta.calls++;
+    // G8 repair 1: each persona call of the claim samples with its own seed (sim/eval only: live sends none) — the
+    // regeneration reused the first call's random_seed on a prompt that differs only by its cue, so its sampling was
+    // tied to the first answer's, which unseeded live sampling never is (DEV runs of G8: the same failure at both calls
+    // in 9 of the 26 silences — the same formula, echo, date)
+    const seed = regenSeed(deps.seed, meta.calls - 1);
     const res = await llm.chat({
       purpose: params.purpose,
       route: params.route,
@@ -641,7 +714,7 @@ async function composeInner(claim, deps, meta) {
       frequencyPenalty: params.frequencyPenalty,
       maxTokens: params.maxTokens,
       stop: [...STOP],
-      seed: deps.seed,
+      seed,
     });
     meta.promptHashes.push(res.promptHash);
     meta.model = res.model;
@@ -654,35 +727,128 @@ async function composeInner(claim, deps, meta) {
     });
   };
 
-  const post = { ...postContext(claim, deps, ctx, shots), plan: basePlan };
+  // G8 review: the messages the claim reserved (plan.parts + 1 of the claim's plan): a plan the multi-message balance
+  // raised by one keeps within them (the Director drops what exceeds its reservation)
+  const post = { ...postContext(claim, deps, ctx, shots), plan: basePlan, maxParts: Math.min(4, claim.plan.parts + 1) };
+  // G8 (item 2 of the G8 order, DEV A/B): the first call keeps the "évite : …" hint — without it, 17 first-call formula
+  // rejects in 70 DEV cases against 8 with it on the same cases (and 12, 11 on two other seeds)
   const first = prompt(quotaCue);
   meta.prompt = first.meta;
-  let result = await postProcess(await call(first.messages, params.temperature), post);
+  const firstRaws = await call(first.messages, params.temperature);
+  let result = await postProcess(firstRaws, post);
   meta.post.push(result.meta);
   const failed = recordFormulaPressure(pressure, result.meta);
+  /**
+   * G8 repair 2 (DEV check n° 2: 10 silences in 108 cases, a regeneration lost 1 time in 3): when the claim's last call
+   * leaves no survivor, the FIRST answer is judged again by the last call's rules — the claim's plan, the style draws
+   * kept rather than costing a silence (a laugh, an opener, a length, an echo within the last call's slack, an interjection
+   * at quota before one word: post/pipeline.js `isRegen`) — and sent if it passes them; no further persona call (A8.4).
+   * Every floor, formula and copy rule holds as on any call.
+   * @returns {Promise<import('../post/pipeline').PostResult|null>}
+   */
+  const firstAgain = async () => {
+    const again = await postProcess(firstRaws, { ...post, isRegen: true, lengthBucket: post.plan.bucket });
+    meta.post.push({ ...again.meta, fallback: true });
+    if (again.kind !== 'speak') return null;
+    meta.fallbackFirst = true;
+    return again;
+  };
   // A8.4: the claim's budget of persona calls may leave no room for this regeneration
-  if (result.kind === 'regenerate' && meta.calls >= maxCalls) return { kind: 'silence', reason: 'no-survivor' };
+  if (result.kind === 'regenerate' && meta.calls >= maxCalls) {
+    const again = await firstAgain();
+    if (!again) return { kind: 'silence', reason: 'no-survivor' };
+    result = again;
+  }
   if (result.kind === 'regenerate') {
     // §14 selection: no survivor → one regeneration, warmer, with the reject reasons as a cue; then silence. A drawn
     // GIF / emote alone that could not be sent (no GIF of the bank matches, an emote the person never uses, the cap)
     // is not asked again: the regeneration answers in words
     meta.regenerated = true;
     const formFailed = formOfPlan(basePlan) !== 'text';
+    // G8 (G7 REPORT §6.5): a short reaction rather than a rewrite. G8 repair 1 (DEV check n° 1: a third of the cases
+    // regenerated, all in one message of 3.5 words): the regeneration keeps the claim's plan — the length and messages
+    // the planner drew from the person — when the rejections cannot recur on the last call (post/pipeline.js
+    // regenKeepsPlan: a laugh, an opener, both kept there); otherwise the short reaction (the person's XS / S share of
+    // this ctxType), whose messages follow the claim's at the short length's rate (shortReactionPlan). The length limit
+    // stays the claim's plan
+    const uShort = deps.rng.fork('short-reaction', claim.id).u();
+    const uParts = deps.rng.fork('short-reaction-parts', claim.id).u();
+    const keepPlan = regenKeepsPlan(result.meta.candidates, config.generation.regenPlan);
+    /** @template {import('../types').Plan} P @param {P} p @returns {P} */
+    const regenOf = (p) => {
+      const t = formFailed ? asText(p) : p;
+      return keepPlan ? t : shortReactionPlan(t, persona.stats, uShort, uParts);
+    };
+    const short = regenOf(plan);
     // G7 review: the hint is redrawn with the pressure the first call just added, without the formulas the cue suffix
     // already names (four other names instead of the same one twice)
-    const second = prompt(formulaHint(atQuota, pressure, failed) + result.cueSuffix, formFailed ? asText(plan) : plan);
-    meta.hinted?.push([...hintedFormulas(atQuota, pressure, failed).map((t) => t.id), ...failed]);
+    // G8 repair 1: the regeneration's hint names the opener formulas first, up to REGEN_HINT_FORMULAS labels
+    const second = prompt(formulaHint(atQuota, pressure, failed, { regen: true }) + result.cueSuffix, short);
+    meta.hinted?.push([...hintedFormulas(atQuota, pressure, failed, { regen: true }).map((t) => t.id), ...failed]);
     const temperature = Math.min(2, params.temperature + result.temperatureBump);
+    const regenPlan = regenOf(post.plan);
     result = await postProcess(await call(second.messages, temperature), {
-      ...post, isRegen: true, ...(formFailed ? { plan: asText(post.plan) } : {}),
+      ...post, isRegen: true, plan: regenPlan, lengthBucket: post.plan.bucket,
     });
     meta.post.push(result.meta);
     recordFormulaPressure(pressure, result.meta);
+    // G8 repair 2: no survivor at the regeneration → the first answer under the last call's rules (firstAgain)
+    if ((result.kind === 'silence' && result.reason === 'no-survivor') || result.kind === 'regenerate') {
+      const again = await firstAgain();
+      if (again) result = again;
+    }
     if (result.kind === 'regenerate') return { kind: 'silence', reason: 'no-survivor' };
   }
-  if (result.kind === 'speak') return { kind: 'speak', parts: result.parts, candidateScore: result.candidateScore };
+  if (result.kind === 'speak') {
+    // G8: the sent reply's echo share goes into the persona's ledger (the echo budget of the next replies)
+    const won = result.meta.candidates.find((c) => c.index === result.meta.winner);
+    recordEcho(persona.echoLedger ?? null, won?.echo ?? null);
+    return { kind: 'speak', parts: result.parts, candidateScore: result.candidateScore };
+  }
   if (result.kind === 'react') return { kind: 'react', emoji: result.emoji };
   return { kind: 'silence', reason: result.kind === 'silence' ? result.reason : 'no-survivor' };
+}
+
+/** G8: the buckets of a short reaction (the regeneration's length cue). */
+const SHORT_BUCKETS = /** @type {const} */ (['XS', 'S']);
+
+/**
+ * G8 (G7 REPORT §6.5 / §6.1): the regeneration's plan (G8 repair 1: unless post/pipeline.js regenKeepsPlan) — a short
+ * reaction: XS or S drawn at the person's own XS : S proportions in this ctxType (stats.length.byCtx, the plan's
+ * distribution), never longer than the claim's bucket; the rest of the plan (laugh, emoji, form) as is.
+ * G8 repair 1 (DEV check n° 1: every regeneration was one message, 17 of them under a plan of several): the messages
+ * follow the claim's — a plan of ≥ 2 keeps 2 with the probability P(≥ 2 | short bucket) ÷ P(≥ 2 | the claim's bucket)
+ * (stats.partsByBucket, at most 1: the claim's draw moved to the short length's rate, like coupledDraw), else 1; a plan
+ * of one message stays one. Without `uParts` (or the rates): one message, as G8 had it.
+ * @template {import('../types').Plan} P
+ * @param {P} plan
+ * @param {PersonStats|null|undefined} stats
+ * @param {number} u  uniform in [0, 1)
+ * @param {number} [uParts]  uniform in [0, 1): the messages' draw (default 1: one message)
+ * @returns {P}
+ */
+function shortReactionPlan(plan, stats, u, uParts = 1) {
+  const row = /** @type {Record<string, number[]|undefined>} */ (stats?.length?.byCtx ?? {})[plan.ctxType]
+    ?? /** @type {Record<string, number[]|undefined>} */ (stats?.length?.byCtx ?? {}).statement;
+  const xs = Math.max(0, row?.[0] ?? 0);
+  const s = Math.max(0, row?.[1] ?? 0);
+  /** @type {import('../types').Bucket} */
+  const drawn = SHORT_BUCKETS[xs + s > 0 && u < xs / (xs + s) ? 0 : 1];
+  const order = ['XS', 'S', 'M', 'L', 'XL'];
+  const bucket = order.indexOf(plan.bucket) < order.indexOf(drawn) ? plan.bucket : drawn;
+  const estChars = stats?.length?.medianCharsByBucket?.[bucket] ?? plan.estChars;
+  /** P(≥ 2 messages | bucket), the person's (null when unknown). @param {string} b */
+  const multiOf = (b) => {
+    const r = /** @type {Record<string, number[]|undefined>} */ (stats?.partsByBucket ?? {})[b];
+    if (!Array.isArray(r) || r.length < 2) return null;
+    const pos = r.map((x) => (Number.isFinite(x) && x > 0 ? x : 0));
+    const tot = pos.reduce((a, x) => a + x, 0);
+    return tot > 0 ? pos.slice(1).reduce((a, x) => a + x, 0) / tot : null;
+  };
+  const from = multiOf(plan.bucket);
+  const to = multiOf(bucket);
+  const keep = plan.parts >= 2 && from !== null && to !== null && from > 0 && uParts < Math.min(1, to / from);
+  return { ...plan, bucket, parts: keep ? 2 : 1, estChars };
 }
 
 /**
@@ -694,20 +860,67 @@ async function composeInner(claim, deps, meta) {
  * @param {PersonaRuntime} persona
  * @param {{ ownOutputs: readonly string[], ownReplyParts: readonly number[] }} ctx
  * @param {Rng} rng
+ * @param {{ multi?: boolean }} [o]  G8 B: balance the multi-message draw too (default true; an opener keeps its plan)
  * @returns {{ plan: P, changed: string[] }}
  */
-function balanceForms(plan, persona, ctx, rng) {
+function balanceForms(plan, persona, ctx, rng, o = {}) {
   const overall = /** @type {{ replyForms?: { laugh?: number, emoji?: number } }} */ (persona.stats)?.replyForms;
   if (!overall) return { plan, changed: [] };
+  // G8 repair 2: the length first (the multi-message draw depends on the bucket)
+  const len = o.multi !== false ? balanceLength(plan, persona, ctx, rng) : { plan, changed: false };
+  const lengthChanged = len.changed;
+  plan = len.plan;
   const cell = replyFormRates(persona.stats, plan.ctxType);
   /** @param {number|null} rate @param {unknown} target */
   const fr = (rate, target) => (rate === null || typeof target !== 'number' || !Number.isFinite(target) ? null : { rate, target });
-  return balancePlanForms(plan, {
+  // G8 B: the multi-message draw balanced too — P(≥ 2 | the plan's bucket) and the person's share of such replies
+  const row = /** @type {number[]|undefined} */ (/** @type {Record<string, number[]>} */ (persona.stats.partsByBucket ?? {})[plan.bucket]);
+  const multiTarget = persona.realRates?.multi;
+  const multi = o.multi !== false && Array.isArray(row) && row.length >= 2 && typeof multiTarget === 'number' && Number.isFinite(multiTarget)
+    ? { rate: row.slice(1).reduce((s, x) => s + (x > 0 ? x : 0), 0) / Math.max(1e-9, row.reduce((s, x) => s + (x > 0 ? x : 0), 0)), target: multiTarget, partsRow: row }
+    : null;
+  const forms = balancePlanForms(plan, {
     laugh: fr(cell.laugh, overall.laugh),
     emoji: fr(cell.emoji, overall.emoji),
+    multi,
+    replyParts: ctx.ownReplyParts,
     history: formHistory(ctx.ownOutputs, ctx.ownReplyParts),
     rng,
   });
+  return lengthChanged ? { plan: forms.plan, changed: ['length', ...forms.changed] } : forms;
+}
+
+/**
+ * G8 repair 2: the plan's length bucket balanced over the persona's earlier replies (post/forms.js balancedBucket): the
+ * planner's bucket distribution of the ctxType (shifted by scales.length, as samplePlan) tilted by the persona's
+ * shortfall against the person's mean words per reply (styleRates: wordsByBucket over bucketsAll); a moved bucket draws
+ * its messages again from partsByBucket and takes its estChars. Not for an emote alone or a GIF (their own forms), nor
+ * without the person's style rates.
+ * @template {import('../types').Plan} P
+ * @param {P} plan
+ * @param {PersonaRuntime} persona
+ * @param {{ ownOutputs: readonly string[], ownReplyParts: readonly number[] }} ctx
+ * @param {Rng} rng
+ * @returns {{ plan: P, changed: boolean }}
+ */
+function balanceLength(plan, persona, ctx, rng) {
+  const style = persona.styleRates;
+  const words = style?.wordsByBucket;
+  if (!style || !words || /** @type {PlanForm} */ (plan).emoteOnly === true || plan.gifOk === true) return { plan, changed: false };
+  const W = BUCKETS.map((b) => words[b] ?? null);
+  const target = style.bucketsAll.reduce((s, p, i) => s + (p > 0 ? p : 0) * (W[i] ?? DEFAULT_BUCKET_WORDS[i]), 0);
+  const drawn = BUCKETS.indexOf(plan.bucket);
+  if (drawn < 0) return { plan, changed: false };
+  const probs = shiftBuckets(bucketProbs(persona.stats, plan.ctxType), persona.scales?.length ?? 1);
+  const r = balancedBucket(probs, W, drawn, {
+    target, history: replyWords(ctx.ownOutputs, ctx.ownReplyParts), u: rng.fork('length').u(), u2: rng.fork('length-excess').u(),
+  });
+  if (r.index === drawn) return { plan, changed: false };
+  const bucket = BUCKETS[r.index];
+  const row = /** @type {Record<string, number[]|undefined>} */ (persona.stats.partsByBucket ?? {})[bucket];
+  const parts = /** @type {1|2|3|4} */ (((Array.isArray(row) ? drawIndex(row, rng.fork('length-parts').u()) : null) ?? 0) + 1);
+  const estChars = persona.stats.length?.medianCharsByBucket?.[bucket] ?? plan.estChars;
+  return { plan: { ...plan, bucket, parts, estChars }, changed: true };
 }
 
 /**
@@ -750,6 +963,11 @@ function postContext(claim, deps, ctx, shots) {
     recentTexts: ctx.recentTexts,
     twinTexts: ctx.twinTexts,
     lastText: ctx.lastText,
+    // G8: the persona's echo ledger (the echo budget, post/echo.js)
+    echoLedger: persona.echoLedger ?? null,
+    // G8 B: the session casing and the first name of the person answered (post/forms.js, post/tics.js)
+    casing: persona.casingModel ? { model: persona.casingModel, history: ctx.casingHistory } : null,
+    addressee: ctx.addressee,
     realRates: persona.realRates ?? null,
     copyset: persona.retriever?.copyset ?? null,
     shots: shots.map((s) => ({ target: s.target })),
@@ -761,6 +979,8 @@ function postContext(claim, deps, ctx, shots) {
       ? persona.stats.scoreThreshold : undefined,
     isRegen: false,
     regenTempBump: config.generation.regenTempBump,
+    // G8 repair 1: the regeneration's plan (post/pipeline.js regenKeepsPlan; the cue's lead follows it)
+    regenPlan: config.generation.regenPlan,
     mode: deps.mode ?? null,
     modeCtx: deps.modeCtx ?? {},
     gifs: persona.gifs,
@@ -783,6 +1003,6 @@ function postContext(claim, deps, ctx, shots) {
 }
 
 module.exports = {
-  compose, callParams, maxTokensFor, gatherContext, plainOutput, liveReason, formulaHint, hintedFormulas, recordFormulaPressure,
-  balanceForms, STOP, HISTORY, HINT_FORMULAS,
+  compose, callParams, maxTokensFor, planMaxTokens, regenSeed, gatherContext, plainOutput, liveReason, formulaHint, hintedFormulas,
+  recordFormulaPressure, balanceForms, shortReactionPlan, STOP, HISTORY, HINT_FORMULAS, REGEN_HINT_FORMULAS, TOKENS_PER_WORD,
 };

@@ -215,9 +215,17 @@ const LexiconSchema = z.object({
     kind: z.enum(['formula', 'opener', 'laugh', 'word']).optional(),
     /** short label the composer may name in the prompt (data, never committed) */
     label: z.string().min(1).max(80).optional(),
+    /** G8 B (step 15): the form the post pipeline adds when the persona uses the tic below its real rate ("{NAME}": the
+     * first name of the person answered); absent = never added (post/tics.js) */
+    insert: z.string().min(1).max(40).optional(),
+    /** G8 B: a regex (folded text, flag i) the line must match for `insert` to be added */
+    when: RegexPattern.optional(),
   })),
   /** G7 (step 15): shares of the person's train messages naming a year / a clock time (invented-date cap) */
   dates: z.object({ year: Prob, clock: Prob }).optional(),
+  /** G8 B (step 15): session casing — P(lowercase start) of a session's first message and after "k/m" (k lowercase
+   * among the session's last m ≤ 3 messages): post/forms.js applySessionCasing */
+  casing: z.object({ start: Prob, seq: z.record(z.string(), Prob) }).optional(),
 }).meta({ id: 'Lexicon', title: 'data/stats/<personId>.lexicon.json (§20)' });
 
 const CharLmSchema = z.object({
@@ -499,6 +507,14 @@ const GlobalConfigSchema = z.strictObject({
     maxTokensMin: PosInt.default(40),
     maxTokensMax: PosInt.default(220),
     regenTempBump: NonNeg.default(0.1),
+    /**
+     * G8 repair 1: the regeneration's plan (src/post/pipeline.js regenKeepsPlan). `short`: a short reaction unless the
+     * rejections cannot recur on the last call (a laugh, an over-used opener: the claim's plan then); `keep`: the
+     * claim's plan unless the reply was too long. DEV (108 cases, the same draws): short — 3 silences, words 0.67 × the
+     * TRAIN mean, replies of several messages 0.19; keep — 8 silences, 0.25 of several messages, 16 checks failed
+     * instead of 21.
+     */
+    regenPlan: z.enum(['short', 'keep']).default('short'),
     /**
      * Weights of the §14 candidate score S (src/post/score.js; its WEIGHTS hold the same defaults). AMENDMENTS A11.5:
      * the char-LM weight (`lmZ`) and the echo penalty (`echo`) are set by the DEV ablation; 0 turns a term off.

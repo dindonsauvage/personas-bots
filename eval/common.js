@@ -264,6 +264,33 @@ function bootstrapCi(n, stat, o = {}) {
   return [/** @type {number} */ (round(at(0.025))), /** @type {number} */ (round(at(0.975)))];
 }
 
+/**
+ * G8 B (A12.2 canary gate: "P(fool ≥ 0.20)"): the share of the case-bootstrap resamples (bootstrapCi's resampling of
+ * single cases, same seed) where the statistic satisfies `pred`; null when too few resamples give a value.
+ * @param {number} n
+ * @param {(idx: number[]) => number|null} stat
+ * @param {(v: number) => boolean} pred
+ * @param {{ B?: number, seed?: string }} [o]
+ * @returns {number|null}
+ */
+function bootstrapProb(n, stat, pred, o = {}) {
+  if (n === 0) return null;
+  const B = o.B ?? 1000;
+  const rng = makeRng(o.seed ?? 'bootstrap');
+  let ok = 0;
+  let k = 0;
+  for (let b = 0; b < B; b++) {
+    /** @type {number[]} */
+    const idx = [];
+    for (let i = 0; i < n; i++) idx.push(Math.floor(rng.u() * n));
+    const v = stat(idx);
+    if (v === null || !Number.isFinite(v)) continue;
+    k++;
+    if (pred(v)) ok++;
+  }
+  return k < Math.max(10, B / 10) ? null : round(ok / k, 3);
+}
+
 /** Persona order of a run: as listed in run.json, else first appearance. @param {any} run @param {readonly Triple[]} triples */
 function personaOrder(run, triples) {
   const listed = Array.isArray(run?.personas) ? run.personas.map((/** @type {any} */ p) => String(p.id ?? p)) : [];
@@ -272,5 +299,5 @@ function personaOrder(run, triples) {
 
 module.exports = {
   REPO_ROOT, DEFAULT_DATA_DIR, runsDir, runDirOf, writeJsonl, appendJsonl, writeJsonFile, readRun, isSpoken, parseCli, runCli,
-  replyLine, round, mean, jsd, aligned, bootstrapCi, personaOrder,
+  replyLine, round, mean, jsd, aligned, bootstrapCi, bootstrapProb, personaOrder,
 };

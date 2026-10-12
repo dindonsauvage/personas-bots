@@ -84,7 +84,8 @@ test('formulaMetrics: per formula count, rates, ratio and gate; reply share; dat
   assert.deepEqual(p.failing, ['zut-ouverture']);
   assert.equal(p.replyShare, 0.75, '3 of the 4 spoken replies carry a formula');
   assert.equal(p.lineShare, 0.667);
-  assert.deepEqual(p.years, { count: 1, replies: 1, genPer100: 16.67, realPer100: 1, max: 1, gate: true });
+  // G8 B: the strict reading of the date gate alongside (floor(2 × 0.01 × 6) = 0: one dated line fails it)
+  assert.deepEqual(p.years, { count: 1, replies: 1, genPer100: 16.67, realPer100: 1, max: 1, gate: true, strictMax: 0, strictGate: false });
   assert.equal(p.clocks.count, 1);
   assert.equal(p.clocks.replies, 1);
   // G7 DEV check n° 2: one reply of two dated lines is 2 lines (the gate's unit) in 1 reply

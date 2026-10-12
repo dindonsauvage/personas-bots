@@ -76,6 +76,10 @@ test('laughs are resampled from the person’s forms; loud forms only in banter'
   }
   assert.deepEqual([...calm].sort(), ['mdr trop bien', 'ptdr trop bien']);
   assert.ok(loud.has('MDRRR trop bien'));
+  // G8 B: a loud form that is a habit (≥ 20 % of the laughs) is calm too
+  const habit = new Set();
+  for (let i = 0; i < 300; i++) habit.add(I.resampleLaughs('haha trop bien', { XD: 0.55, ptdr: 0.4, PTDRRR: 0.05 }, false, makeRng(i)));
+  assert.deepEqual([...habit].sort(), ['XD trop bien', 'ptdr trop bien']);
   // lol, xd, ahahah, ptdr are laughs; "lolita" is not
   assert.match(I.resampleLaughs('lol', { mdr: 1 }, false, rng), /^mdr$/);
   assert.equal(I.resampleLaughs('XD ahahah', { mdr: 1 }, false, rng), 'mdr mdr');
@@ -126,6 +130,10 @@ test('final period and question mark follow endPeriod / endQuestionGivenQ / spac
   assert.equal(I.resampleEndPunct('www.exemple.test', punct({ endPeriod: 1 }), rng), 'www.exemple.test');
   assert.equal(I.resampleEndPunct('tu viens?', punct({ spaceBeforeQ: 1 }), rng), 'tu viens ?');
   assert.equal(I.resampleEndPunct('tu viens ??', punct({ spaceBeforeQ: 0 }), rng), 'tu viens??');
+  // G8 B: a final "!" takes the same space
+  assert.equal(I.resampleEndPunct('trop bien!', punct({ spaceBeforeQ: 1 }), rng), 'trop bien !');
+  assert.equal(I.resampleEndPunct('trop bien !!', punct({ spaceBeforeQ: 0 }), rng), 'trop bien!!');
+  assert.equal(I.resampleEndPunct('!', punct({ spaceBeforeQ: 1 }), rng), '!');
   assert.equal(I.resampleEndPunct('tu viens ?', punct({ endQuestionGivenQ: 0 }), rng), 'tu viens');
   assert.equal(I.resampleEndPunct('?', punct({ endQuestionGivenQ: 0 }), rng), '?');
 });

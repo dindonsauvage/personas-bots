@@ -11,6 +11,11 @@
  *   previous run's formulas are replaced (idempotent);
  * - `dates`: share of the person's train messages naming a year / a clock time (src/post/dates.js), the real rates of
  *   the post pipeline's `invented-date` cap.
+ * - G8 B `casing`: the session casing model (src/post/forms.js casingCounts / casingTable): P(lowercase start | the
+ *   person's last ≤ 3 messages in the same channel within 3 h), recency-weighted (540 days), each cell shrunk toward the
+ *   persona persons' pooled cell; the post pipeline's last casing pass.
+ * - G8 B: a formula may carry `insert` (the form the post pipeline adds when the persona uses it below its real rate:
+ *   post/tics.js) and `when` (a folded regex the line must match first), copied to the tic.
  * Step 06 rewrites the lexicons without them: this step's fingerprint carries step 06's output hash, so a pipeline run
  * re-applies it (after `--only 06`, run `--only 15`).
  * Logs and the manifest carry ids and counts only (never message text, never the patterns).
@@ -20,6 +25,7 @@ const path = require('node:path');
 const { LexiconSchema, parseOrThrow } = require('../../src/data/schemas');
 const { analyzeTurn, compileLexicons } = require('../../src/core/scene');
 const { hasYear, hasClockTime } = require('../../src/post/dates');
+const { lowerStartOf, casingCounts, casingTable } = require('../../src/post/forms');
 const { baseSources, codeHash, hashFile, hashJson, readJsonIfExists, requireManifest, writeJson, progress, round } = require('./lib/common');
 const { openCorpus } = require('./lib/corpus');
 const { isDegenerate } = require('./persona/lexicon');
@@ -46,7 +52,7 @@ function fingerprint(ctx) {
     people: hashFile(ctx.paths.people),
     formulas: hashFile(formulasFile(dataDir)),
     code: codeHash(baseSources(__filename, require.resolve('./persona/formulas'), require.resolve('./persona/shared'),
-      require.resolve('./persona/lexicon'), require.resolve('../../src/post/dates'))),
+      require.resolve('./persona/lexicon'), require.resolve('../../src/post/dates'), require.resolve('../../src/post/forms'))),
   };
   return { hash: hashJson(inputs), inputs };
 }
@@ -101,27 +107,47 @@ async function run(ctx) {
   }
   const compiled = new Map(targets.map((p) => [p, compileFormulas(file.formulas[p] ?? [], names, p)]));
 
-  // the persons' train messages (step 06's selection; content without media placeholders and links)
+  // the persons' train messages (step 06's selection; content without media placeholders and links), in time order
   const lex = compileLexicons(null);
   /** @type {Map<string, string[]>} */
   const texts = new Map(targets.map((p) => [p, []]));
+  /** G8 B: the casing flag of every message with content (degenerate ones too: they open or continue a session). @type {Map<string, { channelId: string, ts: number, lower: boolean|null }[]>} */
+  const casingMsgs = new Map(targets.map((p) => [p, []]));
   const db = openCorpus(ctx.paths.corpus, { readOnly: true });
   try {
     const prog = progress(log, 'formules : messages', 200_000);
     const marks = targets.map(() => '?').join(', ');
-    const stmt = db.prepare(`SELECT m.person_id, m.text, m.media_json FROM messages m JOIN channels c ON c.id = m.channel_id
+    const stmt = db.prepare(`SELECT m.person_id, m.text, m.media_json, m.channel_id, m.ts FROM messages m JOIN channels c ON c.id = m.channel_id
       WHERE m.author_kind = 'human' AND m.is_command = 0 AND m.burst_id IS NOT NULL AND c.mined = 1 AND m.split = 'train'
-      AND m.person_id IN (${marks})`);
+      AND m.person_id IN (${marks}) ORDER BY m.ts, m.id`);
     for (const r of /** @type {Iterable<Record<string, any>>} */ (stmt.iterate(...targets))) {
       prog.tick();
       const media = r.media_json ? JSON.parse(r.media_json) : [];
       const info = analyzeTurn(/** @type {Turn} */ (/** @type {unknown} */ ({ text: String(r.text ?? ''), media })), lex);
       const content = info.content.trim();
-      if (!content || isDegenerate(content, info.tokens)) continue;
+      if (!content) continue;
+      casingMsgs.get(String(r.person_id))?.push({ channelId: String(r.channel_id), ts: Number(r.ts), lower: lowerStartOf(content) });
+      if (isDegenerate(content, info.tokens)) continue;
       texts.get(String(r.person_id))?.push(content);
     }
   } finally {
     db.close();
+  }
+  // G8 B: the session casing counts per person, and the pooled cells every person's table is shrunk toward
+  /** @type {Map<string, Record<string, { w: number, low: number }>>} */
+  const casingBy = new Map(targets.map((p) => [p, casingCounts(/** @type {any[]} */ (casingMsgs.get(p)))]));
+  /** @type {Record<string, { w: number, low: number }>} */
+  const pooledCasing = {};
+  const personaPersons = new Set(personasOf(peopleJson).map((p) => p.personId));
+  for (const [p, counts] of casingBy) {
+    if (!personaPersons.has(p)) continue;
+    for (const [k, c] of Object.entries(counts)) {
+      const s = pooledCasing[k] ?? (pooledCasing[k] = { w: 0, low: 0 });
+      // each person weighs at most 1,000 messages per cell: the pooled table is the persons', not the busiest one's
+      const f = c.w > 1000 ? 1000 / c.w : 1;
+      s.w += c.w * f;
+      s.low += c.low * f;
+    }
   }
 
   /** @type {Record<string, string>} */
@@ -138,16 +164,20 @@ async function run(ctx) {
     /** @type {LexiconTic[]} */
     const tics = list.map(({ f, regex }) => ({
       id: f.id, regex, ratePerMsg: round(F.rateOf(regex, own), 6), mode: f.mode ?? 'reject', kind: f.kind,
-      ...(f.label ? { label: f.label } : {}),
+      ...(f.label ? { label: f.label } : {}), ...(f.insert ? { insert: f.insert } : {}), ...(f.when ? { when: f.when } : {}),
     }));
     const dates = own.length
       ? { year: round(own.filter(hasYear).length / own.length, 6), clock: round(own.filter(hasClockTime).length / own.length, 6) }
       : null;
     const merged = F.mergeFormulas(lexicon, tics, dates, list.flatMap(({ f }) => f.replaces ?? []));
+    // G8 B: the session casing table (no message with a cased start: none)
+    const counts = /** @type {Record<string, { w: number, low: number }>} */ (casingBy.get(p));
+    const casing = Object.values(counts).some((c) => c.w > 0) ? casingTable(counts, pooledCasing) : null;
     // the step-06 extras the schema does not list (variants, variantN, messages) are kept as they were
     const raw = readJsonIfExists(lexFile);
-    const out = { ...raw, tics: merged.tics, ...(merged.dates ? { dates: merged.dates } : {}) };
+    const out = { ...raw, tics: merged.tics, ...(merged.dates ? { dates: merged.dates } : {}), ...(casing ? { casing } : {}) };
     if (!merged.dates) delete out.dates;
+    if (!casing) delete out.casing;
     parseOrThrow(LexiconSchema, out, `stats/${p}.lexicon.json`);
     hashes.push(writeJson(lexFile, out));
     outputs[`${p}.lexicon`] = lexFile;
@@ -158,6 +188,9 @@ async function run(ctx) {
       minedKept: merged.tics.filter((t) => !t.mode).length,
       yearPer100: dates ? round(dates.year * 100, 3) : null,
       clockPer100: dates ? round(dates.clock * 100, 3) : null,
+      casingStart: casing ? casing.start : null,
+      casingAfterLower: casing ? casing.seq['1/1'] : null,
+      casingAfterUpper: casing ? casing.seq['0/1'] : null,
     };
     log.info('formules fusionnées', { person: p, ...(/** @type {object} */ (perPerson[p])) });
   }

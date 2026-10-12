@@ -144,13 +144,26 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   try {
     const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
     const expected = realRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null })));
-    const { echo, multi, laughAt, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    // G8 B: the GIF reuse rate, the openers' top-3 shares and the tics the pipeline may add (tested in post/g8b)
+    assert.ok(gifRepeat === null || gifRepeat === undefined || (gifRepeat >= 0 && gifRepeat <= 1));
+    assert.ok(!openerTop3 || Object.values(openerTop3).every((x) => x > 0 && x <= 1));
+    assert.ok(Array.isArray(insertTics));
     assert.deepEqual(rest, expected);
-    // G7: the recent style rates (post/forms.js) give the multi-message share and the laugh positions
+    // G7: the recent style rates (post/forms.js) give the multi-message share and the laugh positions; G8: the emoji ones
     const { styleRates } = require('../../src/post/forms');
     const style = /** @type {NonNullable<ReturnType<typeof styleRates>>} */ (styleRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null }))));
     assert.equal(multi, style.multi);
     assert.deepEqual(laughAt, style.laughAt);
+    assert.deepEqual(emojiAt, style.emojiAt);
+    // G8: the share of the replies holding an assistant phrase (the pipeline's quota)
+    const { assistanteseHits, withNeDropped } = require('../../src/post/score');
+    const { LEXICONS } = require('../../src/core/lexicons');
+    const withLines = r.units.filter((u) => r.target(u).some((l) => l.trim()));
+    // G8 review: the same phrases as the pipeline's quota (the « ne »-dropped forms included)
+    assert.equal(assistantese, withLines.filter((u) => assistanteseHits(r.target(u), withNeDropped(LEXICONS.assistantese.terms)) > 0).length / withLines.length);
+    // G8: the echo ledger starts empty (in memory, per process)
+    assert.deepEqual(persona.echoLedger, { n: 0, sum: 0 });
     assert.deepEqual(persona.styleRates, style);
     // the echo share (REPORT2 P1 item 8) is measured on the reply units and the turn each one answered
     const lasts = r.lastTexts();
@@ -224,4 +237,24 @@ test('a bible formula\'s rate is recency-weighted (half-life 540 days before the
   const fake = /** @type {any} */ ({ units, target: (/** @type {{ t: string[] }} */ u) => u.t });
   const q = /** @type {any} */ (quotaLexiconOf(null, [{ id: 'tkt', forms: ['tkt'] }], fake, 'camille'));
   assert.ok(Math.abs(q.tics[0].ratePerMsg - 1 / 1.5) < 1e-9, String(q.tics[0].ratePerMsg));
+});
+
+test('G8 B: the session casing model (step 15 table, the plan\'s start rate) and the tics the pipeline may add', async () => {
+  const { persona } = await loadPersona();
+  try {
+    assert.equal(persona.casingModel, null, 'no step-15 table in the fixture: no model');
+    const seq = { '1/1': 0.9, '0/1': 0.1 };
+    const lexicon = /** @type {any} */ ({
+      ...(persona.lexicon ?? { personId: 'camille', terms: [] }),
+      tics: [...(persona.lexicon?.tics ?? []), {
+        id: 'prenom-ouverture', regex: '^\s*@?(?:alex|sam)(?![A-Za-z])', ratePerMsg: 0.05, mode: 'reject', kind: 'opener', insert: '{NAME}',
+      }],
+      casing: { start: 0.42, seq },
+    });
+    const rt = new PersonaRuntime({ cfg: persona.cfg, stats: persona.stats, bible: persona.bible, firstName: 'Camille', pronoun: 'elle', lexicon, retriever: persona.retriever });
+    assert.deepEqual(rt.casingModel, { start: rt.stats.casing.lowerStart, seq }, 'the session start: the plan\'s lowercase rate');
+    assert.deepEqual(rt.realRates?.insertTics?.map((t) => `${t.id}:${t.form}:${t.at}`), ['prenom-ouverture:{NAME}:start']);
+  } finally {
+    persona.close();
+  }
 });

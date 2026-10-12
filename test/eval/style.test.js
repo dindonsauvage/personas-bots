@@ -121,3 +121,26 @@ test('styleMetrics: per persona and pooled, per-case features without text', () 
   const text = JSON.stringify(r.perCase);
   for (const w of ['mdr non', 'Bonjour', 'ouais']) assert.ok(!text.includes(w), 'no text in perCase');
 });
+
+test('G8 B style: multi-message share, echo against the message answered, emojis in front, GIF repeats, top-3 first words; no text kept', () => {
+  const triples = [
+    triple('a', ['ouais grave', 'mdr'], ['😂 ouais grave', 'mdr']),
+    triple('b', ['[gif: chat qui danse]'], ['[gif: chat qui danse]']),
+    triple('c', ['bof'], ['[gif: chat qui danse]']),
+    triple('d', ['le film était nul'], ['le film était nul franchement']),
+  ];
+  const refs = () => ({ tics: [], ticRates: {}, copyset: null, close: () => {} });
+  const lastTextOf = (/** @type {any} */ t) => (t.caseId === 'd' ? 'le film était nul ou pas ?' : null);
+  const r = styleMetrics(triples, { refs, order: ['exemple'], lastTextOf });
+  const p = r.personas.exemple;
+  assert.equal(p.rates.gen.multi, 0.25);
+  assert.equal(p.rates.real.multi, 0.25);
+  assert.equal(p.g8.emojiLead.gen, 1);
+  assert.equal(p.g8.emojiLead.real, 0);
+  assert.deepEqual([p.g8.gen.gifs, p.g8.gen.gifRepeats], [2, 1], 'the same GIF twice in case order');
+  assert.deepEqual([p.g8.real.gifs, p.g8.real.gifRepeats], [1, 0]);
+  assert.ok(p.g8.echo.gen > 0.5 && p.g8.echo.real > 0.5, JSON.stringify(p.g8.echo));
+  assert.equal(p.g8.gen.openerTop3, null, 'fewer than 10 lines: no share');
+  const text = JSON.stringify(r.perCase);
+  for (const w of ['ouais', 'chat qui danse', 'film']) assert.ok(!text.includes(w), `no text in perCase: ${w}`);
+});

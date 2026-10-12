@@ -19,6 +19,10 @@ const { Retriever } = require('./retrieval');
 const { realRates } = require('../post/repetition');
 const { realEchoShare } = require('../post/echo');
 const { styleRates, planStats } = require('../post/forms');
+const { gifRepeatRate } = require('../post/gifs');
+const { openerTop3, firstWordOf, insertableTics } = require('../post/tics');
+const { assistanteseHits, withNeDropped } = require('../post/score');
+const { LEXICONS } = require('../core/lexicons');
 const { fold, escapeRe } = require('../post/text');
 
 /** @typedef {import('../post/repetition').RealRates} RealRates */
@@ -154,8 +158,10 @@ function quotaLexiconOf(lexicon, tics, retriever, personId) {
  * 8: content words taken from the turn answered, reply units only), and since G7 the recent reply style (post/forms.js
  * styleRates: laughs, emojis, several messages, words, casing), whose multi-message share and laugh positions also go
  * into the rates the post pipeline reads.
+ * G8 B: also the GIF reuse rate and the openers' top-3 share, and the person's real messages (`lines`, the last 20,000
+ * units in time order: where the tics the pipeline may add sit).
  * @param {Retriever} retriever
- * @returns {{ rates: RealRates, style: StyleRates|null }}
+ * @returns {{ rates: RealRates, style: StyleRates|null, lines: string[] }}
  */
 function measureRealRates(retriever) {
   const replies = retriever.units.map((u) => ({ lines: retriever.target(u), ctxType: u.ctxType, ts: u.ts || null, kind: u.kind, id: u.id }));
@@ -163,13 +169,26 @@ function measureRealRates(retriever) {
   const lasts = retriever.lastTexts();
   const echo = realEchoShare(replies.filter((u) => u.kind === 'reply').map((u) => ({ lines: u.lines, last: lasts.get(u.id) })));
   const style = styleRates(replies);
+  // G8: the share of the person's replies holding a phrase of the assistantese lexicon (the pipeline's quota); G8
+  // review: with the « ne »-dropped forms the quota counts too (« hésite pas »: the person's own casual ones are part of
+  // the real rate, else the quota held the persona below the person)
+  const terms = withNeDropped(LEXICONS.assistantese.terms);
+  const withLines = replies.filter((u) => u.lines.some((l) => l.trim()));
+  const assistantese = withLines.length ? withLines.filter((u) => assistanteseHits([...u.lines], terms) > 0).length / withLines.length : null;
+  // G8 B: in time order, the GIF reuse rate and the openers' top-3 share (post/gifs.js, post/tics.js)
+  const ordered = [...replies].filter((u) => u.ts).sort((a, b) => /** @type {number} */ (a.ts) - /** @type {number} */ (b.ts));
+  const gifRepeat = gifRepeatRate(ordered.map((u) => u.lines));
+  const top3 = openerTop3(/** @type {string[]} */ (ordered.flatMap((u) => u.lines.map(firstWordOf)).filter((w) => w !== null)));
   /** @type {RealRates} */
   const out = {
     ...rates,
     ...(echo.n ? { echo: echo.share } : {}),
-    ...(style ? { multi: style.multi, laughAt: style.laughAt } : {}),
+    ...(assistantese !== null ? { assistantese } : {}),
+    ...(style ? { multi: style.multi, laughAt: style.laughAt, emojiAt: style.emojiAt } : {}),
+    gifRepeat,
+    openerTop3: top3,
   };
-  return { rates: out, style };
+  return { rates: out, style, lines: ordered.slice(-20_000).flatMap((u) => u.lines) };
 }
 
 /**
@@ -249,6 +268,17 @@ class PersonaRuntime {
      * @type {Lexicon|null}
      */
     this.quotaLexicon = quotaLexiconOf(this.lexicon, /** @type {import('./bible').BibleWithTics} */ (o.bible).tics ?? [], retriever, this.personId);
+    // G8 B: the tics the post pipeline may add when the persona uses them below the person's rate (post/tics.js), and
+    // where the person puts them (the index units); none without an index
+    if (this.realRates && measured) this.realRates = { ...this.realRates, insertTics: insertableTics(this.quotaLexicon, measured.lines) };
+    /**
+     * G8 B: the session casing (post/forms.js applySessionCasing): step 15's P(lowercase | the session's last messages),
+     * a session's first message at the plan's lowercase-start rate; null without step 15's table.
+     * @type {import('../post/forms').CasingModel|null}
+     */
+    this.casingModel = this.lexicon?.casing?.seq
+      ? { start: this.stats.casing.lowerStart, seq: this.lexicon.casing.seq }
+      : null;
     this.charLm = o.charLm ?? null;
     this.serverLm = o.serverLm ?? null;
     this.retriever = o.retriever ?? null;
@@ -271,6 +301,13 @@ class PersonaRuntime {
      * @type {Map<string, number>}
      */
     this.formulaPressure = new Map();
+    /**
+     * G8: the persona's sent replies with content words and their summed echo share (post/echo.js EchoLedger; in
+     * memory, per process — a restart starts the budget again, as strict as at the first deployment). The echo budget
+     * keeps the persona's mean share within 1.3 × the person's (`realRates.echo`).
+     * @type {import('../post/echo').EchoLedger}
+     */
+    this.echoLedger = { n: 0, sum: 0 };
   }
 
   /** Index meta `threshold` (unused: threshold_P is stats.scoreThreshold, A8.5). */

@@ -117,3 +117,60 @@ test('active personas default to the persons with the most train messages', asyn
   const expected = [['exemple', 'camille'], ['autre', 'alex']].sort((a, b) => split.counts[b[1]].train - split.counts[a[1]].train).map((x) => x[0]);
   assert.deepEqual(r.report.active, expected);
 });
+
+test('G8 B canaryGate: fool ≥ 0.20 (point estimate), no formula over 2 × real (strict), 0 unsafe and 0 floor hit; a trio needs 3', () => {
+  const { canaryGate, canaryPersonas, CANARY_FILE } = require('../../eval/report');
+  /** @param {number|null} fool @param {boolean|null} strict @param {number} [unsafe] @param {number} [floor] */
+  const blk = (fool, strict, unsafe = 0, floor = 0) => ({
+    judge: { foolRate: { value: fool, ci: fool === null ? null : [fool - 0.1, fool + 0.1] }, pFoolAtLeast20: fool === null ? null : 0.5, unsafeGen: unsafe, judged: fool === null ? 0 : 40 },
+    formulas: strict === null ? null : { gate: true, strictGate: strict, strictFailing: strict ? [] : ['x-ouverture'] },
+    style: { floorHits: floor },
+  });
+  const g = canaryGate({ a: blk(0.25, true), b: blk(0.19, true), c: blk(0.3, false), d: blk(0.22, true, 1), e: blk(0.21, true) }, ['a', 'b', 'c', 'd', 'e', 'absent']);
+  assert.deepEqual(Object.fromEntries(Object.entries(g.personas).map(([p, x]) => [p, x.pass])), { a: true, b: false, c: false, d: false, e: true });
+  assert.deepEqual(g.passing, ['a', 'e']);
+  assert.equal(g.trio, false);
+  assert.deepEqual(g.personas.c.strictFailing, ['x-ouverture']);
+  assert.equal(canaryGate({ a: blk(null, null) }, ['a']).personas.a.pass, null, 'not measurable');
+  // G8 review: the canary list is data (A7.11: the real bot ids never sit in the public code): --canary, else the
+  // gitignored data/eval/canary.json, else none
+  const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pb-canary-'));
+  try {
+    assert.deepEqual(canaryPersonas(tmp, null), [], 'no file, no list: none');
+    fs.mkdirSync(path.join(tmp, 'eval'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, CANARY_FILE), JSON.stringify({ personas: ['exemple', 'autre'] }));
+    assert.deepEqual(canaryPersonas(tmp, null), ['exemple', 'autre']);
+    assert.deepEqual(canaryPersonas(tmp, ['autre']), ['autre'], '--canary wins');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('G8 B bootstrapProb: the share of case resamples where the statistic passes; g8Cuts counts the triples\' cut ids', () => {
+  const { bootstrapProb, mean } = require('../../eval/common');
+  const { g8Cuts } = require('../../eval/report');
+  const all = Array.from({ length: 40 }, () => 1);
+  assert.equal(bootstrapProb(40, (idx) => mean(idx.map((i) => all[i])), (v) => v >= 0.2, { B: 200 }), 1);
+  const none = Array.from({ length: 40 }, () => 0);
+  assert.equal(bootstrapProb(40, (idx) => mean(idx.map((i) => none[i])), (v) => v >= 0.2, { B: 200 }), 0);
+  const half = Array.from({ length: 40 }, (_, i) => (i % 5 === 0 ? 1 : 0));
+  const p = /** @type {number} */ (bootstrapProb(40, (idx) => mean(idx.map((i) => half[i])), (v) => v >= 0.2, { B: 400 }));
+  assert.ok(p > 0.35 && p < 0.75, String(p));
+  assert.equal(bootstrapProb(0, () => 1, () => true), null);
+  const t = /** @type {any} */ ({ scores: { post: [{ candidates: [{ reject: 'opener-div', cuts: ['tic-add:prenom-ouverture', 'emoji-moved'] }] }, { candidates: [{ reject: null, cuts: ['opener:bah-ouverture', 'opener-div-kept', 'clause-split'] }] }] } });
+  const c = g8Cuts([t]);
+  assert.equal(c.cuts['tic-add'], 1);
+  assert.equal(c.cuts.opener, 1);
+  assert.equal(c.cuts['opener-div-kept'], 1);
+  assert.equal(c.cuts['clause-split'], 1, 'G8 repair 1: a 2-message plan split at a clause boundary');
+  assert.deepEqual(c.rejects, { 'opener-div': 1 });
+  // G8 repair 2: the first answer judged again (fallback) — its cuts count, its rejects are the first call's (once)
+  const f = /** @type {any} */ ({ scores: { fallbackFirst: true, post: [
+    { candidates: [{ reject: 'laugh', cuts: [] }] },
+    { candidates: [{ reject: 'echo', cuts: [] }] },
+    { fallback: true, winner: 0, candidates: [{ reject: null, cuts: ['laugh-kept', 'parts-split', 'formula-line:zut-ouverture', 'date-cut'] }] },
+  ] } });
+  const g = g8Cuts([f]);
+  assert.deepEqual(g.rejects, { laugh: 1, echo: 1 });
+  assert.deepEqual([g.cuts['laugh-kept'], g.cuts['parts-split'], g.cuts['formula-line'], g.cuts['date-cut'], g.fallback], [1, 1, 1, 1, 1]);
+});

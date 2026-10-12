@@ -18,6 +18,11 @@
  * - `mode`: `reject` (default) or `remove` (a laugh or an emoji at the edge of a line is cut instead: no regeneration).
  * - `replaces`: ids of mined tics (step 06) the formula covers; those, and a mined tic of the same id, are dropped (the
  *   style card must not advertise them).
+ * - G8 B: `{INF}` stands for a French infinitive (INFINITIVE_SRC: a word in -er / -ir minus the usual nouns and
+ *   adjectives, the common verbs in -re / -oir): a class of openers, not a word (G7 REPORT §6.4, one persona's bot
+ *   opened 14 lines in 100 with an infinitive, its person about none) — eval/mine.js finds such classes generically.
+ * - G8 B: `insert` (the form post/tics.js adds when the persona uses the formula below its real rate; "{NAME}" = the
+ *   first name of the person answered) and `when` (a folded regex the line must match first), copied to the tic.
  */
 const { z } = require('zod');
 const { foldText } = require('../../../src/core/normalize');
@@ -36,6 +41,15 @@ const FormulaSchema = z.object({
   mode: z.enum(['remove', 'reject']).optional(),
   replaces: z.array(z.string().min(1)).optional(),
   note: z.string().optional(),
+  insert: z.string().min(1).max(40).optional(),
+  when: z.string().min(1).max(200).refine((s) => {
+    try {
+      new RegExp(s, 'i');
+      return true;
+    } catch {
+      return false;
+    }
+  }, 'regex invalide').optional(),
 });
 const FormulasFileSchema = z.object({
   version: z.literal(1),
@@ -138,13 +152,51 @@ function namesSource(peopleJson) {
   return alts.length ? `(?:${alts.join('|')})` : '(?!)';
 }
 
+/** Letters of a French word in a non-unicode regex class (accented ones by code point). */
+const LETTER = 'a-z\\u00e0-\\u00ff';
+/** Words in -er / -ir that are no infinitive (nouns, adjectives, adverbs, English words), folded. */
+const NOT_INFINITIVE_ER_IR = [
+  'hier', 'super', 'cher', 'fier', 'tier', 'mer', 'fer', 'ver', 'hiver', 'enfer', 'amer', 'premier', 'dernier', 'entier', 'papier',
+  'metier', 'quartier', 'panier', 'cahier', 'clavier', 'escalier', 'janvier', 'fevrier', 'atelier', 'dossier', 'chantier',
+  'foyer', 'loyer', 'danger', 'boucher', 'boulanger', 'berger', 'verger', 'etranger', 'plancher', 'clocher', 'rocher',
+  'poker', 'joker', 'player', 'gamer', 'streamer', 'user', 'loser', 'leader', 'manager', 'master', 'poster', 'never',
+  'ever', 'over', 'after', 'whatever', 'other', 'water', 'better', 'power', 'super', 'tower', 'winner', 'killer', 'server',
+  'driver', 'trainer', 'computer', 'order', 'under', 'number', 'member', 'corner', 'dinner', 'paper', 'finger', 'tiger',
+  'river', 'cover', 'lover', 'monster', 'hamster', 'laser', 'teaser', 'cancer', 'bunker', 'sticker', 'flyer', 'timer',
+  'desir', 'plaisir', 'avenir', 'loisir', 'cuir', 'soupir', 'sir', 'tir', 'emir', 'kir', 'zephir', 'nadir', 'saphir',
+];
+/** Common infinitives in -re / -oir (the endings most nouns share are listed, not matched), folded. */
+const INFINITIVE_RE_OIR = [
+  'etre', 'faire', 'refaire', 'defaire', 'dire', 'redire', 'interdire', 'predire', 'lire', 'relire', 'ecrire', 'decrire',
+  'inscrire', 'rire', 'sourire', 'boire', 'croire', 'prendre', 'reprendre', 'apprendre', 'comprendre', 'surprendre',
+  'mettre', 'remettre', 'permettre', 'promettre', 'admettre', 'transmettre', 'battre', 'combattre', 'abattre', 'rendre',
+  'vendre', 'revendre', 'attendre', 'entendre', 'tendre', 'etendre', 'pretendre', 'defendre', 'dependre', 'descendre',
+  'pendre', 'suspendre', 'perdre', 'repondre', 'fondre', 'confondre', 'mordre', 'tordre', 'peindre', 'craindre',
+  'plaindre', 'joindre', 'rejoindre', 'eteindre', 'atteindre', 'vivre', 'survivre', 'suivre', 'poursuivre', 'conduire',
+  'construire', 'detruire', 'produire', 'reproduire', 'traduire', 'cuire', 'suffire', 'connaitre', 'reconnaitre',
+  'paraitre', 'apparaitre', 'disparaitre', 'naitre', 'plaire', 'taire', 'vaincre', 'convaincre', 'rompre', 'interrompre',
+  'conclure', 'exclure', 'inclure', 'resoudre', 'coudre', 'moudre', 'distraire', 'extraire',
+  'avoir', 'pouvoir', 'savoir', 'devoir', 'vouloir', 'voir', 'revoir', 'prevoir', 'valoir', 'falloir', 'pleuvoir',
+  'recevoir', 'decevoir', 'apercevoir', 'concevoir', 'asseoir', 'emouvoir',
+];
 /**
- * The tic regex of a formula (flags "gi"): `{NAME}` expanded, accents and apostrophes tolerated, wrapped by kind.
+ * G8 B: a French infinitive, as a formula pattern (lowercase, no accent: `tolerant` adds them): a word of ≥ 4 letters in
+ * -er / -ir that is not one of NOT_INFINITIVE_ER_IR, or one of INFINITIVE_RE_OIR. `{INF}` in a pattern.
+ */
+const INFINITIVE_SRC = `(?:(?!(?:${NOT_INFINITIVE_ER_IR.join('|')})(?![${LETTER}]))[${LETTER}]{2,}(?:er|ir)|(?:${INFINITIVE_RE_OIR.join('|')}))`;
+
+/**
+ * The tic regex of a formula (flags "gi"): `{NAME}` and `{INF}` expanded, accents and apostrophes tolerated, wrapped by
+ * kind.
  * @param {Formula} f
  * @param {string} names  namesSource(people)
  */
 function formulaRegex(f, names) {
-  const body = f.pattern.split('{NAME}').map(tolerant).join(tolerant(names));
+  // G8 review: a first name of people.json is never an infinitive (a name in -er / -ir opening a message, "Gautier t'as
+  // vu ?", was counted and rejected as the persona's infinitive opener)
+  const inf = `(?!${tolerant(names)}(?![${TIC_WORD}]))${tolerant(INFINITIVE_SRC)}`;
+  const expand = (/** @type {string} */ s) => s.split('{INF}').map(tolerant).join(inf);
+  const body = f.pattern.split('{NAME}').map(expand).join(tolerant(names));
   switch (f.kind) {
     case 'opener': return `^\\s*(?:${body})(?![${TIC_WORD}])`;
     case 'word':
@@ -183,6 +235,7 @@ function mergeFormulas(lexicon, formulaTics, dates, replaces = []) {
   const clean = (t) => ({
     id: t.id, regex: t.regex, ratePerMsg: t.ratePerMsg, mode: t.mode ?? 'reject',
     ...(t.kind ? { kind: t.kind } : {}), ...(t.label ? { label: t.label } : {}),
+    ...(t.insert ? { insert: t.insert } : {}), ...(t.when ? { when: t.when } : {}),
   });
   const removeFirst = [...formulaTics.filter((t) => t.mode === 'remove'), ...formulaTics.filter((t) => t.mode !== 'remove')];
   const out = { ...lexicon, tics: [...mined, ...removeFirst.map(clean)] };
@@ -191,4 +244,6 @@ function mergeFormulas(lexicon, formulaTics, dates, replaces = []) {
   return out;
 }
 
-module.exports = { FormulaSchema, FormulasFileSchema, TIC_WORD, tolerant, namesSource, formulaRegex, rateOf, mergeFormulas };
+module.exports = {
+  FormulaSchema, FormulasFileSchema, TIC_WORD, INFINITIVE_SRC, tolerant, namesSource, formulaRegex, rateOf, mergeFormulas,
+};

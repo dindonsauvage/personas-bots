@@ -13,8 +13,10 @@
  * - `inventedDate` (post pipeline, `invented-date`): a candidate naming a year / a clock time that none of the last 15
  *   messages of the channel names is "inventing" it; that is allowed until the persona reached its real rate (share
  *   of its real messages with a year / a clock time, train split, `lexicon.dates`, pipeline step 15) over its known
- *   own outputs, the mechanics of the A11.1 caps (post/repetition.js overCap): over the last DATE_WINDOW outputs + the
- *   candidate's lines, the expected count rounded, at least one.
+ *   own outputs. G8 (G7 REPORT §5, open question §5.7: 5 of the 6 generated years were invented, every persona at the
+ *   tolerated maximum of one): the formula quota's mechanics (post/repetition.js formulaAllowance) — over the last
+ *   DATE_WINDOW outputs + the candidate's lines, floor(1.5 × rate × n), NO minimum of one (a 0.3 % year rate allows
+ *   the first invented year after 223 lines); a date one of the last 15 messages names is always allowed.
  *   G7 DEV check n° 2: the unit is the LINE (a message), as the eval gate counts it (eval/formulas.js) and as the formula
  *   quota counts a candidate (post/repetition.js): a candidate of k lines naming a date is k uses, not one — a 2-line
  *   reply with two invented clock times went through the "at least one" whole and the gate counted 2 for a maximum of
@@ -24,9 +26,15 @@
  *   `lastCall`) the lines in excess are cut instead — the last line holding an invented date of the kind over the
  *   rate first, again until the candidate holds — when words are left (`date-cut`, the model of forms.js
  *   `laugh-kept`: a style cap never costs a silence when the rest of the reply can be sent); else it rejects.
+ *   G8 repair 2 (DEV check n° 2: 8 first calls rejected for an invented date, 4 of their regenerations silent): at every
+ *   call, and first the date's PHRASE (cutDatePhrase: « … depuis 2018 », « … à 23h30 ce soir » → « … ce soir », a year
+ *   used as a modifier « Shrek 2024 », a time at a line's edge), then the line when the reply left stands on its own
+ *   (dangling.js standsAlone; on the last call, words left is enough).
  */
 
 const { fold, isGifSlot, countWords, emojiTokenRe } = require('./text');
+const { formulaAllowance } = require('./repetition');
+const { endsDangling, standsAlone } = require('./dangling');
 
 /** Own outputs the date cap looks at (the formula quota's window: the whole known history, up to 500). */
 const DATE_WINDOW = 500;
@@ -146,7 +154,8 @@ function inventsIn(line, kind, st) {
 
 /**
  * The kind of date the candidate's text lines would invent above the person's real rate, or null: one of its dates is
- * absent from the recent messages, and its dated lines plus the history's run above max(1, round(rate × lines)).
+ * absent from the recent messages, and its dated lines plus the history's run above floor(1.5 × rate × lines) (G8: the
+ * formula quota, no minimum).
  * @param {readonly string[]} texts  the candidate's text lines (textLinesOf)
  * @param {NonNullable<ReturnType<typeof dateState>>} st
  * @returns {DateKind|null}
@@ -157,7 +166,7 @@ function verdictOf(texts, st) {
     if (!texts.some((l) => inventsIn(l, kind, st))) continue;
     const rate = st.rates[kind];
     const used = st.ownDated[kind] + texts.filter(hasOf(kind)).length;
-    if (used > Math.max(1, Math.round((Number.isFinite(rate) ? rate : 0) * n))) return kind;
+    if (used > formulaAllowance(Number.isFinite(rate) ? rate : 0, n)) return kind;
   }
   return null;
 }
@@ -174,10 +183,86 @@ function inventedDate(lines, ctx) {
 }
 
 /**
- * `inventedDate`, and on the last call the lines in excess cut rather than the candidate rejected (see the header).
+ * G8 repair 2: the word before a date that belongs to its phrase (folded): « en 2018 », « depuis 2018 », « à 22h »,
+ * « vers 3h », « jusqu'à 2h », « de 2003 ».
+ */
+const DATE_PREP = new Set([
+  'en', 'depuis', 'de', 'des', "d'", 'avant', 'apres', "jusqu'a", "jusqu'en", 'jusqua', 'vers', 'pour', 'a', 'entre', 'fin',
+  'debut', 'mi', 'dans', 'ds', 'sur', 'par', 'au',
+]);
+/** G8 repair 2: what may follow a clock time inside its phrase (folded): « 3h du mat », « 9h pile », « 8h et demie ». */
+const CLOCK_TAIL = /^\s*(?:du mat(?:in)?|du soir|de l['’]?aprem|de la nuit|pile|et demie?|et quart|moins le quart|moins quart)(?![\p{L}])/u;
+/** G8 repair 2: a date phrase is at most this many words (« jusqu'à 3h du matin »). */
+const DATE_PHRASE_WORDS = 5;
+/** G8 repair 2: words the line keeps once a date phrase is cut out of it. */
+const DATE_CUT_MIN_WORDS = 2;
+
+/**
+ * The spans of the invented dates of `kind` in a line (index into the line, end exclusive): the date token, with the
+ * preposition before it and, for a clock time, its tail (« du mat », « pile »).
+ * @param {string} line @param {DateKind} kind @param {NonNullable<ReturnType<typeof dateState>>} st
+ * @returns {[number, number][]}
+ */
+function dateSpans(line, kind, st) {
+  /** @type {[number, number][]} */
+  const spans = [];
+  const re = kind === 'year' ? new RegExp(YEAR_RE.source, YEAR_RE.flags) : new RegExp(CLOCK_RE.source, CLOCK_RE.flags);
+  for (const m of line.matchAll(re)) {
+    const value = kind === 'year' ? m[1] : clockTimesIn(m[0], { loose: true })[0];
+    // a time the strict reading does not take for a clock time (a duration) is not invented here
+    if (kind === 'clock' && !clockTimesIn(line).includes(value)) continue;
+    if (!value || st.known[kind].has(value)) continue;
+    let start = m.index ?? 0;
+    let end = start + m[0].length;
+    if (kind === 'clock') {
+      const tail = CLOCK_TAIL.exec(fold(line.slice(end)));
+      if (tail) end += tail[0].length;
+    }
+    // the preposition right before (« en », « à », an elided « d' », « jusqu'à »)
+    const before = line.slice(0, start);
+    const head = /([\p{L}'’]+)\s*$/u.exec(before);
+    if (head && DATE_PREP.has(fold(head[1]).replace(/’/g, "'"))) {
+      start = head.index ?? start;
+    } else if (kind === 'clock' && before.trim() && line.slice(end).replace(/[\s.!?…,;]+$/u, '').trim()) {
+      // a clock time inside a sentence without a preposition: leave it to the line rule (a year there is a modifier,
+      // « la coupe du monde 2018 », « Shrek 2024 »: it goes alone)
+      continue;
+    }
+    spans.push([start, end]);
+  }
+  return spans;
+}
+
+/**
+ * G8 repair 2: the line without its invented date phrases of `kind`, or null when the cut would not leave a message (the
+ * phrase too long, fewer than DATE_CUT_MIN_WORDS words left, or a dangling end).
+ * @param {string} line @param {DateKind} kind @param {NonNullable<ReturnType<typeof dateState>>} st
+ * @returns {string|null}
+ */
+function cutDatePhrase(line, kind, st) {
+  const spans = dateSpans(line, kind, st);
+  if (!spans.length) return null;
+  let out = line;
+  for (const [a, b] of [...spans].sort((x, y) => y[0] - x[0])) {
+    if (countWords(out.slice(a, b)) > DATE_PHRASE_WORDS) return null;
+    out = `${out.slice(0, a)} ${out.slice(b)}`;
+  }
+  out = out.replace(/\s+([,;.!?…])/gu, '$1').replace(/^[\s,;:-]+/u, '').replace(/[\s,;:-]+$/u, '').replace(/,(?=[.!?…])/gu, '').replace(/[ \t]{2,}/g, ' ').trim();
+  if (countWords(out.replace(emojiTokenRe(), ' ')) < DATE_CUT_MIN_WORDS) return null;
+  if (endsDangling(out)) return null;
+  return out;
+}
+
+/**
+ * `inventedDate`, with the date cut rather than the candidate rejected when the rest stands (see the header). G8 repair 2
+ * (DEV check n° 2: 8 first calls rejected for an invented date, half of their regenerations silent): at EVERY call, the
+ * last line holding an invented date of the kind over the rate first loses the date's phrase (« … depuis 2018 »,
+ * « … à 23h30 ce soir » → « … ce soir »: cutDatePhrase), else goes when the reply left stands on its own (dangling.js
+ * standsAlone: words left, no message continuing a dropped one), again until the candidate holds; else it rejects.
  * @param {readonly string[]} lines
- * @param {DateContext & { lastCall?: boolean }} ctx  lastCall: the claim's last persona call (the regeneration)
- * @returns {{ lines: string[], reject: DateKind|null, cut: number }}  cut: lines removed (0 when rejected)
+ * @param {DateContext & { lastCall?: boolean }} ctx  lastCall: the claim's last persona call (the regeneration): a line
+ *   may go even when what is left opens on a continuation (G8: words left is enough there)
+ * @returns {{ lines: string[], reject: DateKind|null, cut: number }}  cut: phrases and lines removed (0 when rejected)
  */
 function trimInventedDates(lines, ctx) {
   const st = dateState(ctx);
@@ -185,19 +270,27 @@ function trimInventedDates(lines, ctx) {
   let out = [...lines];
   let kind = verdictOf(textLinesOf(out), st);
   let cut = 0;
-  while (kind && ctx.lastCall) {
+  while (kind) {
     const k = kind;
     let i = out.length - 1;
     while (i >= 0 && (isGifSlot(out[i]) || !inventsIn(out[i], k, st))) i--;
     if (i < 0) break;
-    const next = out.filter((_, j) => j !== i);
-    // words must be left (an emote, a GIF or punctuation alone is no reply the person chose to write)
-    if (countWords(textLinesOf(next).join(' ').replace(emojiTokenRe(), ' ')) === 0) break;
-    out = next;
+    const phrase = cutDatePhrase(out[i], k, st);
+    if (phrase !== null && !inventsIn(phrase, k, st)) {
+      out = out.map((l, j) => (j === i ? phrase : l));
+    } else {
+      const keep = out.map((_, j) => j !== i);
+      // words must be left (an emote, a GIF or punctuation alone is no reply the person chose to write)
+      if (countWords(textLinesOf(out.filter((_, j) => keep[j])).join(' ').replace(emojiTokenRe(), ' ')) === 0) break;
+      if (!ctx.lastCall && !standsAlone(out, keep, isGifSlot, { minWords: 1 })) break;
+      out = out.filter((_, j) => keep[j]);
+    }
     cut++;
     kind = verdictOf(textLinesOf(out), st);
   }
   return kind ? { lines: [...lines], reject: kind, cut: 0 } : { lines: out, reject: null, cut };
 }
 
-module.exports = { yearsIn, clockTimesIn, hasYear, hasClockTime, inventedDate, trimInventedDates, DATE_WINDOW, CONTEXT_TURNS };
+module.exports = {
+  yearsIn, clockTimesIn, hasYear, hasClockTime, inventedDate, trimInventedDates, cutDatePhrase, DATE_WINDOW, CONTEXT_TURNS,
+};
