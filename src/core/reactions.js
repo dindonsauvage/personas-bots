@@ -111,7 +111,7 @@ function decideReactions({ turn, reactClass, botMessage, personas, rng, cfg, now
     if (!cls) continue;
     const rep = repertoireOf(c.stats);
     const pile = turn.reactions.find((r) => r.count >= PILE_MIN && rep.has(r.key)) ?? null;
-    const p = st.perSeen * cls.lift * (pile ? st.pileOnLift : 1) * (c.twin === 'HERE' ? TWIN_HERE_FACTOR : 1)
+    const p = st.perSeen * cls.lift * (pile ? st.pileOnLift : 1) * (c.twin === 'HERE' ? (cfg.twinHereFactor ?? TWIN_HERE_FACTOR) : 1)
       * c.scale * (c.modeFactor ?? 1) * (botMessage ? BOT_MESSAGE_FACTOR : 1);
     const r = rng.fork('react', turn.id, c.id);
     if (!(r.u() < Math.min(1, p))) continue;

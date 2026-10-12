@@ -610,13 +610,22 @@ function decide(t) {
     };
   };
 
-  const winner = timed[0];
+  // a bot addressed by name or @ that drew a reply is never dropped for a faster one: it is the winner (the highest
+  // address weight, then the shortest latency); the others may still overlap it
+  const addressed = timed.filter((c) => c.w >= EXPLICIT_BOT_W).sort((a, b) => b.w - a.w || a.L - b.L || (a.p.id < b.p.id ? -1 : 1));
+  const winner = addressed[0] ?? timed[0];
   const claims = [draft(winner, false)];
   const window = timing.typingMs(winner.p.stats, claims[0].plan.estChars, null, { timing: t.timing }) + OVERLAP_SLACK_MS;
-  for (const q of timed.slice(1)) {
+  for (const q of timed) {
+    if (q === winner) continue;
     if (claims.length >= cfg.maxSpeakersPerTick) break;
+    // config overlapAll: every bot that drew a reply speaks
+    if (cfg.overlapAll) {
+      claims.push(draft(q, true));
+      continue;
+    }
     const overlap = Math.min(q.p.stats?.overlapRate ?? 0, cfg.overlapProbMax);
-    if (q.L - winner.L < window && t.rng.fork('overlap', lastId, q.p.id).u() < overlap) claims.push(draft(q, true));
+    if (Math.abs(q.L - winner.L) < window && t.rng.fork('overlap', lastId, q.p.id).u() < overlap) claims.push(draft(q, true));
   }
   for (const q of timed) {
     if (!claims.some((c) => c.personaId === q.p.id)) /** @type {CandTrace} */ (cands[q.p.id]).claim = null;

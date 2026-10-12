@@ -289,3 +289,35 @@ test('fallbackPlan: §13.1 rules on the stats', () => {
   const mean = (/** @type {{ bucket: string }[]} */ ps) => ps.reduce((s, p) => s + idx(p.bucket), 0) / ps.length;
   assert.ok(mean(longer) > mean(plans) + 0.5);
 });
+
+test('decide: a bot addressed by name or @ that drew a reply is never dropped for a faster one', () => {
+  const eager = makeModel({}, 6);
+  const k = makeDecideKit({
+    model: eager,
+    stats: {
+      exemple: (s) => { s.overlapRate = 0; s.latency.addressed = s.latency.addressed.map((_, i) => 90_000 + i * 50); },
+      autre: (s) => { s.overlapRate = 0; s.latency.cold = s.latency.cold.map((_, i) => 5_000 + i * 50); },
+      tiers: (s) => { s.overlapRate = 0; s.latency.cold = s.latency.cold.map((_, i) => 5_000 + i * 50); },
+    },
+  });
+  const ping = k.post('lea', '@Camille (bot) tu viens ce soir ?', { mentions: [U.botExemple] });
+  const d = k.tick([ping], { cfg: { ...k.global.turnTaking, overlapProbMax: 1 } });
+  assert.equal(d.trace.cands?.exemple.fired, true);
+  assert.equal(d.claims[0].personaId, 'exemple', 'the addressed bot wins although the others are faster');
+  assert.equal(d.claims[0].forceReply, false);
+  assert.ok(d.claims.every((c) => c.personaId === 'exemple'), 'a bot 85 s faster is out of the overlap window');
+});
+
+test('decide: config overlapAll lets every bot that drew a reply speak (up to maxSpeakersPerTick)', () => {
+  const eager = makeModel({}, 6);
+  const none = (/** @type {import('../../src/types').PersonStats} */ s) => { s.overlapRate = 0; };
+  const k = makeDecideKit({ model: eager, stats: { exemple: none, autre: none, tiers: none } });
+  const m = k.post('lea', 'bon on fait quoi ce soir');
+  const base = { ...k.global.turnTaking, maxSpeakersPerTick: 5 };
+  const fired = Object.values(k.tick([m], { cfg: base }).trace.cands ?? {}).filter((c) => c.fired).length;
+  assert.ok(fired >= 2, `${fired}`);
+  assert.equal(k.tick([m], { cfg: base }).claims.length, 1, 'default: the overlap draw (rate 0) keeps one');
+  const all = k.tick([m], { cfg: { ...base, overlapAll: true } });
+  assert.equal(all.claims.length, fired);
+  assert.equal(all.claims.filter((c) => c.forceReply).length, fired - 1);
+});

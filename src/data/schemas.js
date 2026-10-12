@@ -543,6 +543,8 @@ const GlobalConfigSchema = z.strictObject({
     chattiness: NonNeg.default(1.0),
     maxSpeakersPerTick: PosInt.default(2),
     overlapProbMax: Prob.default(0.15),
+    /** every bot that drew a reply to the same burst speaks (up to maxSpeakersPerTick), no overlap draw */
+    overlapAll: z.boolean().default(false),
     engagedMin: PosInt.default(45),
     settle: section({
       minMs: NonNegInt.default(2500),
@@ -575,6 +577,8 @@ const GlobalConfigSchema = z.strictObject({
       elsewhere: Prob.default(0.4),
       realWorldAway: Prob.default(0.05),
       explicitBotAddressHere: Prob.default(0.8),
+      /** false: the prompt does not tell the bot that its real person is here and reading (§10.3 twin line) */
+      announceHere: z.boolean().default(true),
     }),
     // A9.1: factor 1 (the data contradicts the ×0.3: P posts more, not less, after posting in another channel)
     attention: section({ otherChannelMin: PosInt.default(5), factor: Prob.default(1) }),
@@ -610,6 +614,8 @@ const GlobalConfigSchema = z.strictObject({
     maxBotPerMessage: NonNegInt.default(2),
     personaPerHour: NonNegInt.default(6),
     maxAgeMin: PosInt.default(30),
+    /** reaction probability × this while the bot's real person is here (§15) */
+    twinHereFactor: Prob.default(0.3),
   }),
   initiative: section({
     enabled: z.boolean().default(true),

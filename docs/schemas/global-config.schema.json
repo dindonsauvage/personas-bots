@@ -920,6 +920,10 @@
               "minimum": 0,
               "maximum": 1
             },
+            "overlapAll": {
+              "default": false,
+              "type": "boolean"
+            },
             "engagedMin": {
               "default": 45,
               "type": "integer",
@@ -1107,6 +1111,10 @@
                   "type": "number",
                   "minimum": 0,
                   "maximum": 1
+                },
+                "announceHere": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "additionalProperties": false
@@ -1302,6 +1310,12 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "maximum": 9007199254740991
+            },
+            "twinHereFactor": {
+              "default": 0.3,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
             }
           },
           "additionalProperties": false

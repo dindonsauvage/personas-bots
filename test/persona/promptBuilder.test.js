@@ -369,3 +369,12 @@ test('G8 B: a shot\'s header gives its relative age, never a month nor a year (G
   const [bare] = shotMessages(shot, { firstName: 'Camille', people, tz: 'Europe/Paris' });
   assert.match(bare.content, /^\[exemple réel — #[^,\]]+\]\n/);
 });
+
+test('config turnTaking.twin.announceHere false: no twin line while the twin is HERE (the other states keep theirs)', async () => {
+  const { input } = await sceneInput({ plan: makePlan({ twin: 'AWAY' }), twinState: 'HERE' });
+  const live = buildMessages({ ...input, announceTwinHere: false }).messages.at(-1)?.content ?? '';
+  assert.doesNotMatch(live, /Le vrai Camille est là/);
+  assert.match(live, /^\[maintenant — [^\n]*\]\n/);
+  const { input: away } = await sceneInput({ plan: makePlan({ twin: 'ELSEWHERE' }), twinState: undefined });
+  assert.match(buildMessages({ ...away, announceTwinHere: false }).messages.at(-1)?.content ?? '', /\nLe vrai Camille est connecté ailleurs sur le serveur\.\n/);
+});

@@ -531,6 +531,7 @@ function recentFoldedOf(turns, selfPersonaId, n = RECENT_TURNS) {
  * @property {TwinState} [twinState]  the twin's state NOW (late binding: presence at compose time); default plan.twin
  * @property {People} people
  * @property {number|null} [twinLastTs]  the twin's last post (AWAY line duration)
+ * @property {boolean} [announceTwinHere]  false: no twin line while the twin is HERE (config turnTaking.twin.announceHere)
  * @property {string|null} [guildName]
  * @property {string} [tz]
  * @property {'reply'|'late'|'initiative'} [kind]  `initiative` → opener variant (last ≤ 10 turns + gap marker)
@@ -583,7 +584,10 @@ function buildMessages(input) {
 
   // final user message
   const header = headerLine(input.channel.name, now, tz);
-  const twin = twinLine(input.twinState ?? plan.twin, persona.firstName, { now, lastPostTs: input.twinLastTs ?? null });
+  const twinState = input.twinState ?? plan.twin;
+  // config turnTaking.twin.announceHere false: the bot is not told that its real person is here and reading
+  const twin = twinState === 'HERE' && input.announceTwinHere === false
+    ? '' : twinLine(twinState, persona.firstName, { now, lastPostTs: input.twinLastTs ?? null });
   const form = formOfPlan(plan);
   const favourites = form === 'gif' ? gifFavourites(persona.gifs).map((d) => `[gif: ${d}]`)
     : form === 'emote' ? emoteFavourites(persona.stats) : [];
@@ -617,7 +621,7 @@ function buildMessages(input) {
     const g = last ? gapMarker(last.ts, now, tz, input.gapMarkerMin ?? 15) : null;
     if (g) transcriptLines.push(g);
   }
-  const live = [header, twin, ...transcriptLines, cue].join('\n');
+  const live = [header, ...(twin ? [twin] : []), ...transcriptLines, cue].join('\n');
 
   // system, with the budget drops F, D, G
   const sections = systemSections({

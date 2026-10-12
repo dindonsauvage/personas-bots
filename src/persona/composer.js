@@ -678,6 +678,7 @@ async function composeInner(claim, deps, meta) {
     twinState: deps.twinState ?? claim.plan.twin,
     people,
     twinLastTs: ctx.twinLastTs,
+    announceTwinHere: config.turnTaking.twin.announceHere,
     guildName: config.guildName,
     tz,
     kind: claim.kind,

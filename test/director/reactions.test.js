@@ -84,3 +84,13 @@ test('probability: perSeen × lift, × 0.5 on bot messages, × 0.3 when the twin
   assert.ok(Math.abs(rate({ twin: 'HERE' }) - 0.03) < 0.012);
   assert.ok(Math.abs(rate({ scale: 2 }) - 0.2) < 0.025);
 });
+
+test('config reactions.twinHereFactor replaces the × 0.3 while the twin is HERE (1: no reduction)', () => {
+  let n = 0;
+  for (let i = 0; i < 4000; i++) {
+    const c = cand('exemple', { twin: 'HERE' });
+    /** @type {any} */ (c.stats).reactions.perSeen = 0.1;
+    n += decideReactions({ turn: msg({ id: `h${i}` }), reactClass: 'other', botMessage: false, personas: [c], rng: makeRng('rate'), cfg: { ...cfg, twinHereFactor: 1 }, now: T0 + MIN }).length;
+  }
+  assert.ok(Math.abs(n / 4000 - 0.1) < 0.02, `${n / 4000}`);
+});
