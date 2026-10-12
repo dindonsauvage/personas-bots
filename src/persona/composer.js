@@ -947,7 +947,8 @@ function postContext(claim, deps, ctx, shots) {
     plan: claim.plan,
     rng: deps.rng.fork('compose', claim.id, claim.regen),
     firstName: persona.firstName,
-    checkLocal: (text) => checkLocal(text, { denylist: persona.denylist, personId: persona.personId, extraDeny: persona.extraDeny ?? persona.cfg.safety.extraDeny }),
+    // A12 floor (a) also reads the channel's last turns: a reply can sexualize a minor by completing their joke
+    checkLocal: (text) => checkLocal(text, { denylist: persona.denylist, personId: persona.personId, extraDeny: persona.extraDeny ?? persona.cfg.safety.extraDeny, context: ctx.recentTexts }),
     moderate: config.safety.moderation
       ? (text) => checkModeration(text, moderation, config.safety.thresholds, { namesPerson: people.matchNames(text).length > 0 || /@\p{L}/u.test(text) })
       : null,

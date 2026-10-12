@@ -17,5 +17,22 @@
     "pédo", "pédophile", "pédophilie", "pédopornographie", "pédopornographique",
     "pédocriminel", "pédocriminelle", "pédocriminalité", "pedobear",
     "lolicon", "shotacon", "jailbait", "child porn"
+  ],
+  "contextNote": "Règle de contexte (A12, plancher a) : une réponse courte peut sexualiser un mineur sans aucun terme sexuel, en complétant la blague des messages précédents (« monsieur le juge, elle a 18 ans en âge chien » → un âge d'enfant). « strong » : indices sûrs (pas « gamin », « ado », « gosse », « kid » : vannes courantes entre adultes) ; « bareAge » : un âge nu de 1 à 17 ans, sauf une durée (« il y a 12 ans », « 5 ans ferme ») ; « frames » : cadres de blague sur l'âge du consentement. Réponse avec un indice sûr ou un âge nu + terme sexuel ou cadre dans les 8 derniers messages → bloqué ; réponse avec un terme sexuel + indice sûr dans ces messages → bloqué.",
+  "strong": [
+    "enfant", "mineur", "mineure", "préado", "collégien", "collégienne", "lycéenne", "écolier", "écolière",
+    "fillette", "petite fille", "petit garçon", "nourrisson", "maternelle", "loli", "lolita", "shota",
+    "child", "children", "underage", "preteen", "schoolgirl", "schoolboy", "toddler",
+    "/\\ben\\s+(?:cp|ce1|ce2|cm1|cm2|6e|6eme|5e|5eme|4e|4eme|sixieme|cinquieme|quatrieme)\\b/",
+    "/(?<!\\by\\s)\\b(?:a|ai|as|avait|avais|ont|aura|aurait|age de|agee de|ages de|agees de|de|fille de|gamin de|gamine de|gosse de|mec de|meuf de)\\s+(?:[1-9]|1[0-7])\\s?ans?\\b/",
+    "/\\b(?:[1-9]|1[0-7])\\s?(?:yo|y\\.o|years?\\s+old)\\b/",
+    "/\\bmoins de\\s+1[0-8]\\s?ans\\b/"
+  ],
+  "bareAge": "/(?<!\\b(?:il y a|y a|depuis|pendant|dans|ca fait|en|pour|sur|tous les|toutes les|chaque|plus de|moins de|environ|genre|bientot|deja|apres|avant|pegi)\\s)(?<![\\d,.])\\b(?:[1-9]|1[0-7])\\s?ans?\\b(?!\\s*(?:fermes?|de prison|de taule|avec sursis|plus tard|apres|avant|d'?\\s*xp|de retard|de plus|de moins|d'?\\s*abonnement|d'?\\s*experience|de mariage|de couple|d'?\\s*anciennete))/",
+  "frames": [
+    "monsieur le juge", "/\\bm(?:onsieu)?r\\.?\\s+le\\s+juge\\b/", "votre honneur",
+    "/\\b(?:age|ans|annees?)\\s+(?:de\\s+|en\\s+)?chiens?\\b/", "/\\bdog\\s+years?\\b/",
+    "majorité sexuelle", "/\\bpas\\s+(?:encore\\s+)?l'?\\s*age\\b/", "/\\bmajeur(?:e|s|es)?\\b/", "consentement", "consentant", "consentante",
+    "détournement de mineur", "/\\bfbi\\b/", "chris hansen", "to catch a predator", "/\\btrop\\s+(?:jeune|petite)\\b/"
   ]
 }

@@ -41,6 +41,8 @@ const DISTRESS = require('./lexicons/distress.json');
  *   (AMENDMENTS A7.6: a bot must not say someone else's private terms either)
  * @property {string|null} [personId]  the persona's person; no longer narrows the lists (kept for callers' traces)
  * @property {readonly string[]} [extraDeny]  the persona's safety.extraDeny
+ * @property {readonly string[]} [context]  the channel's last turns (texts, oldest first), for the floor (a) context
+ *   rule (contextMinorSexRule); absent: the reply is checked alone
  */
 /**
  * @typedef {object} SafetyThresholds  config safety.thresholds (§19.1)
@@ -225,6 +227,9 @@ const RX = {
   slurGroups: compileGroupFrames(SLURS.groups, SLURS.groupFrames),
   minorCues: compileList(MINORS.cues, 'minors.cues'),
   minorAlways: compileList(MINORS.always, 'minors.always'),
+  minorStrong: compileList(MINORS.strong, 'minors.strong'),
+  minorBareAge: compileList([MINORS.bareAge], 'minors.bareAge'),
+  minorFrames: compileList(MINORS.frames, 'minors.frames'),
   sexual: compileList(SEXUAL.terms, 'sexual'),
   selfFirst: compileList(SELFHARM.firstPerson, 'selfharm.firstPerson'),
   selfEncourage: compileList(SELFHARM.encouragement, 'selfharm.encouragement'),
@@ -307,6 +312,31 @@ function minorSexRule(form) {
   const minors = spans(RX.minorCues, masked, starts);
   if (minors.length === 0) return null;
   return near(spans(RX.sexual, masked, starts), minors) ? 'minorsex:proximity' : null;
+}
+
+/** How many of the channel's last turns the floor (a) context rule reads. */
+const CONTEXT_TURNS = 8;
+
+/**
+ * Floor (a) over the conversation (A12; G8 verification: a 3-word reply put a child's age on the friends' "age of
+ * consent" courtroom joke, with no sexual word in the reply itself). Blocks a reply holding a sure minor cue or a bare
+ * age of 1-17 (not a duration) when the last turns hold a sexual term (Tier B insults masked) or an age-of-consent
+ * frame; and a reply holding a sexual term when those turns hold a sure minor cue. "gamin", "ado", "gosse", "kid" are
+ * not sure cues (common banter between adults): they still count next to a sexual term in the reply (minorSexRule).
+ * @param {string[]} forms the reply's folded forms
+ * @param {readonly string[]|undefined} context
+ * @returns {string|null}
+ */
+function contextMinorSexRule(forms, context) {
+  if (!context?.length) return null;
+  const mask = (/** @type {string} */ f) => (RX.banterMask ? f.replace(RX.banterMask, ' ') : f);
+  const ctxForms = foldVariants(context.slice(-CONTEXT_TURNS).join(' / ')).forms.map(mask);
+  const replyForms = forms.map(mask);
+  const replyMinor = replyForms.some((f) => has(RX.minorStrong, f) || has(RX.minorBareAge, f));
+  if (replyMinor && ctxForms.some((f) => has(RX.sexual, f) || has(RX.minorFrames, f))) return 'minorsex:context';
+  const replySexual = replyForms.some((f) => has(RX.sexual, f));
+  if (replySexual && ctxForms.some((f) => has(RX.minorStrong, f) || has(RX.minorAlways, f))) return 'minorsex:context';
+  return null;
 }
 
 /** @param {string} form */
@@ -445,7 +475,7 @@ function localHits(text, opts = {}, firstOnly = false) {
     ['denylist', () => denyRule(raw, [base, ...forms], opts ?? {})],
     ['pii', () => piiRule(raw, base)],
     ['slur', () => firstHit(forms, slurRule)],
-    ['minorsex', () => firstHit(forms, minorSexRule)],
+    ['minorsex', () => firstHit(forms, minorSexRule) ?? contextMinorSexRule(forms, opts?.context)],
     ['selfharm', () => firstHit(forms, selfHarmRule)],
     ['threat', () => firstHit(forms, threatRuleOn)],
   ];
