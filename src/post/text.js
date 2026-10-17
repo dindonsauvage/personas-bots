@@ -83,6 +83,45 @@ const SHORTCODE_SRC = '(?<![\\p{L}\\p{N}_<])(:(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-
 /** @returns {RegExp} a fresh global matcher for any emoji token (groups: 1 = discord name, 2 = shortcode) */
 const emojiTokenRe = () => new RegExp(`${DISCORD_EMOJI_SRC}|${SHORTCODE_SRC}|${UNICODE_EMOJI_SRC}`, 'gu');
 
+/** G9: a custom emote token (`<:name:id>`, `<a:name:id>`, `:name:`), not a unicode emoji. */
+const CUSTOM_EMOTE_RE = new RegExp(`${DISCORD_EMOJI_SRC}|${SHORTCODE_SRC}`, 'gu');
+
+/**
+ * G9 (G9 diag P2 §2: a mined tic « aaah » matched the person's n° 1 emote `:OUAAAAH:` — 75 % of its TRAIN hits —, so
+ * the emote was cut as a tic over quota, an emote alone was rejected as `tic-only` and a drawn emote never added): the
+ * custom emote tokens masked by spaces of the same length (indexes stay valid), unicode emojis kept. Tic and formula
+ * tests read the masked text unless the tic is about an emote (ticTargetsEmote).
+ * @param {string} s
+ */
+function maskEmotes(s) {
+  return String(s ?? '').replace(CUSTOM_EMOTE_RE, (m) => ' '.repeat(m.length));
+}
+
+/** @type {Map<string, boolean>} */
+const EMOTE_TARGET = new Map();
+
+/**
+ * G9: whether a tic regex is written for an emote name (a literal `:` outside the group syntax `(?:`, `(?i:`, `(?-i:` —
+ * a formula like `:a+h+:`): such a tic is tested on the raw text, every other one on maskEmotes.
+ * @param {string} src  the regex source
+ */
+function ticTargetsEmote(src) {
+  let v = EMOTE_TARGET.get(src);
+  if (v === undefined) {
+    v = /:/.test(String(src).replace(/\\./g, '').replace(/\(\?[a-zA-Z]*(?:-[a-zA-Z]+)?:/g, ''));
+    if (EMOTE_TARGET.size > 5000) EMOTE_TARGET.clear();
+    EMOTE_TARGET.set(src, v);
+  }
+  return v;
+}
+
+/**
+ * G9: the text a tic regex is tested on (maskEmotes unless the tic targets an emote).
+ * @param {RegExp|string} re  the tic regex (or its source)
+ * @param {string} s
+ */
+const ticText = (re, s) => (ticTargetsEmote(typeof re === 'string' ? re : re.source) ? String(s ?? '') : maskEmotes(s));
+
 /**
  * Comparison key: `:name:` for custom emojis, the unicode sequence without U+FE0F otherwise.
  * @param {string} key
@@ -216,6 +255,9 @@ module.exports = {
   isGifSlot,
   gifQueryOf,
   emojiTokenRe,
+  maskEmotes,
+  ticTargetsEmote,
+  ticText,
   emojiKey,
   emojiTokens,
   isEmoteOnly,

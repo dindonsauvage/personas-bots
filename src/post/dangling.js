@@ -152,6 +152,45 @@ function standsAlone(before, keep, isSkipped, o = {}) {
 }
 
 /**
+ * G9 repair 2 (G9 DEV check n° 2: 7 of the 26 first answers written in ≥ 2 messages that came out in one lost the other
+ * to the motif or the bible-word rule — a message dropped 5 times, the answer rejected twice): the reply without the
+ * SENTENCES (split after . ! ? … and a space) `hits` takes, when every line holding one keeps a sentence with words, no
+ * kept sentence that followed a dropped one hangs on it (continuesPrevious) and at least 2 words are left; null otherwise
+ * (nothing dropped, a line that is one such sentence, a hit spanning a split, or what is left would not stand). Shared by
+ * the formula (repetition.js dropFormulaSentences, G9), the motif (motifs.js) and the bible-word (lore.js) rules: the
+ * sentence goes before the message.
+ * @param {readonly string[]} lines
+ * @param {(sentence: string) => boolean} hits
+ * @param {(line: string) => boolean} isSkipped  messages that are no text (GIF slots)
+ * @returns {string[]|null}
+ */
+function dropSentences(lines, hits, isSkipped) {
+  let any = false;
+  /** @type {string[]} */
+  const out = [];
+  for (const line of lines) {
+    if (isSkipped(line) || !hits(line)) {
+      out.push(line);
+      continue;
+    }
+    const sentences = line.split(/(?<=[.!?…])\s+/u).map((s) => s.trim()).filter(Boolean);
+    if (sentences.length < 2) return null;
+    const keep = sentences.map((s) => !hits(s));
+    // the hit spans two sentences (a match the split broke): no clean cut
+    if (keep.every(Boolean)) return null;
+    const kept = sentences.filter((_, i) => keep[i]);
+    if (!kept.some((s) => /[\p{L}\p{N}]/u.test(s.replace(emojiTokenRe(), ' ')))) return null;
+    // a kept sentence right after a dropped one must stand on its own
+    for (let i = 1; i < sentences.length; i++) if (keep[i] && !keep[i - 1] && continuesPrevious(sentences[i])) return null;
+    out.push(kept.join(' '));
+    any = true;
+  }
+  if (!any) return null;
+  const words = out.filter((l) => !isSkipped(l)).reduce((s, l) => s + countWords(l), 0);
+  return words >= 2 ? out : null;
+}
+
+/**
  * Lowercase first words of labels (« Alex », « Sam (bot) ») for the « qui » rule.
  * @param {readonly (string|null|undefined)[]|null|undefined} labels
  * @returns {Set<string>}
@@ -160,4 +199,4 @@ function namesOf(labels) {
   return new Set((labels ?? []).map((l) => low(String(l ?? '').replace(/\s*\(.*\)\s*$/u, '').trim().split(/\s+/)[0] ?? '')).filter((x) => x.length >= 2));
 }
 
-module.exports = { endsDangling, dropDangling, namesOf, continuesPrevious, standsAlone, CONTINUATION };
+module.exports = { endsDangling, dropDangling, namesOf, continuesPrevious, standsAlone, dropSentences, CONTINUATION };

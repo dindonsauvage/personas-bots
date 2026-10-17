@@ -26,6 +26,7 @@
  */
 const { z } = require('zod');
 const { foldText } = require('../../../src/core/normalize');
+const { ticText } = require('../../../src/post/text');
 
 /** Word characters of a tic boundary: step 06's and PersonaRuntime's (non-unicode regex). */
 const TIC_WORD = "A-Za-z0-9\\u00C0-\\u024F'\\u2019";
@@ -214,7 +215,8 @@ function rateOf(regex, texts) {
   if (!texts.length) return 0;
   const re = new RegExp(regex, 'i');
   let n = 0;
-  for (const t of texts) if (re.test(t)) n++;
+  // G9: custom emotes masked unless the formula is written for one (src/post/text.js ticText), as the pipeline tests it
+  for (const t of texts) if (re.test(ticText(regex, t))) n++;
   return n / texts.length;
 }
 

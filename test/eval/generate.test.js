@@ -180,8 +180,10 @@ test('A11.1: each case sees the persona\'s lines generated for its earlier cases
   for (const p of ['exemple', 'autre']) {
     const mine = triples.filter((t) => t.personaId === p);
     assert.ok(mine.length > 1);
-    // the first case says it; every later case of the same persona would repeat it → rejected, silence
-    assert.equal(mine.filter((t) => t.generated.kind === 'speak').length, 1, p);
+    // the first case says it; every later case of the same persona would repeat it → rejected, then silence or (G9) one
+    // of the person's short replies (the composer's last resort)
+    assert.equal(mine.filter((t) => t.generated.kind === 'speak' && !t.scores?.fallbackShort).length, 1, p);
+    assert.ok(mine.every((t) => t.generated.kind !== 'speak' || !t.scores?.fallbackShort || (t.generated.lines ?? []).join(' ').split(/\s+/).length <= 5), 'a short reply (its variants spelled out by the idiolect)');
   }
   const { ownOutputsBefore } = require('../../eval/generate');
   /** @type {any[]} */

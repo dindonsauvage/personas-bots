@@ -262,6 +262,18 @@ const isOwnBotTurn = (t) => t.author.kind === 'persona' && t.teacherForced !== t
 const distressScope = (channelId) => `distress|channel:${channelId}`;
 
 /**
+ * G9: the reject reasons of a composition's persona calls (its meta.post), one string per call ("echo+tic-quota",
+ * "ok" for a candidate that passed): reasons only, never text.
+ * @param {ComposeResult} result
+ * @returns {string[]}
+ */
+function rejectsOf(result) {
+  const post = /** @type {{ meta?: { post?: { candidates?: { reject?: string|null }[], fallback?: boolean }[] } }} */ (result).meta?.post;
+  if (!Array.isArray(post)) return [];
+  return post.map((p) => `${p.fallback ? 'first-again:' : ''}${(p.candidates ?? []).map((c) => c.reject ?? 'ok').join('+')}`);
+}
+
+/**
  * Character 3-gram Jaccard similarity of two texts (folded); 1 when both are empty.
  * @param {string} a @param {string} b
  */
@@ -1107,6 +1119,13 @@ class Director {
     if (!result) return;
     if (result.kind === 'silence') {
       const chosen = /^(?:\[?rien\]?)(?:\b|$)/.test(result.reason);
+      // G9 (live: 2 of 16 canary claims `silence:no-survivor`, and neither the claims nor the traces held why): the reject
+      // reasons of each persona call go with the claim and into the log (reasons only, never text)
+      const rejects = rejectsOf(result);
+      if (rejects.length) {
+        c.rejects = rejects;
+        this.log.info('composition sans réponse', { claim: c.id, persona: c.personaId, reason: result.reason, rejects: rejects.join(' | ') });
+      }
       this.endClaim(rt, chosen ? 'cancelled' : 'failed', `silence:${result.reason}`);
     } else if (result.kind === 'react') {
       this.endClaim(rt, 'cancelled', 'reaction');
@@ -1729,10 +1748,12 @@ class Director {
         twin: this.presence.twinState(p.id, channelId, now),
         twinUserIds: this.twinUserIds(p.id),
         botUserId: this.people.botUserIdOf(p.id),
+        // G9 (live: 0 reactions in 35 decisions — `online` asked the twin's online probability ≥ 0.4 at this hour, which 8
+        // persons of 11 never reach): no status gate; the chance the persona is around (presence.aroundProb) weighs P
         eligible: p.cfg.enabled && chInfo !== null && this.policy.isAllowed(p.id, chInfo) && !speaking.has(p.id)
           && !this.store.mutes.isMuted({ personaId: p.id, channelId }, now)
-          && (this.presence.engaged(p.id, now) || this.presence.status(p.id, now) === 'online')
           && !this.reactionTimers.has(`${target.id}|${p.id}`),
+        around: this.presence.aroundProb(p.id, now),
         usedLastHour: this.store.counters.count(`react:${p.id}`, HOUR_MS, now),
       })),
       rng: this.rng.fork('reactions', channelId),

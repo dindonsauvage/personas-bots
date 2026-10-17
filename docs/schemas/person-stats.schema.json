@@ -573,6 +573,14 @@
               "type": "number",
               "minimum": 0
             },
+            "perIdle": {
+              "type": "number",
+              "minimum": 0
+            },
+            "idleAround": {
+              "type": "number",
+              "minimum": 0
+            },
             "byClass": {
               "type": "object",
               "propertyNames": {

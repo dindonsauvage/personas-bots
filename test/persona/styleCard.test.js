@@ -23,7 +23,8 @@ test('renderStyleCard: exact rendering on the fixture stats and lexicon', () => 
     '- Longueur : la moitié de tes messages font moins de 6 mots ; 81 % moins de 12.',
     '- Majuscule en début de message : rarement. Point final : rarement. « ? » sur une question : souvent.',
     "- « jsp » plutôt que « je sais pas », « c » pour « c'est ». Tu laisses tomber le « ne ».",
-    '- Rires : mdr (55 %), ptdr (35 %), MDRRR (10 %). Emojis : ~1 message sur 17 (😂 💀 :pepe_triste:).',
+    // G9: no emoji named (the post pipeline draws it from the person's recent repertoire)
+    '- Rires : mdr (55 %), ptdr (35 %), MDRRR (10 %). Emojis : ~1 message sur 17.',
     '- Tics, à leur vraie fréquence, ne les force pas : « frr » (~1 message sur 10), « zinzin » (~1 message sur 13). Jamais deux tics dans le même message.',
     '- Ce que tu ne fais jamais : point-virgule, « ! » multiples, listes, phrases de prof.',
   ].join('\n'));

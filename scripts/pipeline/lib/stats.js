@@ -192,6 +192,9 @@ class PersonAcc {
     this.openerGapMin = new Sample();
     this.openerPing = new Rate();
     this.reactSeen = new Rate();
+    /** G9 review: reactions on the messages the person did NOT see while engaged (lurking), and those messages' weight by hour of week */
+    this.reactIdle = new Rate();
+    this.reactIdleHow = zeros(168);
     /** @type {Record<string, Rate>} */
     this.reactByClass = Object.fromEntries(REACT_CLASSES.map((c) => [c, new Rate()]));
     /** @type {Record<string, Counter>} */
@@ -372,6 +375,22 @@ function emojiDist(c, prior, max) {
 }
 
 /**
+ * G9 review (live: 0 reactions in 35 decisions; TRAIN, last year: the most active reactors react to the messages they do
+ * not see while engaged at 0.8–0.9 × their engaged rate): the idle rate per unit of online probability — the idle rate over
+ * the mean of the person's onlineProb at the hours of those messages, so that idleAround × onlineProb[hour] averages back
+ * to the idle rate over them (src/core/reactions.js: a persona not engaged reacts at idleAround × presence.aroundProb).
+ * At most 1; the idle rate itself without any idle message or online probability.
+ * @param {number} idleRate
+ * @param {readonly number[]} idleHow  the idle messages' weight by hour of week (168)
+ * @param {readonly number[]} onlineProb  168
+ */
+function idleAroundOf(idleRate, idleHow, onlineProb) {
+  const w = idleHow.reduce((s, x) => s + x, 0);
+  const mean = w > 0 ? idleHow.reduce((s, x, h) => s + x * (onlineProb[h] ?? 0), 0) / w : 0;
+  return mean > 0 ? Math.min(1, idleRate / mean) : idleRate;
+}
+
+/**
  * §15 multiplies `perSeen × byClass[cls].lift × pileOnLift`, and perSeen × lift is already the class rate: the
  * pile-on lift is the observed reactions on pile-on messages over what their classes predict (pile-ons are mostly
  * laughs and media, so a lift over the overall rate would count the class twice). Shrunk toward 1 with the weight
@@ -457,6 +476,10 @@ function finalizeStats(a, server, meta) {
     pileExpected += pile.n * pc;
   }
   const pileOnLift = pileOnLiftOf(pileK, pileN, pileExpected);
+  // G9 review: the rate on the messages the person did not see while engaged (lurking reactions), and that rate per unit of
+  // the person's online probability at the message's hour (the runtime multiplies it by the hour's onlineProb)
+  const idleRate = a.reactIdle.n > 0 ? shrink(a.reactIdle.k, a.reactIdle.n, S?.reactions.perIdle ?? reactRate) : (S?.reactions.perIdle ?? reactRate);
+  const idleAround = idleAroundOf(idleRate, a.reactIdleHow, onlineProb);
 
   // affinity: replies / exposure, normalized to mean 1, shrunk toward 1 with n/(n + 50)
   /** @type {Record<string, number>} */
@@ -554,6 +577,8 @@ function finalizeStats(a, server, meta) {
     rates: /** @type {PersonStats['rates']} */ (Object.fromEntries(RATE_KEYS.map((k) => [k, rate(a.rates[k], S?.rates[k], 0.01)]))),
     reactions: {
       perSeen: r4(reactRate),
+      perIdle: r4(idleRate),
+      idleAround: r4(idleAround),
       byClass: /** @type {PersonStats['reactions']['byClass']} */ (byClass),
       pileOnLift: r4(pileOnLift),
       pileSame: rate(a.pileSame, S?.reactions.pileSame, 0.5),
@@ -586,5 +611,5 @@ function meanArrays(arrays) {
 
 module.exports = {
   CTX_TYPES, REACT_CLASSES, RATE_KEYS, DEFAULT_Q, Sample, Rate, Counter, PersonAcc, finalizeStats, typingFit, onlineRaw,
-  meanArrays, geometricQ, bucketShares, pileOnLiftOf,
+  meanArrays, geometricQ, bucketShares, pileOnLiftOf, idleAroundOf,
 };

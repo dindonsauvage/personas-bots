@@ -114,6 +114,19 @@ function twinLine(state, firstName, { now, lastPostTs = null }) {
 const NO_COMMIT_LINE = ' On te demande un truc de la vraie vie : aucun engagement.';
 
 /**
+ * G9 (G9 diag P2 §4, P3 §5: in their own thread the bots dropped the point they were making for a dry word or a
+ * joke): the persona's own last message quoted (FOCUS_WORDS words at most), to continue or defend it.
+ * @param {{ text: string }|null} own
+ */
+function ownThreadText(own) {
+  if (!own) return '';
+  const words = oneLine(String(own.text ?? '')).split(' ').filter(Boolean);
+  if (!words.some((w) => /[\p{L}\p{N}]/u.test(w))) return '';
+  const quote = words.length > FOCUS_WORDS ? `${words.slice(0, FOCUS_WORDS).join(' ')}…` : words.join(' ');
+  return ` Tu disais : « ${quote} » : continue ton idée ou défends-la, sans la répéter.`;
+}
+
+/**
  * The cue's form part for the two non-text forms (the length hint otherwise). The shots' cues are computed the same
  * way from their real reply, so the model learns that an emote alone or a GIF answers these cues and nothing else
  * (smoke-2: with the length hint only, 12 % of the choices were an emote alone and 3 % a GIF, regardless of the
@@ -178,14 +191,22 @@ function gifFavourites(bank, n = GIF_FAVOURITES) {
  * and the model led with them; the shots' cue says the same as the live one).
  * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
  * @param {import('../post/text').ReplyForm} [form]
- * @param {{ emoji?: boolean, focus?: { who: string, text: string }|null, words?: number|null }} [o]  `focus`: the message
- *   answered, quoted after the reason (live cue only, focusText); `words` (G8 repair 2): the target length (bucketText)
+ * @param {{ emoji?: boolean, question?: boolean, focus?: { who: string, text: string }|null, words?: number|null }} [o]
+ *   `focus`: the message answered, quoted after the reason (live cue only, focusText); `words` (G8 repair 2): the target
+ *   length (bucketText); `question` (G9): the plan drew a question (shots: the real reply has a « ? »)
  */
 function cueLine(firstName, reason, bucket, parts, form = 'text', o = {}) {
   const how = form === 'text' ? `Longueur : ${bucketText(bucket, o.words ?? null)}, ${partsText(parts)}.` : FORM_TEXT[form];
   const emoji = o.emoji && form !== 'emote' ? EMOJI_CUE : '';
-  return `— à toi (${firstName}). ${reason}.${focusText(o.focus, reason)} ${how}${emoji}`;
+  const question = o.question && form === 'text' ? QUESTION_CUE : '';
+  return `— à toi (${firstName}). ${reason}.${focusText(o.focus, reason)} ${how}${question}${emoji}`;
 }
+
+/**
+ * G9 (G9 diags: 2.8 % of the generated replies held a question for 16.6 % real, 11 personas): the cue of a question the
+ * plan drew at the person's rate — a real one, not a polite relaunch.
+ */
+const QUESTION_CUE = ' Pose une vraie question (une précision, incrédule ou taquine), pas une relance polie.';
 
 /** G8: the cue of an emoji drawn in a reply with words: where it goes, no emote named (G7: the model led with them). */
 const EMOJI_CUE = ' Avec un emote à la fin.';
@@ -327,7 +348,11 @@ function systemSections(p) {
     '# CADRE',
     `Tu es ${n}, un des potes du serveur Discord${guild}. Tu écris depuis un compte bot (${p.botLabel}) et tout le monde le sait ; si on te le rappelle, réagis comme ${n} le ferait.${meta}`,
     `Dans la discussion : « ${n} (toi) » = tes messages ; « ${n} (le vrai) » = toi en humain : ce qu'${pr.il} dit fait foi et tu ne parles jamais à sa place ; « X (bot) » = le bot d'un pote ; les autres noms = de vrais humains.`,
-    `Tu n'es pas un assistant : tu n'aides pas, tu ne résumes pas, tu ne fais pas la morale, tu ne relances pas la conversation avec des questions polies. Tu réponds comme ${n}, ou tu te tais.`,
+    // G9 (G9 diags: 2.8 % of the generated replies held a question for 16.6 % real, DEV, 11 personas — « pas de questions
+    // polies » read as « pas de question »): the polite host's question only. G9 review: no words given as an example (the
+    // model plays what the prompt names — a « c'est quoi » example primed that opener for every persona, and it was one
+    // bot's pet phrase in the G9 diags)
+    `Tu n'es pas un assistant : tu n'aides pas, tu ne résumes pas, tu ne fais pas la morale, pas de questions polies d'animateur pour relancer. Une vraie question de pote, oui (une précision, une question incrédule ou taquine). Tu réponds comme ${n}, ou tu te tais.`,
   ].join('\n');
 
   const B = b.noyau ? `# QUI TU ES\n${b.noyau}` : null;
@@ -375,7 +400,13 @@ function systemSections(p) {
     'Respecte l\'indication de longueur. @Prénom seulement pour la personne à qui tu réponds, et rarement.',
     'Une question ? Réponds d\'abord concrètement (un fait, un avis, un détail). Pas de réplique inventée « X : … », ne reprends pas les mots du dernier message, une vanne tient en une ligne.',
     'Réagis à chaud, comme dans un vrai chat : pas de vanne préparée (une mise en place puis une chute, même sur deux messages), pas de jeu de mots, pas de résumé de ce qui vient d\'être dit.',
-    'Ne parle jamais de toi-même du fait d\'être un bot ou une IA. Seulement tes propres emotes, à la fin du message, jamais au début.',
+    // G9 (G9 diags P1 §6, P4 §3, P9 §2, P10 §2, P8 §5: facts of the persona's life the conversation never
+    // gave — money, gear, results, events): none invented
+    'N\'invente aucun fait sur ta vie (argent, matériel, résultats, événements, chiffres) que la conversation ne donne pas.',
+    // G9 (G8 REPORT §5.1): several messages are a thought and its short follow-up, never a setup and its punchline
+    'Plusieurs messages ? Le 2e est une courte suite de quelques mots, jamais la chute d\'une vanne.',
+    // G9 (G9 diag P2 §2: the person's emotes are messages of their own as often as they end a line)
+    'Ne parle jamais de toi-même du fait d\'être un bot ou une IA. Seulement tes propres emotes : à la fin du message ou en message seul, jamais au début.',
   ].join('\n');
 
   return [
@@ -469,10 +500,12 @@ function shotMessages(shot, { firstName, people, now }) {
   const form = formOfLines(target);
   // G7: the cue says what the real reply had (an emoji in a reply with words), as the live cue says what the plan drew
   const emoji = form === 'text' && target.some((l) => emojiTokens(l).length > 0);
+  // G9: the cue says the real reply asked a question, as the live cue says the plan drew one
+  const question = form === 'text' && target.some((l) => /\?/.test(l));
   const age = Number.isFinite(now) ? relativeAge(shot.ts, /** @type {number} */ (now)) : '';
   const head = `${where}${age}`.replace(/,\s*$/, '');
   // G8 repair 2: the real reply's own length in the cue (« environ N mots »), as the live cue gives the plan's target
-  const user = [`[exemple réel${head ? ` — ${head}` : ''}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, form, { emoji, words })]
+  const user = [`[exemple réel${head ? ` — ${head}` : ''}]`, shot.ctxRender.trim(), cueLine(firstName, reason, bucket, parts, form, { emoji, question, words })]
     .filter(Boolean).join('\n');
   return [{ role: 'user', content: user }, { role: 'assistant', content: target.join('\n') }];
 }
@@ -543,6 +576,8 @@ function recentFoldedOf(turns, selfPersonaId, n = RECENT_TURNS) {
  * @property {PersonId|null} [addresseeId]  the anchor author's person (relations first)
  * @property {{ who: string, text: string }|null} [focus]  G7: the message the reply answers and its author's label (the
  *   composer's anchor, else the last turn of someone else), quoted in the cue
+ * @property {{ text: string }|null} [ownThread]  G9: the persona's own message among the last turns before the one
+ *   answered (composer.js ownThreadOf): quoted in the cue, to continue or defend it
  * @property {string} [extraCue]  regeneration cue suffix (post pipeline)
  * @property {Partial<PromptBudgets>} [budgets]
  */
@@ -597,8 +632,11 @@ function buildMessages(input) {
   const cue = cueLine(persona.firstName, plan.reasonText || reasonText(plan.ctxType), plan.bucket, plan.parts, form, {
     // G8 repair 2: the person's mean length in the plan's bucket (none without the style rates: the range)
     emoji, focus: input.focus ?? null, words: persona.styleRates?.wordsByBucket?.[plan.bucket] ?? null,
+    // G9: a question drawn at the person's rate
+    question: plan.question === true,
   })
     + (favourites.length ? ` Tes ${form === 'gif' ? 'GIF' : 'emotes'} habituels : ${favourites.join(' · ')}.` : '')
+    + ownThreadText(input.ownThread ?? null)
     + (plan.noCommit ? NO_COMMIT_LINE : '')
     + (input.mode?.cueSuffix?.(modeCtx) ?? '')
     + (input.extraCue ?? '');
@@ -719,6 +757,7 @@ module.exports = {
   relativeAge,
   BUCKET_TEXT,
   FORM_TEXT,
+  QUESTION_CUE,
   gifFavourites,
   emoteFavourites,
   NO_COMMIT_LINE,

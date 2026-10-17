@@ -131,6 +131,8 @@
  * @property {boolean} [emoteOnly]  A11.1: an emote alone, drawn at the person's real rate (absent: no measured rate)
  * @property {boolean} [emoji]  G7: an emoji in a reply with words, drawn at the person's real rate; the post pipeline
  *   adds one / drops them to match (post/forms.js; absent: no measured rate, the reply keeps what it has)
+ * @property {boolean} [question]  G9: a question (a « ? »), drawn at the person's share of text replies with one in this
+ *   ctxType; the cue asks for one when drawn (persona/promptBuilder.js), nothing is enforced (absent: no measured rate)
  */
 
 // ───────────────────────────── §3 claims and composition ─────────────────────────────
@@ -170,6 +172,8 @@
  * @property {Part[]} parts
  * @property {string[]} sentIds
  * @property {string} traceId
+ * @property {string[]} [rejects]  G9: a silent composition's reject reasons per persona call ("echo+tic-quota"; reasons
+ *   only, never text)
  */
 
 /**
@@ -379,7 +383,9 @@
  * @property {{ rate: number, forms: Record<string, number>, allCapsShare: number }} laughs
  * @property {{ rate: number, p95PerMsg: number, repertoire: EmojiP[] }} emoji
  * @property {{ swear: number, english: number, link: number, gif: number, image: number, selfCorrection: number, edit: number }} rates
- * @property {{ perSeen: number, byClass: Record<ReactClass, { lift: number, emojis: EmojiP[] }>, pileOnLift: number, pileSame: number }} reactions
+ * @property {{ perSeen: number, perIdle?: number, idleAround?: number, byClass: Record<ReactClass, { lift: number, emojis: EmojiP[] }>, pileOnLift: number, pileSame: number }} reactions
+ *   G9 review: `perIdle` the rate on the messages the person did not see while engaged, `idleAround` that rate per unit of
+ *   their online probability at the hour (step 05; core/reactions.js)
  * @property {Record<PersonId, number>} affinity  reply/exposure, shrunk n/(n+50), mean 1
  * @property {{ p90Per10Min: number }} [fatigue]  P's p90 of own turns per 10 min in a channel (§8.1 fatigue; absent = 3)
  * @property {number} [scoreThreshold]  threshold_P of §14 (A8.5, WP15: p10 of S on real dev replies); absent = none
@@ -407,6 +413,9 @@
  *   a clock time (post/dates.js), the real rates of the `invented-date` cap
  * @property {{ start: number, seq: Record<string, number> }} [casing]  G8 B, step 15: session casing — P(lowercase start)
  *   of a session's first message and after "k/m" (k lowercase among the session's last m ≤ 3), post/forms.js
+ * @property {Record<string, Record<string, number>>} [variants]  G9 B, step 06: raw variant shares per canonical form (no
+ *   shrinkage; persona/persona.js ownVariants)
+ * @property {Record<string, number>} [variantN]  G9 B, step 06: the person's uses of each variant family
  */
 
 /**

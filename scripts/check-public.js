@@ -54,9 +54,11 @@ function checkPath(relPath) {
 /**
  * @param {string} text
  * @param {Set<string>} realIds Discord ids from the local private data
+ * @param {RegExp|null} [realNames]  G9 review (A7.11): the persons' real first names, person / persona ids and aliases
+ *   (loadRealNames, folded), matched as whole words on the folded line
  * @returns {{ line: number, reason: string }[]}
  */
-function scanContent(text, realIds) {
+function scanContent(text, realIds, realNames = null) {
   /** @type {{ line: number, reason: string }[]} */
   const found = [];
   text.split(/\r?\n/).forEach((l, i) => {
@@ -68,8 +70,48 @@ function scanContent(text, realIds) {
         break;
       }
     }
+    // the package's "author" field is the project's author by design (A8.13), not a persona
+    if (realNames && !AUTHOR_FIELD.test(l) && realNames.test(foldName(l))) {
+      found.push({ line: i + 1, reason: 'contient un vrai prénom, pseudo ou id de persona (A7.11 : noms synthétiques seulement)' });
+    }
   });
   return found;
+}
+
+/** G9 review: lowercase, accents and curly apostrophes folded (names are compared folded). @param {unknown} s */
+const foldName = (s) => String(s ?? '').normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase().replace(/’/g, "'");
+
+/** G9 review: names shorter than this are not checked (two letters match ordinary words). */
+const NAME_MIN = 3;
+/** G9 review: a package.json "author" line (A8.13: the project's author stays as is). */
+const AUTHOR_FIELD = /^\s*"author"\s*:/;
+
+/**
+ * G9 review (A7.11: committed comments, tests and fixtures name nobody real — the G9 comments cited the diag reports by
+ * persona handle): the real names known locally — every person's first name, person id, persona id and alias of
+ * data/identity/people.json (≥ NAME_MIN characters) — as one whole-word matcher on folded text; null without the file.
+ * @param {string} dataDir
+ * @returns {RegExp|null}
+ */
+function loadRealNames(dataDir) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  try {
+    const text = fs.readFileSync(path.join(dataDir, 'identity', 'people.json'), 'utf8');
+    const people = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+    for (const p of people.persons ?? []) {
+      const aliases = (p.aliases ?? []).map((/** @type {any} */ a) => (typeof a === 'string' ? a : a?.a));
+      for (const n of [p.firstName, p.personId, p.personaId, ...aliases]) {
+        const k = foldName(n).trim();
+        if (k.length >= NAME_MIN) names.add(k);
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!names.size) return null;
+  const alt = [...names].sort((a, b) => b.length - a.length).map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&').replace(/\s+/g, '\\s+')).join('|');
+  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alt})(?![\\p{L}\\p{N}_])`, 'u');
 }
 
 /**
@@ -124,10 +166,10 @@ function isBinary(buf) {
 }
 
 /**
- * @param {{ paths: string[], read: (p: string) => Buffer|null, realIds: Set<string> }} o
+ * @param {{ paths: string[], read: (p: string) => Buffer|null, realIds: Set<string>, realNames?: RegExp|null }} o
  * @returns {string[]} one message per problem
  */
-function findViolations({ paths, read, realIds }) {
+function findViolations({ paths, read, realIds, realNames = null }) {
   /** @type {string[]} */
   const problems = [];
   for (const p of paths) {
@@ -136,7 +178,7 @@ function findViolations({ paths, read, realIds }) {
     if (reason) problems.push(`${shown} : ${reason}`);
     const buf = read(p);
     if (!buf || isBinary(buf)) continue;
-    for (const f of scanContent(buf.toString('utf8'), realIds)) problems.push(`${shown}:${f.line} : ${f.reason}`);
+    for (const f of scanContent(buf.toString('utf8'), realIds, realNames)) problems.push(`${shown}:${f.line} : ${f.reason}`);
   }
   return problems;
 }
@@ -172,7 +214,7 @@ function main() {
     const file = path.join(top, p);
     return fs.existsSync(file) ? fs.readFileSync(file) : null;
   };
-  const problems = findViolations({ paths, read, realIds: loadRealIds(path.join(top, 'data')) });
+  const problems = findViolations({ paths, read, realIds: loadRealIds(path.join(top, 'data')), realNames: loadRealNames(path.join(top, 'data')) });
   if (problems.length) {
     console.error(`check-public : ${problems.length} problème(s), commit refusé :`);
     for (const p of problems) console.error(`  ${p}`);
@@ -184,4 +226,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { checkPath, displayPath, scanContent, findViolations, collectIds, loadRealIds, DISCORD_TOKEN, API_KEY_LIKE };
+module.exports = { checkPath, displayPath, scanContent, findViolations, collectIds, loadRealIds, loadRealNames, foldName, DISCORD_TOKEN, API_KEY_LIKE };

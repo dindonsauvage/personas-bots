@@ -11,7 +11,7 @@ const NOW = Date.UTC(2026, 5, 30);
 
 test('replyStyleOf: laugh, emoji in a text reply, messages, words, casing, where the laugh sits', () => {
   const r = /** @type {NonNullable<ReturnType<typeof F.replyStyleOf>>} */ (F.replyStyleOf(['ouais grave mdr', 'Il a raison 😎']));
-  assert.deepEqual({ ...r }, { text: true, laugh: true, emoji: true, parts: 2, multi: true, words: 6, lower: 1, cased: 2, laughAt: 'end', emojiAt: 'end' });
+  assert.deepEqual({ ...r }, { text: true, laugh: true, emoji: true, parts: 2, multi: true, words: 6, lower: 1, cased: 2, laughAt: 'end', emojiAt: 'end', emojiKeys: ['😎'], question: false });
   assert.equal(F.replyStyleOf(['😂'])?.text, false, 'an emote alone is not a text reply');
   assert.equal(F.replyStyleOf(['😂'])?.emoji, false);
   assert.equal(F.replyStyleOf(['[gif: chat qui danse]'])?.text, false);
@@ -179,14 +179,14 @@ test('G7 repair 1, applyPlanForms: a laugh that was the only words beside an emo
 test('G7 repair 1, formHistory: own outputs grouped into replies with ownReplyParts; only replies with words count', () => {
   const outs = ['ouais mdr', 'grave', '😂', '[gif: chat]', 'trop bien 😎', 'non', 'carrément ptdr'];
   // replies: [ouais mdr, grave] [😂] [[gif]] [trop bien 😎] [non, carrément ptdr]
-  assert.deepEqual(F.formHistory(outs, [2, 1, 1, 1, 2]), { n: 3, laugh: 2, emoji: 1 });
+  assert.deepEqual(F.formHistory(outs, [2, 1, 1, 1, 2]), { n: 3, laugh: 2, emoji: 1, question: 0 });
   // without parts: one output per reply
-  assert.deepEqual(F.formHistory(outs, null), { n: 5, laugh: 2, emoji: 1 });
+  assert.deepEqual(F.formHistory(outs, null), { n: 5, laugh: 2, emoji: 1, question: 0 });
   // parts covering only the newest replies: each older output counts as a reply of its own
-  assert.deepEqual(F.formHistory(outs, [1, 2]), { n: 4, laugh: 2, emoji: 1 });
+  assert.deepEqual(F.formHistory(outs, [1, 2]), { n: 4, laugh: 2, emoji: 1, question: 0 });
   assert.deepEqual(F.formHistory(outs, []), F.formHistory(outs, null));
-  assert.deepEqual(F.formHistory([], [1]), { n: 0, laugh: 0, emoji: 0 });
-  assert.deepEqual(F.formHistory(undefined), { n: 0, laugh: 0, emoji: 0 });
+  assert.deepEqual(F.formHistory([], [1]), { n: 0, laugh: 0, emoji: 0, question: 0 });
+  assert.deepEqual(F.formHistory(undefined), { n: 0, laugh: 0, emoji: 0, question: 0 });
 });
 
 test('G7 repair 1, balancedRate: the ctxType rate with no history, unbiased, kept within one of the target, capped', () => {

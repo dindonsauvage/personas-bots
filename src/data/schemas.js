@@ -179,6 +179,10 @@ const PersonStatsSchema = z.object({
   }),
   reactions: z.object({
     perSeen: NonNeg,
+    /** G9 review (step 05): the rate on the messages the person did not see while engaged, and that rate per unit of their
+     * online probability at the message's hour (core/reactions.js: a persona not engaged reacts at idleAround × aroundProb) */
+    perIdle: NonNeg.optional(),
+    idleAround: NonNeg.optional(),
     byClass: z.record(ReactClassSchema, z.object({ lift: NonNeg, emojis: z.array(EmojiP) })),
     pileOnLift: NonNeg,
     pileSame: Prob,
@@ -226,6 +230,10 @@ const LexiconSchema = z.object({
   /** G8 B (step 15): session casing — P(lowercase start) of a session's first message and after "k/m" (k lowercase
    * among the session's last m ≤ 3 messages): post/forms.js applySessionCasing */
   casing: z.object({ start: Prob, seq: z.record(z.string(), Prob) }).optional(),
+  /** G9 B (step 06): the person's raw variant shares per canonical form, no shrinkage toward the server, and their uses
+   * (persona/persona.js ownVariants: a spelling the person never wrote leaves step 05's distribution) */
+  variants: z.record(z.string(), z.record(z.string(), Prob)).optional(),
+  variantN: z.record(z.string(), NonNeg).optional(),
 }).meta({ id: 'Lexicon', title: 'data/stats/<personId>.lexicon.json (§20)' });
 
 const CharLmSchema = z.object({

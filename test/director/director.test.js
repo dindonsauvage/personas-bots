@@ -525,6 +525,8 @@ test('an error in a timer (late answer, reaction, loop) is logged and swallowed,
       s.latency.late = { rate: 1, delayMs: s.latency.late.delayMs.map(() => 10 * MIN) };
       s.answerWhenAddressedEngaged = 0;
       s.activity.how = s.activity.how.map(() => 1);
+      // G9: the reaction's P is weighed by the chance the persona is around (presence.aroundProb): always online here
+      s.activity.onlineProb = s.activity.onlineProb.map(() => 1);
       s.reactions.perSeen = 1;
       for (const c of Object.values(s.reactions.byClass)) c.lift = Math.max(1, c.lift);
     },

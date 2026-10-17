@@ -144,11 +144,22 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   try {
     const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
     const expected = realRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null })));
-    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, motif, firstWords, contMax, emojis, qGivenInterrog, comma, endMarks, questionOpeners, bibleShare, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    // G9 repair 2: the share of messages holding a bible word, when the bible has some (tested in post/g9-repair-2)
+    assert.ok(bibleShare === undefined || bibleShare === null || (bibleShare >= 0 && bibleShare <= 1));
+    // G9 B: how the person's messages end (tested in persona/g9b-persona)
+    assert.ok(endMarks === null || Math.abs(Object.values(/** @type {Record<string, number>} */ (endMarks)).reduce((s, x) => s + x, 0) - 1) < 0.01);
+    // G9: the motif rate, the first-word shares, the continuation limit (tested in post/g9-generic)
+    assert.ok(motif === null || (typeof motif === 'number' && motif >= 0 && motif <= 1));
+    assert.ok(firstWords === null || Object.values(/** @type {Record<string, number>} */ (firstWords)).every((x) => x > 0 && x <= 1));
+    assert.ok(contMax === null || (typeof contMax === 'number' && contMax >= 1));
+    assert.ok(Array.isArray(emojis));
     // G8 B: the GIF reuse rate, the openers' top-3 shares and the tics the pipeline may add (tested in post/g8b)
     assert.ok(gifRepeat === null || gifRepeat === undefined || (gifRepeat >= 0 && gifRepeat <= 1));
     assert.ok(!openerTop3 || Object.values(openerTop3).every((x) => x > 0 && x <= 1));
     assert.ok(Array.isArray(insertTics));
+    // G9 repair 1: the opener formulas the person asks a question with (tested in post/g9-repair)
+    assert.ok(Array.isArray(questionOpeners));
     assert.deepEqual(rest, expected);
     // G7: the recent style rates (post/forms.js) give the multi-message share and the laugh positions; G8: the emoji ones
     const { styleRates } = require('../../src/post/forms');
@@ -179,7 +190,7 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
     const forms = /** @type {any} */ (persona.stats).replyForms;
     assert.deepEqual({ emoteOnly: forms.emoteOnly, gif: forms.gif, laugh: forms.laugh, emoji: forms.emoji }, { emoteOnly: expected.emoteOnly, gif: expected.gif, laugh: style.laugh, emoji: style.emoji });
     for (const [k, c] of Object.entries(expected.byCtx)) {
-      assert.deepEqual(forms.byCtx[k], { ...c, laugh: style.byCtx[k].laugh, emoji: style.byCtx[k].emoji });
+      assert.deepEqual(forms.byCtx[k], { ...c, laugh: style.byCtx[k].laugh, emoji: style.byCtx[k].emoji, question: style.byCtx[k].question });
     }
     assert.equal(persona.stats.personId, 'camille', 'the other stats are untouched');
     // G7: the plan's distributions moved to the recent replies (planStats), the casing too

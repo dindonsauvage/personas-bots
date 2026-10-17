@@ -23,18 +23,20 @@ const laugh = tic({ id: 'hihi', regex: `(?<![${W}])(?:h+i+(?:h+i+)+)(?![${W}])`,
 /** @param {number} n */
 const filler = (n) => Array.from({ length: n }, (_, i) => `une phrase banale numero ${i}`);
 
-test('formulaAllowance: floor(1.5 × rate × n), the first use once floor(2 × rate × n) ≥ 1 (G8 repair 1), no other minimum', () => {
+test('formulaAllowance (G9): round(rate × n) — the real rate itself in the long run, the first use once 2 × rate × n ≥ 1, no other minimum', () => {
   assert.equal(formulaAllowance(0.003, 1), 0);
-  // G8 repair 1: the first use comes when the A12.2 strict gate allows one (2 × 0.003 × 167 = 1.002)
+  // the first use comes when the A12.2 strict gate allows one (2 × 0.003 × 167 = 1.002), as in G8 repair 1
   assert.equal(formulaAllowance(0.003, 166), 0);
   assert.equal(formulaAllowance(0.003, 167), 1);
-  assert.equal(formulaAllowance(0.003, 222), 1);
-  assert.equal(formulaAllowance(0.003, 223), 1);
-  assert.equal(formulaAllowance(0.003, 444), 1, 'the long run stays 1.5 ×: floor(1.998) = 1');
-  assert.equal(formulaAllowance(0.003, 445), 2);
+  assert.equal(formulaAllowance(0.003, 444), 1);
+  // G9: the long run is 1 × (was 1.5 ×): the second use at round(0.003 × n) = 2, n ≥ 500 (was 445)
+  assert.equal(formulaAllowance(0.003, 499), 1);
+  assert.equal(formulaAllowance(0.003, 500), 2);
   assert.equal(formulaAllowance(0.05, 9), 0);
-  assert.equal(formulaAllowance(0.05, 10), 1, 'floor(2 × 0.05 × 10) = 1 while floor(1.5 × 0.05 × 10) = 0');
-  assert.equal(formulaAllowance(0.02, 100), 3);
+  assert.equal(formulaAllowance(0.05, 10), 1, 'round(0.05 × 10) = 1: the strict gate allows one there');
+  assert.equal(formulaAllowance(0.02, 100), 2, 'round(2) (was floor(1.5 × 2) = 3)');
+  assert.equal(formulaAllowance(0.02, 124), 2);
+  assert.equal(formulaAllowance(0.02, 125), 3);
   assert.equal(formulaAllowance(0, 500), 0);
   assert.equal(formulaAllowance(Number.NaN, 500), 0);
 });

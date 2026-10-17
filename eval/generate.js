@@ -80,9 +80,11 @@ const {
  * (`tic-add:<id>`), an over-used opener cut or kept on the regeneration. G8 repair 2 (DEV check n° 2 §4: what undid a
  * split message went untraced): the messages of a formula dropped (`formula-line:<id>`), a date phrase or line cut, a tic
  * removed at a line's edge, the plan's messages split at the end (`parts-split`), a laugh cut / alone / kept, a dangling
- * message dropped.
+ * message dropped. G9: a formula's sentence dropped, a recurring motif's or a bible word's message dropped, a long
+ * continuation joined, an over-used first word cut or kept, the drawn emoji swapped in or added. G9 repair 2: a motif's
+ * or a bible word's sentence dropped.
  */
-const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$)/;
+const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$|formula-sentence$|motif-line$|lore-line$|motif-sentence$|lore-sentence$|cont-join$|opener-word-cut$|opener-word-kept$|emoji-swap$|emoji-add$)/;
 
 const ENGAGED_MS = 45 * 60_000;
 const BURST_TURNS = 10;
@@ -470,7 +472,15 @@ async function composeCase(kase, world, env, ownOutputs = [], ownReplyParts = nu
         // G7: `tic` = the formula id a tic-quota reject was over (data id, no text; eval/formulas.js counts them)
         // G8 repair 2: `fallback` — the first answer judged again by the last call's rules (composer.js firstAgain)
         ...(m.fallbackFirst ? { fallbackFirst: true } : {}),
-        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, ...(pm.fallback ? { fallback: true } : {}), candidates: pm.candidates.map((c) => ({
+        // G9: the composer's last resort (the person's short reply; a reaction for an addressed claim), the motifs the hint
+        // named (a count), the plan's question draw
+        ...(m.fallbackShort ? { fallbackShort: true } : {}),
+        ...(m.fallbackReaction ? { fallbackReaction: true } : {}),
+        ...(m.motifHint ? { motifHint: m.motifHint } : {}),
+        // G9 repair 1: the over-used first words the hint named (a count)
+        ...(m.openerHint ? { openerHint: m.openerHint } : {}),
+        ...(m.forms && typeof m.forms.question === 'boolean' ? { question: m.forms.question } : {}),
+        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, ...(pm.fallback ? { fallback: true } : {}), ...(pm.shortFallback ? { shortFallback: true } : {}), candidates: pm.candidates.map((c) => ({
           kind: c.kind, reject: c.reject, S: round(c.S),
           ...(c.flags?.some((f) => f.startsWith('tic:')) ? { tic: c.flags.find((f) => f.startsWith('tic:'))?.slice(4) } : {}),
           // G8: the echo share and the G8 cuts (flags: ids and names, no text)

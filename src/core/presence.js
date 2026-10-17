@@ -32,6 +32,8 @@ const KEEP_MS = 24 * 3_600_000;
 /** status(): online probability thresholds. */
 const STATUS_ONLINE_MIN = 0.4;
 const STATUS_IDLE_MIN = 0.1;
+/** G9: aroundProb without the twin's online probabilities (no stats). */
+const AROUND_DEFAULT = 0.1;
 
 /**
  * @typedef {object} PresenceCfg
@@ -178,6 +180,24 @@ class Presence {
     const anywhere = this.lastAnywhere(key);
     if (anywhere !== null && now - anywhere <= this.cfg.elsewhereMin * MIN_MS) return 'ELSEWHERE';
     return 'AWAY';
+  }
+
+  /**
+   * G9 (live: 0 reactions in 35 decisions — the reactions asked the bot to be engaged or `online`, and `online` needs the
+   * twin's online probability ≥ 0.4 at this hour, which 8 persons of 11 never reach in any of the 168 hours of the week):
+   * the probability that the persona is around to see a message now — 1 while its bot is engaged, else the twin's
+   * measured online probability at this hour of the week (stats.activity.onlineProb: the share of weeks the person posted
+   * in that hour); AROUND_DEFAULT without stats. The person's reaction rate (stats.reactions.perSeen) is measured on the
+   * messages they saw while engaged; × this probability, the bot reacts at the person's rate per message of the channel.
+   * @param {PersonaId} personaId @param {number} now
+   * @returns {number} in [0, 1]
+   */
+  aroundProb(personaId, now) {
+    if (this.engaged(personaId, now)) return 1;
+    const prob = this.personas.get(personaId)?.stats?.activity?.onlineProb;
+    if (!Array.isArray(prob) || prob.length !== 168) return AROUND_DEFAULT;
+    const p = prob[hourOfWeek(now, this.cfg.timeZone)];
+    return Number.isFinite(p) ? Math.min(1, Math.max(0, p)) : AROUND_DEFAULT;
   }
 
   /**

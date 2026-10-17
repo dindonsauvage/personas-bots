@@ -35,18 +35,23 @@
  */
 const { LlmError } = require('../llm/errors');
 const { isTruncated } = require('../llm/providers/common');
-const { postProcess, regenKeepsPlan } = require('../post/pipeline');
+const { postProcess, regenKeepsPlan, regenCueFor } = require('../post/pipeline');
 const { checkLocal, checkModeration } = require('../safety/safety');
 const { LEXICONS } = require('../core/lexicons');
 const { isRenderable } = require('../core/render');
 const { nullLogger } = require('../obs/log');
 const { buildMessages, peopleInWindow, windowFoldedOf, reasonText } = require('./promptBuilder');
 const { keyText } = require('./retrieval');
-const { formOfPlan } = require('../post/text');
-const { lengthLimit } = require('../post/shape');
-const { emoteCapReached, formulasAtQuota, FORMULA_WINDOW } = require('../post/repetition');
+const { formOfPlan, countWords } = require('../post/text');
+const { lengthLimit, BUCKET_UPPER } = require('../post/shape');
+const { emoteCapReached, formulasAtQuota, compileTic, ticHit, FORMULA_WINDOW, TIC_WINDOW } = require('../post/repetition');
 const { balancePlanForms, formHistory, sessionCasing, balancedBucket, replyWords, DEFAULT_BUCKET_WORDS } = require('../post/forms');
 const { recordEcho } = require('../post/echo');
+const { motifsAtQuota } = require('../post/motifs');
+const { openersAtQuota } = require('../post/tics');
+const { drawShortForms } = require('../post/fallback');
+const { laughRe } = require('../post/idiolect');
+const { drawEmoji } = require('../core/reactions');
 const { replyFormRates, bucketProbs, shiftBuckets, drawIndex, BUCKETS } = require('./planner');
 
 /** A plan with the planner's A11.1 `emoteOnly` draw (planner.js PlanA11). @typedef {import('../types').Plan & { emoteOnly?: boolean }} PlanForm */
@@ -104,6 +109,11 @@ const HISTORY = Object.freeze({ own: FORMULA_WINDOW, channel: 15, twin: 20, rece
 const HINT_FORMULAS = 8;
 /** G7 review: each recorded rejection first multiplies the persona's formula pressure by this (recent ones weigh most). */
 const PRESSURE_DECAY = 0.9;
+/**
+ * G9: the pressure a formula needs for the first call's hint to name it (a single rejection decays below it after 13 more
+ * recorded calls).
+ */
+const PRESSURE_MIN = 0.25;
 
 /**
  * G8 repair 1: labels the regeneration's hint names at most, the opener formulas first (hintedFormulas `regen`). DEV
@@ -118,15 +128,22 @@ const REGEN_HINT_FORMULAS = 12;
  * @param {readonly import('../types').LexiconTic[]} atQuota
  * @param {ReadonlyMap<string, number>|null} [pressure]
  * @param {ReadonlySet<string>|null} [exclude]
- * @param {{ regen?: boolean }} [o]  G8 repair 1: the regeneration's hint — the opener formulas first (after the
- *   pressure), at most REGEN_HINT_FORMULAS labels
+ * @param {{ regen?: boolean, written?: ReadonlySet<string>|null }} [o]  G8 repair 1: the regeneration's hint — the
+ *   opener formulas first (after the pressure), at most REGEN_HINT_FORMULAS labels. G9: `written`, the formulas of
+ *   the persona's recent outputs (recentlyWritten); the first call names only those and the pressured ones
  * @returns {import('../types').LexiconTic[]}
  */
 function hintedFormulas(atQuota, pressure = null, exclude = null, o = {}) {
   const p = (/** @type {import('../types').LexiconTic} */ t) => pressure?.get(t.id) ?? 0;
   const opener = (/** @type {import('../types').LexiconTic} */ t) => (o.regen && t.kind === 'opener' ? 1 : 0);
+  // G9 (G9 diag P1 §2, P2 §3, P3 §6: the first call's hint named 8 to 10 formulas at nearly every call — the
+  // person's own common openers, « at quota » only because a short history allows none yet —, and the model moved to
+  // openers the person never uses): the first call names a formula only under pressure — the model wrote it and it was
+  // rejected or cut (`pressure`), or it is in the persona's recent outputs (`o.written`). The regeneration's hint is
+  // unchanged (G8 repair 1: after a failure, the openers first).
+  const pressured = (/** @type {import('../types').LexiconTic} */ t) => o.regen || p(t) >= PRESSURE_MIN || Boolean(o.written?.has(t.id));
   const ordered = atQuota.map((t, i) => ({ t, i }))
-    .filter(({ t }) => Boolean(t.label) && !exclude?.has(t.id))
+    .filter(({ t }) => Boolean(t.label) && !exclude?.has(t.id) && pressured(t))
     .sort((a, b) => p(b.t) - p(a.t) || opener(b.t) - opener(a.t) || Number(a.t.mode === 'remove') - Number(b.t.mode === 'remove') || a.i - b.i)
     .map(({ t }) => t);
   const max = o.regen ? REGEN_HINT_FORMULAS : HINT_FORMULAS;
@@ -151,10 +168,11 @@ function hintedFormulas(atQuota, pressure = null, exclude = null, o = {}) {
  * @param {readonly import('../types').LexiconTic[]} atQuota  post/repetition.js formulasAtQuota
  * @param {ReadonlyMap<string, number>|null} [pressure]
  * @param {ReadonlySet<string>|null} [exclude]
- * @param {{ regen?: boolean }} [o]  hintedFormulas'
+ * @param {{ regen?: boolean, written?: ReadonlySet<string>|null, extra?: readonly string[] }} [o]  hintedFormulas'; G9
+ *   `extra`: more labels named after the formulas' (the recurring motifs at quota, post/motifs.js motifsAtQuota)
  */
 function formulaHint(atQuota, pressure = null, exclude = null, o = {}) {
-  const labels = [...new Set(hintedFormulas(atQuota, pressure, exclude, o).map((t) => /** @type {string} */ (t.label)))];
+  const labels = [...new Set([...hintedFormulas(atQuota, pressure, exclude, o).map((t) => /** @type {string} */ (t.label)), ...(o.extra ?? [])])];
   return labels.length ? ` Cette fois, évite : ${labels.join(', ')}.` : '';
 }
 
@@ -167,10 +185,32 @@ function formulaHint(atQuota, pressure = null, exclude = null, o = {}) {
  */
 function recordFormulaPressure(pressure, postMeta) {
   const ids = new Set(postMeta.candidates.flatMap((c) => c.flags.filter((f) => f.startsWith('tic:')).map((f) => f.slice(4))));
-  if (!pressure || !ids.size) return ids;
+  // G9: a formula cut from the reply (an opener over quota, its message dropped) was written too: it counts as pressure
+  // (the first call's hint names only pressured formulas), but the regeneration's cue does not name it (not returned)
+  const cut = new Set(postMeta.candidates.flatMap((c) => c.flags.filter((f) => f.startsWith('opener:') || f.startsWith('formula-line:'))
+    .map((f) => f.slice(f.indexOf(':') + 1))));
+  if (!pressure || (!ids.size && !cut.size)) return ids;
   for (const [k, v] of pressure) pressure.set(k, v * PRESSURE_DECAY);
-  for (const id of ids) pressure.set(id, (pressure.get(id) ?? 0) + 1);
+  for (const id of new Set([...ids, ...cut])) pressure.set(id, (pressure.get(id) ?? 0) + 1);
   return ids;
+}
+
+/**
+ * G9: the formulas (`mode` set) of the persona's last TIC_WINDOW outputs (data ids): the first call's hint may name them
+ * (hintedFormulas `written`).
+ * @param {readonly import('../types').LexiconTic[]} atQuota
+ * @param {readonly string[]} ownOutputs  oldest first
+ * @returns {Set<string>}
+ */
+function recentlyWritten(atQuota, ownOutputs) {
+  const recent = ownOutputs.slice(-TIC_WINDOW);
+  /** @type {Set<string>} */
+  const out = new Set();
+  for (const t of atQuota) {
+    const re = compileTic(t.regex);
+    if (re && recent.some((o) => ticHit(re, o))) out.add(t.id);
+  }
+  return out;
 }
 
 /**
@@ -252,10 +292,15 @@ function recordFormulaPressure(pressure, postMeta) {
  * @property {PostMeta[]} post
  * @property {{ route: string, priority: number, n: number, maxTokens: number, temperature: number }|null} params
  * @property {string[][]} [hinted]  G7 review: the formula ids the "évite : …" hint named, per persona call (data ids)
+ * @property {number} [motifHint]  G9: recurring motifs the first call's hint named (a count: the words are generated text)
+ * @property {number} [openerHint]  G9 repair 1: over-used first words the first call's hint named (a count)
+ * @property {boolean} [fallbackShort]  G9: the sent reply is one of the person's short replies (post/fallback.js): the last
+ *   call left no survivor
+ * @property {boolean} [fallbackReaction]  G9: no survivor and no short reply passed: an addressed claim reacts instead
  * @property {boolean} [fallbackFirst]  G8 repair 2: the sent reply is the first answer, judged again by the last call's
  *   rules once the regeneration left no survivor (its post meta is the last of `post`, `fallback: true`)
  * @property {{ session: number, lower: number, model: boolean }} [casing]  G8 B: the session casing's history (counts)
- * @property {{ laugh: boolean|null, emoji: boolean|null, parts?: number, bucket?: import('../types').Bucket, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
+ * @property {{ laugh: boolean|null, emoji: boolean|null, question?: boolean|null, parts?: number, bucket?: import('../types').Bucket, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
  *   draws the post pipeline enforced (after the balance) and which of them the balance changed
  */
 
@@ -403,7 +448,10 @@ const TOKENS_PER_WORD = 2;
  * @param {{ maxTokensMax: number }} gen
  */
 function planMaxTokens(base, bucket, gen) {
-  const limit = lengthLimit(bucket);
+  // G9: the room of the G8 length limit (the bucket's upper bound + max(2, 30 %)), kept when shape.js lowered its margin:
+  // a reply cut by max_tokens loses its last line (a truncation is no length rule)
+  const up = BUCKET_UPPER[bucket] ?? BUCKET_UPPER.S;
+  const limit = Number.isFinite(up) ? up + Math.max(2, Math.ceil(0.3 * up)) : lengthLimit(bucket);
   const need = Number.isFinite(limit) ? Math.ceil(TOKENS_PER_WORD * limit) : gen.maxTokensMax;
   return Math.min(gen.maxTokensMax, Math.max(base, need));
 }
@@ -525,6 +573,8 @@ function gatherContext(claim, deps, now) {
     lastText: focusTurn?.text ?? null,
     // G7 (G6 REPORT P1 item 7): the same message, quoted in the cue with its author (who says what, last)
     focus: focusTurn ? { who: people.authorLabel(focusTurn.author, persona.id), text: focusTurn.text } : null,
+    // G9 (G9 diag P2 §4, P3 §5): the persona's own message among the last turns before the one answered (its thread)
+    ownThread: claim.kind === 'initiative' ? null : ownThreadOf(visible, isOwn, focusTurn),
     twinTexts: twinTurns.slice(-HISTORY.twin).map((t) => t.text),
     twinLastTs: deps.twin?.lastPostTs ?? twinTurns.at(-1)?.ts ?? null,
     labels: [...labels],
@@ -602,8 +652,20 @@ async function composeInner(claim, deps, meta) {
   // G7: the formulas at quota (the whole known history): named in the cue, kept out of the shots
   const atQuota = formulasAtQuota(ctx.ownOutputs, persona.quotaLexicon ?? persona.lexicon);
   const pressure = persona.formulaPressure ?? null;
-  const quotaCue = formulaHint(atQuota, pressure);
-  meta.hinted = [hintedFormulas(atQuota, pressure).map((t) => t.id)];
+  // G9: the first call names only the formulas under pressure or in the persona's recent outputs
+  const written = recentlyWritten(atQuota, ctx.ownOutputs);
+  // G9 (G8 REPORT §7 item 1, prevention first): the persona's recurring word pairs when its motif quota is used up
+  const motifs = motifsAtQuota({
+    // G9 review: the others' turns are the topic (post/pipeline.js motifCtx), never the persona's own
+    ownOutputs: ctx.ownOutputs, ownReplyParts: ctx.ownReplyParts, rate: persona.realRates?.motif ?? null, context: ctx.channelTexts,
+  }).map((p) => `« ${p} »`);
+  meta.motifHint = motifs.length;
+  // G9 repair 1 (G9 DEV check n° 1, one persona's top-3 first words at 0.545 for 0.265 real): prevention first — the
+  // first words one more message opening on which would break the opener diversity or the first-word quota
+  // (post/tics.js openersAtQuota), named in the same hint
+  const openers = openersAtQuota(ctx.ownOutputs, { top3: persona.realRates?.openerTop3 ?? null, shares: persona.realRates?.firstWords ?? null })
+    .map((w) => `« ${w} » en début de message`);
+  meta.openerHint = openers.length;
 
   // retrieval (§11.3): one embed call, BM25 alone if it fails
   /** @type {RetrievedShot[]} */
@@ -645,6 +707,9 @@ async function composeInner(claim, deps, meta) {
     ? { plan: claim.plan, changed: [] }
     : balanceForms(claim.plan, persona, ctx, deps.rng.fork('forms-balance', claim.id), { multi: claim.kind !== 'initiative' });
   // A11.1: a drawn emote alone the cap would reject (the persona's quota of emotes alone is used up) is asked as words
+  // G9 review: in the persona's own thread the plan stays as drawn — the cue quotes its message (ownThread), the length is
+  // the person's: on TRAIN their replies after one of their own messages (≥ 3 words, 4 turns before the one answered) are
+  // XS as often as the others (11 persons: 0.20–0.46 against 0.22–0.39; FIX9A dropped XS there, ≈ 13 points of XS lost)
   const basePlan = /** @type {PlanForm} */ (balanced.plan).emoteOnly && emoteCapReached(ctx.ownOutputs, persona.realRates ?? null)
     ? asText(balanced.plan) : balanced.plan;
   // G8 B: the session casing the reply continues (numbers only: own messages of the session, lowercase among them)
@@ -652,12 +717,19 @@ async function composeInner(claim, deps, meta) {
   meta.forms = {
     laugh: typeof basePlan.laugh === 'boolean' ? basePlan.laugh : null,
     emoji: typeof basePlan.emoji === 'boolean' ? basePlan.emoji : null,
+    question: typeof basePlan.question === 'boolean' ? basePlan.question : null,
     // G8 B: the messages the plan asks for, after the multi-message balance
     parts: basePlan.parts,
     // G8 repair 2: the length bucket, after the length balance
     bucket: basePlan.bucket,
     balanced: [...balanced.changed],
   };
+  // G9 repair 1: a question drawn — the person's question openers at quota (post/tics.js questionOpeners: « t'as … ? »
+  // at 0.5–0.9 % of the messages, the model's way to ask) are named like the formulas it wrote
+  const hintWritten = basePlan.question === true
+    ? new Set([...written, ...(persona.realRates?.questionOpeners ?? [])]) : written;
+  const quotaCue = formulaHint(atQuota, pressure, null, { written: hintWritten, extra: [...motifs, ...openers] });
+  meta.hinted = [hintedFormulas(atQuota, pressure, null, { written: hintWritten }).map((t) => t.id)];
   const plan = { ...basePlan, reasonText: liveReason(claim, ctx.anchor, persona, people, now) };
   // G8 repair 1: room for the plan's length (a per-message p99 left 40 tokens to a plan of 2 messages and 21–45 words)
   params.maxTokens = planMaxTokens(params.maxTokens, basePlan.bucket, config.generation);
@@ -689,6 +761,7 @@ async function composeInner(claim, deps, meta) {
     gapMarkerMin: config.transcript.gapMarkerMin,
     addresseeId: ctx.addresseeId,
     focus: ctx.focus,
+    ownThread: ctx.ownThread,
     extraCue: openerCue + extraCue,
     budgets: deps.budgets,
   });
@@ -755,9 +828,61 @@ async function composeInner(claim, deps, meta) {
     return again;
   };
   // A8.4: the claim's budget of persona calls may leave no room for this regeneration
+  /**
+   * G9 (live: 2 of 16 canary claims `silence:no-survivor`; G9 BASELINE: 8 of 255 DEV cases): when the claim's last call
+   * (and the first answer judged again) leaves no survivor, one of the person's own short replies for this ctxType
+   * (post/fallback.js, the index units), tried through the whole pipeline as the last call — the floor, the formula
+   * quotas and the person's short-reply cap hold; never after a reply the floor or the moderation refused. None passes:
+   * an addressed claim reacts with one of the person's reaction emojis for the message (Director: a reaction on the
+   * anchor), any other is silent.
+   * @returns {Promise<ComposeResult|null>}
+   */
+  const lastResort = async () => {
+    const refused = meta.post.some((p) => p.candidates.some((c) => String(c.reject ?? '').startsWith('safety'))
+      || p.blocked.some((b) => b.startsWith('moderation')));
+    if (refused) return null;
+    // G9 review: the last resort is no LLM call, so nothing reads the plan's noCommit cue — a habitual « ouais » or a 👍 to
+    // « tu viens ce soir ? » would commit the real person (A10.4 f): silence. An opener (initiative) has nobody waiting:
+    // silence rather than a stray « mdr » out of nowhere
+    if (claim.plan.noCommit || plan.noCommit || claim.kind === 'initiative') return null;
+    const r = deps.rng.fork('short-fallback', claim.id);
+    // G9 repair 1 (G9 DEV check n° 1: a persona's laughs at 3 in 24 replies for 1.9 due, one of them a short form « mdr »
+    // under a plan that drew no laugh): the forms that agree with the plan's laugh draw first (the balanced one), the
+    // others after them — a laugh still answers when nothing else passes
+    const drawnForms = drawShortForms(persona.shortForms ?? null, plan.ctxType, () => r.u());
+    const laughOk = (/** @type {string} */ t) => typeof plan.laugh !== 'boolean' || laughRe(true).test(t) === plan.laugh;
+    for (const text of [...drawnForms.filter(laughOk), ...drawnForms.filter((t) => !laughOk(t))]) {
+      /** @type {PlanForm} */
+      const fbPlan = {
+        ...asText(post.plan), bucket: 'XS', parts: 1, laugh: laughRe(true).test(text), emoji: false,
+        estChars: persona.stats.length?.medianCharsByBucket?.XS ?? post.plan.estChars,
+      };
+      delete fbPlan.question;
+      const res = await postProcess([text], { ...post, isRegen: true, plan: fbPlan, lengthBucket: 'XS' });
+      // G9 review (A7.7): the moderation unavailable is an immediate silence, never retried on the next short form
+      if (res.kind === 'silence' && res.reason === 'moderation-unavailable') return { kind: 'silence', reason: res.reason };
+      if (res.kind !== 'speak') continue;
+      meta.post.push({ ...res.meta, shortFallback: true });
+      meta.fallbackShort = true;
+      // the forms the pipeline enforced on the reply sent (the eval records them)
+      if (meta.forms) meta.forms = { ...meta.forms, laugh: fbPlan.laugh, emoji: false, parts: 1, bucket: 'XS', balanced: [...meta.forms.balanced, 'short-fallback'] };
+      return { kind: 'speak', parts: res.parts, candidateScore: res.candidateScore };
+    }
+    if (claim.cond !== 'addressed') return null;
+    const st = persona.stats.reactions;
+    const cls = st?.byClass[deps.reactClass ?? 'other'] ?? st?.byClass.other;
+    const emojis = (cls?.emojis ?? []).filter((e) => {
+      const m = /^:([A-Za-z0-9_]{2,32}):$/.exec(e.key);
+      return !m || Boolean(deps.guildEmojis && (deps.guildEmojis.has(m[1]) || deps.guildEmojis.has(e.key)));
+    });
+    const emoji = drawEmoji(emojis, r.u());
+    if (!emoji) return null;
+    meta.fallbackReaction = true;
+    return { kind: 'react', emoji };
+  };
   if (result.kind === 'regenerate' && meta.calls >= maxCalls) {
     const again = await firstAgain();
-    if (!again) return { kind: 'silence', reason: 'no-survivor' };
+    if (!again) return (await lastResort()) ?? { kind: 'silence', reason: 'no-survivor' };
     result = again;
   }
   if (result.kind === 'regenerate') {
@@ -784,7 +909,11 @@ async function composeInner(claim, deps, meta) {
     // G7 review: the hint is redrawn with the pressure the first call just added, without the formulas the cue suffix
     // already names (four other names instead of the same one twice)
     // G8 repair 1: the regeneration's hint names the opener formulas first, up to REGEN_HINT_FORMULAS labels
-    const second = prompt(formulaHint(atQuota, pressure, failed, { regen: true }) + result.cueSuffix, short);
+    // G9 repair 2: a short regeneration whose plan keeps several messages says them in its lead (post/pipeline.js
+    // regenCueFor: « en quelques mots » alone made one message of 11 in 13 such regenerations)
+    // (G9 repair 2 also tried naming the over-used first words and recurring pairs in the regeneration's hint: on 4
+    // personas the regenerations that failed again rose from 8 of 77 to 9 of 35 — not kept, REPAIR-2 §3)
+    const second = prompt(formulaHint(atQuota, pressure, failed, { regen: true }) + regenCueFor(result.cueSuffix, short.parts), short);
     meta.hinted?.push([...hintedFormulas(atQuota, pressure, failed, { regen: true }).map((t) => t.id), ...failed]);
     const temperature = Math.min(2, params.temperature + result.temperatureBump);
     const regenPlan = regenOf(post.plan);
@@ -798,6 +927,11 @@ async function composeInner(claim, deps, meta) {
       const again = await firstAgain();
       if (again) result = again;
     }
+    // G9: still no survivor: the person's short reply, else (addressed) a reaction (lastResort)
+    if ((result.kind === 'silence' && result.reason === 'no-survivor') || result.kind === 'regenerate') {
+      const fb = await lastResort();
+      if (fb) return fb;
+    }
     if (result.kind === 'regenerate') return { kind: 'silence', reason: 'no-survivor' };
   }
   if (result.kind === 'speak') {
@@ -809,6 +943,30 @@ async function composeInner(claim, deps, meta) {
   if (result.kind === 'react') return { kind: 'react', emoji: result.emoji };
   return { kind: 'silence', reason: result.kind === 'silence' ? result.reason : 'no-survivor' };
 }
+
+/** G9: own turns among this many turns before the message answered make the persona's own thread. */
+const OWN_THREAD_TURNS = 4;
+
+/**
+ * G9 (G9 diag P2 §4: when the persona wrote in the last turns — 39 of 50 G8 cases for one persona —, it dropped its
+ * own argument for a dry word or a joke, coherence −0.86; P3 §5): the persona's last own message among the
+ * OWN_THREAD_TURNS turns before the message answered, when someone else wrote that message after it; null otherwise.
+ * @param {readonly Turn[]} visible  chronological
+ * @param {(t: Turn) => boolean} isOwn
+ * @param {Turn|null} focus  the message answered
+ * @returns {{ text: string }|null}
+ */
+function ownThreadOf(visible, isOwn, focus) {
+  if (!focus || isOwn(focus)) return null;
+  const i = visible.findIndex((t) => t.id === focus.id);
+  const before = (i >= 0 ? visible.slice(0, i) : visible).slice(-OWN_THREAD_TURNS);
+  const own = [...before].reverse().find((t) => isOwn(t));
+  // a laugh, a word or an emote is no idea to go on with
+  return own && countWords(own.text) >= OWN_THREAD_MIN_WORDS ? { text: own.text } : null;
+}
+
+/** G9: words the persona's own message needs to be a thread it continues. */
+const OWN_THREAD_MIN_WORDS = 3;
 
 /** G8: the buckets of a short reaction (the regeneration's length cue). */
 const SHORT_BUCKETS = /** @type {const} */ (['XS', 'S']);
@@ -883,6 +1041,8 @@ function balanceForms(plan, persona, ctx, rng, o = {}) {
   const forms = balancePlanForms(plan, {
     laugh: fr(cell.laugh, overall.laugh),
     emoji: fr(cell.emoji, overall.emoji),
+    // G9: the question draw, balanced like the laugh / emoji ones
+    question: fr(cell.question, /** @type {{ question?: number }} */ (overall).question),
     multi,
     replyParts: ctx.ownReplyParts,
     history: formHistory(ctx.ownOutputs, ctx.ownReplyParts),
@@ -971,6 +1131,8 @@ function postContext(claim, deps, ctx, shots) {
     casing: persona.casingModel ? { model: persona.casingModel, history: ctx.casingHistory } : null,
     addressee: ctx.addressee,
     realRates: persona.realRates ?? null,
+    // G9: the bible's words the person seldom writes (post/lore.js)
+    bibleWords: persona.bibleWords ?? null,
     copyset: persona.retriever?.copyset ?? null,
     shots: shots.map((s) => ({ target: s.target })),
     assistantese: LEXICONS.assistantese.terms,
@@ -1005,6 +1167,7 @@ function postContext(claim, deps, ctx, shots) {
 }
 
 module.exports = {
-  compose, callParams, maxTokensFor, planMaxTokens, regenSeed, gatherContext, plainOutput, liveReason, formulaHint, hintedFormulas,
+  ownThreadOf, OWN_THREAD_TURNS,
+  compose, callParams, maxTokensFor, planMaxTokens, regenSeed, gatherContext, plainOutput, liveReason, formulaHint, hintedFormulas, recentlyWritten,
   recordFormulaPressure, balanceForms, shortReactionPlan, STOP, HISTORY, HINT_FORMULAS, REGEN_HINT_FORMULAS, TOKENS_PER_WORD,
 };

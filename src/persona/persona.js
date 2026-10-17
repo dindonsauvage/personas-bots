@@ -18,12 +18,16 @@ const { renderStyleCard } = require('./styleCard');
 const { Retriever } = require('./retrieval');
 const { realRates } = require('../post/repetition');
 const { realEchoShare } = require('../post/echo');
-const { styleRates, planStats } = require('../post/forms');
+const { styleRates, planStats, continuationLimit } = require('../post/forms');
 const { gifRepeatRate } = require('../post/gifs');
-const { openerTop3, firstWordOf, insertableTics } = require('../post/tics');
+const { motifRate } = require('../post/motifs');
+const { bibleWords, bibleWordShare } = require('../post/lore');
+const { shortForms } = require('../post/fallback');
+const { questionRates, measureVariants } = require('../post/idiolect');
+const { openerTop3, firstWordOf, insertableTics, firstWordShares, questionOpeners } = require('../post/tics');
 const { assistanteseHits, withNeDropped } = require('../post/score');
 const { LEXICONS } = require('../core/lexicons');
-const { fold, escapeRe } = require('../post/text');
+const { fold, escapeRe, ticText, ticTargetsEmote, maskEmotes, emojiTokenRe } = require('../post/text');
 
 /** @typedef {import('../post/repetition').RealRates} RealRates */
 /** @typedef {import('../post/forms').StyleRates} StyleRates */
@@ -114,6 +118,42 @@ function bibleTicRegex(forms) {
 const TIC_HALF_LIFE_MS = 540 * 86_400_000;
 
 /**
+ * G9 (G9 diag P2 §2: a mined tic « aaah » took 75 % of its TRAIN hits from the person's emote `:OUAAAAH:`, so its rate
+ * ran ×4 its spoken use, and the pipeline cut the emote as the tic): until step 06 mines the lexicon again (its rate now
+ * masks the emotes, persona/lexicon.js ticRate), each mined tic (no `mode`) not written for an emote has its rate
+ * scaled by its masked / raw hits on the person's index units (a tic no emote holds is left as is). No index: as is.
+ * @param {Lexicon|null} lexicon
+ * @param {Pick<Retriever, 'units'|'target'>|null} retriever
+ * @returns {Lexicon|null}
+ */
+function emoteFreeTicRates(lexicon, retriever) {
+  const units = retriever?.units ?? [];
+  if (!lexicon?.tics?.length || !units.length) return lexicon;
+  const lines = units.slice(-20_000).flatMap((u) => /** @type {Retriever} */ (retriever).target(u)).filter((l) => /:/.test(l));
+  if (!lines.length) return lexicon;
+  let changed = false;
+  const tics = lexicon.tics.map((t) => {
+    if (t.mode || ticTargetsEmote(t.regex)) return t;
+    let re;
+    try {
+      re = new RegExp(t.regex, 'i');
+    } catch {
+      return t;
+    }
+    const raw = lines.filter((l) => re.test(l)).length;
+    if (!raw) return t;
+    const masked = lines.filter((l) => re.test(maskEmotes(l))).length;
+    if (masked >= raw) return t;
+    // the lines without a ":" hold no emote: their hits are the same raw and masked
+    const plain = units.slice(-20_000).flatMap((u) => /** @type {Retriever} */ (retriever).target(u)).filter((l) => !/:/.test(l) && re.test(l)).length;
+    const scale = (plain + masked) / (plain + raw);
+    changed = true;
+    return { ...t, ratePerMsg: Math.round(t.ratePerMsg * scale * 1e6) / 1e6 };
+  });
+  return changed ? { ...lexicon, tics } : lexicon;
+}
+
+/**
  * The tics the post pipeline's quota applies (post/repetition.js): the mined lexicon's, plus the bible's formulas
  * (front matter `tics`, REPORT2 P1 item 7), each at its real rate per message measured on the person's index units
  * (each target line is a message; recency-weighted, half-life 540 days before the newest unit, as the stats); 0
@@ -126,6 +166,7 @@ const TIC_HALF_LIFE_MS = 540 * 86_400_000;
  * @returns {Lexicon|null}
  */
 function quotaLexiconOf(lexicon, tics, retriever, personId) {
+  lexicon = emoteFreeTicRates(lexicon, retriever);
   if (!tics.length) return lexicon;
   const units = retriever?.units ?? [];
   const newest = units.reduce((m, u) => Math.max(m, Number(u.ts) || 0), 0);
@@ -140,7 +181,8 @@ function quotaLexiconOf(lexicon, tics, retriever, personId) {
   const extra = tics.filter((t) => !formulaIds.has(fold(t.id))).map((t) => {
     const regex = bibleTicRegex(t.forms);
     const re = new RegExp(regex, 'i');
-    const hits = weighted.reduce((s, u) => s + u.w * u.lines.filter((l) => re.test(l)).length, 0);
+    // G9: custom emotes masked, as the post pipeline tests the tic (text.js ticText)
+    const hits = weighted.reduce((s, u) => s + u.w * u.lines.filter((l) => re.test(ticText(regex, l))).length, 0);
     return { id: t.id, regex, ratePerMsg: total > 0 ? hits / total : 0 };
   });
   const ids = new Set(extra.map((t) => fold(t.id)));
@@ -161,7 +203,8 @@ function quotaLexiconOf(lexicon, tics, retriever, personId) {
  * G8 B: also the GIF reuse rate and the openers' top-3 share, and the person's real messages (`lines`, the last 20,000
  * units in time order: where the tics the pipeline may add sit).
  * @param {Retriever} retriever
- * @returns {{ rates: RealRates, style: StyleRates|null, lines: string[] }}
+ * G9 B: also `recentLines`, the messages of the last VARIANT_RECENT_DAYS days of units (ownVariants).
+ * @returns {{ rates: RealRates, style: StyleRates|null, lines: string[], recentLines: string[], short: import('../post/fallback').ShortForms|null }}
  */
 function measureRealRates(retriever) {
   const replies = retriever.units.map((u) => ({ lines: retriever.target(u), ctxType: u.ctxType, ts: u.ts || null, kind: u.kind, id: u.id }));
@@ -178,17 +221,148 @@ function measureRealRates(retriever) {
   // G8 B: in time order, the GIF reuse rate and the openers' top-3 share (post/gifs.js, post/tics.js)
   const ordered = [...replies].filter((u) => u.ts).sort((a, b) => /** @type {number} */ (a.ts) - /** @type {number} */ (b.ts));
   const gifRepeat = gifRepeatRate(ordered.map((u) => u.lines));
+  const lastLines = ordered.slice(-20_000).flatMap((u) => u.lines);
   const top3 = openerTop3(/** @type {string[]} */ (ordered.flatMap((u) => u.lines.map(firstWordOf)).filter((w) => w !== null)));
   /** @type {RealRates} */
   const out = {
     ...rates,
     ...(echo.n ? { echo: echo.share } : {}),
     ...(assistantese !== null ? { assistantese } : {}),
-    ...(style ? { multi: style.multi, laughAt: style.laughAt, emojiAt: style.emojiAt } : {}),
+    // G9: the recent emoji repertoire (post/forms.js styleRates), where the post pipeline draws a reply's emoji
+    ...(style ? { multi: style.multi, laughAt: style.laughAt, emojiAt: style.emojiAt, emojis: style.emojis ?? [] } : {}),
     gifRepeat,
     openerTop3: top3,
+    // G9: the person's share of motif replies (post/motifs.js), the motif quota's rate
+    motif: motifRate(ordered.map((u) => u.lines)),
+    // G9: the person's first-word shares (post/tics.js openerWordQuota)
+    firstWords: firstWordShares(lastLines),
+    // G9: the words a continuation message of the person may have (post/forms.js continuationLimit)
+    contMax: continuationLimit(replies),
+    // G9: P(« ? » | a message opening on an interrogative word) (post/idiolect.js questionRates) and the share of messages
+    // with a comma (the style card)
+    qGivenInterrog: questionRates(lastLines),
+    comma: commaRate(lastLines),
+    // G9 B: how the person's messages end (the style card's end-of-message line for a person who punctuates)
+    endMarks: endMarkShares(lastLines),
   };
-  return { rates: out, style, lines: ordered.slice(-20_000).flatMap((u) => u.lines) };
+  // G9 B: the messages of the person's last VARIANT_RECENT_DAYS days of units (ownVariants: the variants as written now)
+  const newest = ordered.length ? /** @type {number} */ (ordered[ordered.length - 1].ts) : 0;
+  const recentLines = ordered.filter((u) => /** @type {number} */ (u.ts) >= newest - VARIANT_RECENT_DAYS * 86_400_000).flatMap((u) => u.lines);
+  return { rates: out, style, lines: lastLines, recentLines, short: shortForms(replies) };
+}
+
+/** G9 B: a family the person wrote at least this many times (step 06's raw counts) loses the forms they never wrote. */
+const VARIANT_OWN_MIN = 5;
+/** G9 B: the window (days before the newest unit) of the variants as the person writes them now… */
+const VARIANT_RECENT_DAYS = 365;
+/** …the uses of a family it needs… */
+const VARIANT_RECENT_MIN = 20;
+/** …and the total variation from the step-05 distribution above which the recent one is taken. */
+const VARIANT_DRIFT = 0.15;
+/** G9 B: uses a family needs on the index lines to be measured there (a family step 05 lacks, a form added since). */
+const VARIANT_MEASURE_MIN = 10;
+/** G9 B: a form added to core/lexicons/variants.json since the data was built takes the measured family from this share. */
+const VARIANT_NEW_FORM_MIN = 0.05;
+
+/** @param {string} f a variant spelling, compared lowercase with plain apostrophes */
+const variantKey = (f) => String(f).toLowerCase().replace(/’/g, "'").replace(/\s+/g, ' ').trim();
+
+/**
+ * Total variation between two distributions over spellings.
+ * @param {Record<string, number>} a @param {Record<string, number>} b
+ */
+function totalVariation(a, b) {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  let s = 0;
+  for (const k of keys) s += Math.abs((a[k] ?? 0) - (b[k] ?? 0));
+  return s / 2;
+}
+
+/**
+ * G9 B (G9 diags P4 §6, P5 §5, P6 §5, P7 §3): the variant families as the person writes them. Step 05
+ * shrinks each family toward the server with 50 pseudo-uses, so a person who uses an expression a handful of times gets
+ * the server's spellings (one persona: « svp » 0.89 for 0 of 6 real uses, « y'avait » 0.68 for 0 of 8), and a 540-day
+ * half-life keeps old habits (another: apostrophes dropped at 0.30, at 0.01 to 0.07 in the last train year). In order:
+ * 1. a family the person wrote ≥ VARIANT_OWN_MIN times (step 06's raw shares, `lexicon.variants` / `variantN`) loses the
+ *    spellings they never wrote (renormalized);
+ * 2. a family step 05 lacks (added to core/lexicons/variants.json since), or holding a spelling added since that the
+ *    person uses (≥ VARIANT_NEW_FORM_MIN), is measured on the index lines (≥ VARIANT_MEASURE_MIN uses);
+ * 3. a family the person wrote ≥ VARIANT_RECENT_MIN times in the last VARIANT_RECENT_DAYS days of units, whose recent
+ *    distribution is ≥ VARIANT_DRIFT away (total variation), takes the recent one.
+ * The families measured at load (2, 3) are returned in `measured` (the style card trusts them as the person's own).
+ * @param {Record<string, Record<string, number>>|undefined} stats  step 05's variants
+ * @param {{ variants?: Record<string, Record<string, number>>, variantN?: Record<string, number> }|null} raw  step 06's
+ * @param {readonly string[]} lines  the person's real messages (index units, the last 20,000)
+ * @param {readonly string[]} recentLines  those of the last VARIANT_RECENT_DAYS days
+ * @returns {{ variants: Record<string, Record<string, number>>, measured: Set<string> }}
+ */
+function ownVariants(stats, raw, lines, recentLines) {
+  /** @type {Record<string, Record<string, number>>} */
+  const out = { ...(stats ?? {}) };
+  /** @type {Set<string>} */
+  const measured = new Set();
+  const families = LEXICONS.variants.variants;
+  const round4 = (/** @type {number} */ x) => Math.round(x * 10_000) / 10_000;
+  // 1. spellings the person never wrote
+  for (const [canon, dist] of Object.entries(out)) {
+    const r = raw?.variants?.[canon];
+    if (!r || (raw?.variantN?.[canon] ?? 0) < VARIANT_OWN_MIN) continue;
+    const written = new Set(Object.entries(r).filter(([, p]) => p > 0).map(([f]) => variantKey(f)));
+    const kept = Object.entries(dist).filter(([f]) => written.has(variantKey(f)));
+    const z = kept.reduce((s, [, p]) => s + p, 0);
+    if (!kept.length || kept.length === Object.keys(dist).length || !(z > 0)) continue;
+    out[canon] = Object.fromEntries(kept.map(([f, p]) => [f, round4(p / z)]));
+  }
+  // 2. families and spellings added since the data was built
+  const all = lines.length ? measureVariants(lines, families, { minN: VARIANT_MEASURE_MIN }) : {};
+  for (const [canon, dist] of Object.entries(all)) {
+    const known = new Set([...Object.keys(stats?.[canon] ?? {}), ...Object.keys(raw?.variants?.[canon] ?? {})].map(variantKey));
+    const fresh = !(canon in out) || Object.entries(dist).some(([f, p]) => p >= VARIANT_NEW_FORM_MIN && !known.has(variantKey(f)));
+    if (!fresh) continue;
+    out[canon] = dist;
+    measured.add(canon);
+  }
+  // 3. the variants as the person writes them now
+  const recent = recentLines.length ? measureVariants(recentLines, families, { minN: VARIANT_RECENT_MIN }) : {};
+  for (const [canon, dist] of Object.entries(recent)) {
+    if (out[canon] && totalVariation(out[canon], dist) < VARIANT_DRIFT) continue;
+    out[canon] = dist;
+    measured.add(canon);
+  }
+  return { variants: out, measured };
+}
+
+/**
+ * G9 B (G9 diag P4 §1: one person ends 25 % of their messages with « ! » and 14 % hold « … », the bot none — the
+ * style card said « Point final : presque toujours »): the shares of the person's messages (with words) ending with « . »,
+ * « ! », « ? », « … » (or "..."), or nothing, trailing emojis left out; null with fewer than 50 messages.
+ * @param {readonly string[]} lines
+ * @returns {{ period: number, excl: number, question: number, ellipsis: number, none: number }|null}
+ */
+function endMarkShares(lines) {
+  const texts = lines.map((l) => String(l ?? '').replace(emojiTokenRe(), ' ').trim()).filter((l) => /[\p{L}\p{N}]/u.test(l));
+  if (texts.length < 50) return null;
+  const c = { period: 0, excl: 0, question: 0, ellipsis: 0, none: 0 };
+  for (const t of texts) {
+    if (/!\s*$/.test(t)) c.excl++;
+    else if (/\?\s*$/.test(t)) c.question++;
+    else if (/(?:…|\.\.)\s*$/.test(t)) c.ellipsis++;
+    else if (/\.\s*$/.test(t)) c.period++;
+    else c.none++;
+  }
+  const r = (/** @type {number} */ k) => Math.round((k / texts.length) * 10_000) / 10_000;
+  return { period: r(c.period), excl: r(c.excl), question: r(c.question), ellipsis: r(c.ellipsis), none: r(c.none) };
+}
+
+/**
+ * G9: the share of the person's messages (with words) that hold a comma before a space.
+ * @param {readonly string[]} lines
+ * @returns {number|null}  null with fewer than 50 messages
+ */
+function commaRate(lines) {
+  const texts = lines.filter((l) => /[\p{L}\p{N}]/u.test(String(l ?? '')));
+  if (texts.length < 50) return null;
+  return Math.round((texts.filter((l) => /,\s/.test(l)).length / texts.length) * 10_000) / 10_000;
 }
 
 /**
@@ -198,14 +372,16 @@ function measureRealRates(retriever) {
  * @param {StyleRates|null} style
  */
 function replyFormsOf(rates, style) {
-  /** @type {Record<string, { n?: number, emoteOnly?: number, gif?: number, laugh?: number, emoji?: number }>} */
+  /** @type {Record<string, { n?: number, emoteOnly?: number, gif?: number, laugh?: number, emoji?: number, question?: number }>} */
   const byCtx = {};
   for (const [k, c] of Object.entries(rates.byCtx)) byCtx[k] = { ...c };
-  for (const [k, c] of Object.entries(style?.byCtx ?? {})) byCtx[k] = { ...(byCtx[k] ?? {}), laugh: c.laugh, emoji: c.emoji };
+  for (const [k, c] of Object.entries(style?.byCtx ?? {})) {
+    byCtx[k] = { ...(byCtx[k] ?? {}), laugh: c.laugh, emoji: c.emoji, ...(typeof c.question === 'number' ? { question: c.question } : {}) };
+  }
   return {
     emoteOnly: rates.emoteOnly,
     gif: rates.gif,
-    ...(style ? { laugh: style.laugh, emoji: style.emoji } : {}),
+    ...(style ? { laugh: style.laugh, emoji: style.emoji, ...(typeof style.question === 'number' ? { question: style.question } : {}) } : {}),
     byCtx,
   };
 }
@@ -225,6 +401,8 @@ class PersonaRuntime {
    * @param {GifBank|null} [o.gifs]
    * @param {GlobalStats|null} [o.globalStats]
    * @param {Denylist|null} [o.denylist]
+   * @param {((word: string) => boolean)|null} [o.isName]  G9: a word that is a person's name (People.matchNames), left out
+   *   of the bible keywords (post/lore.js)
    */
   constructor(o) {
     this.cfg = o.cfg;
@@ -234,6 +412,8 @@ class PersonaRuntime {
     this.pronoun = o.pronoun;
     const retriever = o.retriever ?? null;
     const measured = retriever ? measureRealRates(retriever) : null;
+    // G9 B: the variant families as the person writes them (ownVariants)
+    const owned = measured ? ownVariants(o.stats.variants, o.lexicon ?? null, measured.lines, measured.recentLines) : null;
     /**
      * A11.1: the person's real reply rates (an emote alone, a GIF, each short reply), measured once on the index units
      * (their real replies; the eval index holds the train split only); null without an index. The emote-only and GIF
@@ -258,6 +438,11 @@ class PersonaRuntime {
         ...planStats(o.stats, this.styleRates),
         rates: /** @type {PersonStats['rates']} */ ({ ...o.stats.rates, emoteOnly: this.realRates.emoteOnly }),
         replyForms: replyFormsOf(this.realRates, this.styleRates),
+        // G9 (G9 diag P1 §7: « faut » opened 5.1 % of one bot's replies, 0.01 % of its person's — who keeps the « il »
+        // 92 % of the time): the variant families of core/lexicons/variants.json that step 05's stats do not have yet
+        // (added after the stats ran), measured on the person's index units. G9 B: and step 05's families as the person
+        // writes them (ownVariants: no spelling they never wrote, the spellings added since, the recent ones)
+        variants: owned?.variants ?? o.stats.variants,
       })
       : o.stats;
     this.bible = o.bible;
@@ -271,6 +456,9 @@ class PersonaRuntime {
     // G8 B: the tics the post pipeline may add when the persona uses them below the person's rate (post/tics.js), and
     // where the person puts them (the index units); none without an index
     if (this.realRates && measured) this.realRates = { ...this.realRates, insertTics: insertableTics(this.quotaLexicon, measured.lines) };
+    // G9 repair 1: the opener formulas the person mostly opens a question with (post/tics.js questionOpeners): the first
+    // call's hint names those at quota when the plan draws a question
+    if (this.realRates && measured) this.realRates = { ...this.realRates, questionOpeners: questionOpeners(this.quotaLexicon, measured.lines) };
     /**
      * G8 B: the session casing (post/forms.js applySessionCasing): step 15's P(lowercase | the session's last messages),
      * a session's first message at the plan's lowercase-start rate; null without step 15's table.
@@ -292,8 +480,27 @@ class PersonaRuntime {
      * @type {readonly string[]}
      */
     this.extraDeny = Object.freeze([...new Set(o.cfg.safety?.extraDeny ?? [])]);
+    /**
+     * G9: the words of the bible the person seldom writes, with their rate on the index units (post/lore.js bibleWords):
+     * the post pipeline's bible-word quota; null without an index.
+     * @type {Map<string, number>|null}
+     */
+    this.bibleWords = measured ? bibleWords(o.bible, measured.lines, { isName: o.isName ?? undefined }) : null;
+    // G9 repair 2: the person's share of messages holding any of those words (post/lore.js loreQuota: the set at that share)
+    if (this.realRates && measured && this.bibleWords) this.realRates = { ...this.realRates, bibleShare: bibleWordShare(this.bibleWords, measured.lines) };
+    /**
+     * G9: the person's short replies by ctxType (post/fallback.js), the composer's last resort when no candidate survives;
+     * null without an index.
+     * @type {import('../post/fallback').ShortForms|null}
+     */
+    this.shortForms = measured?.short ?? null;
     /** §10.2 style card, computed once */
-    this.styleCard = renderStyleCard(this.stats, this.lexicon);
+    // G9 B: the end-of-message marks of a person who punctuates, and the person's own uses of each variant family (step
+    // 06's counts; a family measured at load counts as theirs): the card names no variant the server's prior made up
+    const variantN = this.lexicon?.variantN
+      ? { ...this.lexicon.variantN, ...Object.fromEntries([...(owned?.measured ?? [])].map((c) => [c, Number.MAX_SAFE_INTEGER])) }
+      : null;
+    this.styleCard = renderStyleCard(this.stats, this.lexicon, { comma: this.realRates?.comma ?? null, endMarks: this.realRates?.endMarks ?? null, variantN });
     /**
      * G7 review: formula id → recent `tic-quota` rejections of this persona's candidates (decayed; in memory, per
      * process). The composer names the formulas the model keeps writing first in its "évite : …" hint (composer.js
@@ -409,6 +616,7 @@ class PersonaRuntime {
       gifs,
       globalStats,
       denylist,
+      isName: (w) => people.matchNames(w).length > 0,
     });
   }
 
@@ -418,4 +626,4 @@ class PersonaRuntime {
   }
 }
 
-module.exports = { PersonaRuntime, DEFAULT_PATHS, bibleTicRegex, quotaLexiconOf };
+module.exports = { PersonaRuntime, DEFAULT_PATHS, bibleTicRegex, quotaLexiconOf, emoteFreeTicRates, ownVariants, endMarkShares };

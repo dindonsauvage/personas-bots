@@ -6,7 +6,7 @@
  * Text = the message without media placeholders and URLs (core/scene.analyzeTurn `content`).
  */
 const { countWords, emojiTokens } = require('../../../src/post/text');
-const { laughRe } = require('../../../src/post/idiolect');
+const { laughRe, longerHeadRe } = require('../../../src/post/idiolect');
 const { LEXICONS } = require('../../../src/core/lexicons');
 const { foldText } = require('../../../src/core/normalize');
 
@@ -48,6 +48,20 @@ const VARIANT_RE = new RegExp(`(?<![\\p{L}\\p{N}'])(?:${[...VARIANT_FORMS.keys()
   .map((f) => f.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&').replace(/ /g, '\\s+')).join('|')})(?![\\p{L}\\p{N}'])`, 'gu');
 
 /**
+ * G9: the folded form `k` of the family `canon` ends a longer form of it whose head `before` ends with. G9 review: the
+ * head may be followed by clitics (« il me faut », « il n'en faut ») — src/post/idiolect.js longerHeadRe, the idiolect's rule.
+ * @param {string} k @param {string} canon @param {string} before
+ */
+function heldByLonger(k, canon, before) {
+  const b = before.replace(/\s+/g, ' ');
+  for (const f of [canon, ...(LEXICONS.variants.variants[canon] ?? [])]) {
+    const g = foldText(f).replace(/\s+/g, ' ').trim();
+    if (g.length > k.length && g.endsWith(` ${k}`) && longerHeadRe(g.slice(0, g.length - k.length)).test(b)) return true;
+  }
+  return false;
+}
+
+/**
  * Canonical form → spelling of each variant occurrence (one-letter forms like "c" only before a word, as in
  * idiolect.applyVariants).
  * @param {string} folded
@@ -60,6 +74,9 @@ function variantHits(folded) {
     const k = m[0].replace(/\s+/g, ' ');
     if (k.length === 1 && !/^\s+\p{L}/u.test(folded.slice((m.index ?? 0) + 1))) continue;
     const v = VARIANT_FORMS.get(k);
+    // G9: a short form that ends a longer form of its family, with the rest of it in front ("s'il faut": the "il" elided
+    // onto "s'"), is that longer form: not a variant (the idiolect leaves it as written, post/idiolect.js heldByLongerForm)
+    if (v && heldByLonger(k, v.canon, folded.slice(0, m.index ?? 0))) continue;
     if (v) out.push([v.canon, v.form]);
   }
   return out;

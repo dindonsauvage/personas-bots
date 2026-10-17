@@ -71,6 +71,8 @@ const EMOJI_GROUPS = [
  * @typedef {object} IdiolectOptions
  * @property {boolean} [banter]  ALLCAPS / elongated laugh forms are allowed only in banter
  * @property {Record<string, string>} [inlineEmojiMap]  standard shortcode → unicode (GlobalStats.inlineEmojiMap)
+ * @property {number|null} [qGivenInterrog]  G9: the person's P(« ? » | a message opening on an interrogative word)
+ *   (questionRates): such a line without one gets it at that rate (resampleEndPunct)
  */
 
 /**
@@ -94,7 +96,7 @@ function idiolect(lines, stats, _lexicon, rng, opts = {}) {
     l = tidy(l);
     if (!l) return [];
     l = resampleCasing(l, stats.casing.lowerStart, r.fork('case').u());
-    l = resampleEndPunct(l, stats.punct, r.fork('punct'));
+    l = resampleEndPunct(l, stats.punct, r.fork('punct'), opts.qGivenInterrog ?? null);
     l = setApostrophes(l, r.fork('apostrophe').u() < stats.punct.curlyApostrophe);
     return [l];
   });
@@ -162,12 +164,109 @@ function applyVariants(line, matcher, variants, rng) {
     // A one-letter form ("c" for "c'est") only counts in lowercase and before a word: not "plan C", not "le c."
     if (m.length === 1 && (m !== m.toLowerCase() || !/^\s+\p{L}/u.test(whole.slice(offset + 1)))) return m;
     const canon = matcher.formToCanon.get(normApos(m));
+    // G9: a short form that ends a longer form of its family, written with the rest of it in front ("s'il faut": the
+    // "il" elided onto "s'"), is the longer form already: left as written (never "s'il il faut")
+    if (canon !== undefined && heldByLongerForm(normApos(m), canon, variants[canon], whole.slice(0, offset))) return m;
+    // G9 review: « s il faut » (« s'il » without its apostrophe) never loses its « il » (« s faut »)
+    if (elidedSubjectBefore(normApos(m), whole.slice(0, offset))) return m;
     const dist = canon === undefined ? {} : variants[canon];
     /** @type {Record<string, number>} */
     const usable = Object.fromEntries(Object.entries(dist).filter(([, p]) => p >= VARIANT_MIN_P));
     const v = drawWeighted(usable, rng.fork(k++).u());
     return v === null ? m : matchCase(m, v);
   });
+}
+
+/**
+ * G9: a match `form` of the family `canon` is the tail of a longer form of the same family whose head the text before it
+ * ends with ("faut" after "s'il " — "il faut").
+ * @param {string} form  normalized (normApos)
+ * @param {string} canon
+ * @param {Record<string, number>|undefined} dist
+ * @param {string} before  the text before the match
+ */
+function heldByLongerForm(form, canon, dist, before) {
+  const b = normApos(before);
+  for (const f of [canon, ...Object.keys(dist ?? {})]) {
+    const g = normApos(f);
+    if (g.length > form.length && g.endsWith(` ${form}`) && longerHeadRe(g.slice(0, g.length - form.length)).test(b)) return true;
+  }
+  return false;
+}
+
+/**
+ * G9 review (« il me faut » became « il me il faut », « il ne faut pas » « il ne il faut pas »: the head of the longer form
+ * is often separated from its tail by clitic pronouns or the negation): the clitics that may sit between them.
+ */
+const HEAD_CLITICS = "(?:(?:ne|n|me|m|te|t|se|s|lui|nous|vous|leur|le|la|les|l|en|y)(?:\\s+|'\\s*))*";
+/** @type {Map<string, RegExp>} */
+const HEAD_RE = new Map();
+
+/**
+ * G9 review: the text before a short form ends with the head of a longer form of its family (« il ») — the head written
+ * as a word of its own or elided onto the word before (« s'il », « qu'il »), then any clitics (« il me », « il n'en »).
+ * @param {string} head  the longer form minus its short tail (« il »), normalized (normApos)
+ * @returns {RegExp}
+ */
+function longerHeadRe(head) {
+  const h = head.trim();
+  let re = HEAD_RE.get(h);
+  if (!re) {
+    re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(h).replace(/ /g, '\\s+')}(?:\\s+|'\\s*)${HEAD_CLITICS}$`, 'iu');
+    HEAD_RE.set(h, re);
+  }
+  return re;
+}
+
+/**
+ * G9 review (« s il faut », the apostrophe of « s'il » left out, became « s faut »; « s il y a » « s y'a »): a form opening on
+ * the subject « il » right after a word it is elided onto (« s », « qu ») is left as written.
+ * @param {string} form  the matched form (normApos)
+ * @param {string} before  the text before it
+ */
+function elidedSubjectBefore(form, before) {
+  return /^il(?:\s|$)/iu.test(form) && /(?<![\p{L}\p{N}])(?:s|qu)\s+$/iu.test(before);
+}
+
+/**
+ * G9: the person's shares of the variant families of `families` (canonical → its variants, core/lexicons/variants.json)
+ * on their real messages, for the families with at least `minN` occurrences (canonical form included) — the families
+ * step 05's stats do not have yet (a family added to the lexicon after the stats ran: "il faut" → "faut").
+ * @param {readonly string[]} lines  the person's real messages
+ * @param {Readonly<Record<string, readonly string[]>>} families
+ * @param {{ minN?: number }} [o]
+ * @returns {Record<string, Record<string, number>>}
+ */
+function measureVariants(lines, families, o = {}) {
+  /** @type {Record<string, Record<string, number>>} */
+  const dists = {};
+  for (const [canon, forms] of Object.entries(families)) dists[canon] = Object.fromEntries([canon, ...forms].map((f) => [f, 1]));
+  const matcher = variantMatcher(dists);
+  if (!matcher) return {};
+  /** @type {Map<string, Map<string, number>>} */
+  const counts = new Map();
+  for (const line of lines) {
+    for (const m of String(line ?? '').matchAll(matcher.re)) {
+      const text = m[0];
+      const offset = m.index ?? 0;
+      if (text.length === 1 && (text !== text.toLowerCase() || !/^\s+\p{L}/u.test(line.slice(offset + 1)))) continue;
+      const canon = matcher.formToCanon.get(normApos(text));
+      if (canon === undefined || heldByLongerForm(normApos(text), canon, dists[canon], line.slice(0, offset))) continue;
+      const form = [canon, ...(families[canon] ?? [])].find((f) => normApos(f) === normApos(text)) ?? canon;
+      const c = counts.get(canon) ?? new Map();
+      c.set(form, (c.get(form) ?? 0) + 1);
+      counts.set(canon, c);
+    }
+  }
+  /** @type {Record<string, Record<string, number>>} */
+  const out = {};
+  for (const [canon, c] of counts) {
+    const n = [...c.values()].reduce((a, b) => a + b, 0);
+    if (n < (o.minN ?? 20)) continue;
+    // every form of the family, the unused ones at 0: the idiolect matches them, and redraws them into the person's
+    out[canon] = Object.fromEntries([canon, ...(families[canon] ?? [])].map((f) => [f, Math.round(((c.get(f) ?? 0) / n) * 10_000) / 10_000]));
+  }
+  return out;
 }
 
 /**
@@ -308,8 +407,16 @@ function resampleCasing(line, lowerStart, u) {
  * @param {string} line
  * @param {PersonStats['punct']} punct
  * @param {Rng} rng
+ * @param {number|null} [qGivenInterrog]  G9: the person's P(« ? » | a message opening on an interrogative word); null: no rule
  */
-function resampleEndPunct(line, punct, rng) {
+function resampleEndPunct(line, punct, rng, qGivenInterrog = null) {
+  // G9 (G9 diag P1 §4: the bot's lines opening on « pourquoi / c'est quoi » ended without « ? » 15 times in 16, the
+  // person's 74 % with one; 2.8 % of the generated replies held a « ? » for 16.6 % real, 11 personas): a line opening on
+  // an interrogative word and ending on a word gets one at the person's P(? | interrogative), spaced as theirs
+  if (typeof qGivenInterrog === 'number' && INTERROGATIVE_START_RE.test(line) && /[\p{L}\p{N}]$/u.test(line)
+    && !endsWithLaughOrUrl(line) && rng.fork('q-interrog').u() < qGivenInterrog) {
+    return line + (rng.fork('qspace').u() < punct.spaceBeforeQ ? ' ' : '') + '?';
+  }
   const q = /\s*(\?+)$/.exec(line);
   if (q) {
     const body = line.slice(0, q.index);
@@ -332,6 +439,30 @@ function resampleEndPunct(line, punct, rng) {
   if (/(?<![.…])\.$/.test(line)) return keep || line.length === 1 ? line : line.slice(0, -1).trimEnd();
   if (keep && /[\p{L}\p{N}]$/u.test(line) && !endsWithLaughOrUrl(line)) return `${line}.`;
   return line;
+}
+
+/**
+ * G9: a message opening on an interrogative word (pourquoi, comment, c'est quoi, qui, où, quand, combien, est-ce,
+ * qu'est-ce, quel…) — the class P(? | interrogative) is measured on (questionRates).
+ */
+const INTERROGATIVE_START_RE = /^\s*(?:pourquoi|pk|pq|comment|c['’]?est\s+quoi|qui|o[uù]|quand|combien|est[- ]ce|qu['’]est[- ]ce|quel(?:le)?s?)(?![\p{L}\p{N}])/iu;
+
+/**
+ * G9: P(« ? » | a message opening on an interrogative word) over the person's real messages; null with fewer than 20
+ * such messages.
+ * @param {readonly string[]} lines  the person's real messages
+ * @returns {number|null}
+ */
+function questionRates(lines) {
+  let n = 0;
+  let q = 0;
+  for (const l of lines) {
+    const t = String(l ?? '').trim();
+    if (!INTERROGATIVE_START_RE.test(t)) continue;
+    n++;
+    if (/\?\s*$/.test(t)) q++;
+  }
+  return n >= 20 ? Math.round((q / n) * 10_000) / 10_000 : null;
 }
 
 /** @param {string} line */
@@ -363,6 +494,12 @@ module.exports = {
   resampleCasing,
   resampleEndPunct,
   setApostrophes,
+  questionRates,
+  measureVariants,
+  heldByLongerForm,
+  longerHeadRe,
+  elidedSubjectBefore,
+  INTERROGATIVE_START_RE,
   LAUGH_SRC,
   LAUGH_EMOJI_SRC,
   laughRe,

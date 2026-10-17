@@ -49,8 +49,8 @@
  */
 
 const { countWords, bucketOf, isGifSlot, isEmoteOnly, emojiTokenRe, emojiTokens, emojiKey, drawWeighted, tidy, BUCKETS } = require('./text');
-const { laughRe, calmForms, EMOJI_MIN_P, LAUGH_EMOJI_SRC } = require('./idiolect');
-const { removePureTic, formulaAllowance, FORMULA_WINDOW, TIC_RATIO_MAX } = require('./repetition');
+const { laughRe, calmForms, EMOJI_MIN_P, LAUGH_EMOJI_SRC, INTERROGATIVE_START_RE } = require('./idiolect');
+const { removePureTic, formulaAllowance, ticHit, FORMULA_WINDOW, TIC_RATIO_MAX } = require('./repetition');
 
 /** @typedef {import('../types').PersonStats} PersonStats */
 /** @typedef {import('../types').Plan} Plan */
@@ -88,6 +88,7 @@ const CTX_TYPES = Object.freeze(['question_to_me', 'addressed', 'group_q', 'medi
  * @property {boolean} text  it has words (not a GIF alone, not an emote alone)
  * @property {boolean} laugh  a laugh token (laughRe with the emoji runs) in one of its text messages
  * @property {boolean} emoji  an emoji token in a text reply
+ * @property {boolean} [question]  G9: a « ? » in one of its text messages (a text reply)
  * @property {number} parts  messages, 1–4 (GIF slots count: they are messages)
  * @property {boolean} multi  ≥ 2 messages
  * @property {number} words
@@ -95,6 +96,7 @@ const CTX_TYPES = Object.freeze(['question_to_me', 'addressed', 'group_q', 'medi
  * @property {number} cased  messages starting with a letter that has a case
  * @property {'alone'|'start'|'end'|'inside'|null} laughAt  where its first laugh sits
  * @property {'alone'|'start'|'end'|'inside'|null} emojiAt  G8: where its first emoji sits (a reply with words)
+ * @property {string[]} [emojiKeys]  G9: the keys of its emojis (a reply with words; emojiKey)
  */
 
 /**
@@ -117,6 +119,10 @@ function replyStyleOf(lines) {
   return {
     text,
     laugh: text && texts.some((l) => laughRe(true).test(l)),
+    // G9 repair 1: a « ? » or a message opening on an interrogative word — the person's own questions without a « ? »
+    // (P(? | interrogative) 0.21–0.66 on TRAIN) count, so do the persona's whose « ? » idiolect dropped at the person's
+    // rate: the same definition on both sides of the balance (styleRates, formHistory)
+    question: text && texts.some((l) => /\?/.test(l) || INTERROGATIVE_START_RE.test(l)),
     emoji: text && texts.some((l) => emojiTokens(l).length > 0),
     parts: Math.min(4, kept.length),
     multi: kept.length >= 2,
@@ -125,6 +131,7 @@ function replyStyleOf(lines) {
     cased,
     laughAt: text ? laughPosition(texts) : null,
     emojiAt: text ? emojiPosition(texts) : null,
+    emojiKeys: text ? texts.flatMap((l) => emojiTokens(l).map((t) => t.key)) : [],
   };
 }
 
@@ -175,16 +182,19 @@ function laughPosition(texts) {
  * @property {number} w  their summed recency weight (the confidence of the recent rates)
  * @property {number} laugh  share of the text replies with a laugh
  * @property {number} emoji  share of the text replies with an emoji
+ * @property {number} [question]  G9: share of the text replies with a « ? »
  * @property {number} multi  share of the replies of ≥ 2 messages
  * @property {number|null} lowerStart  share of the messages starting lowercase (null: no message starts with a letter)
  * @property {{ alone: number, start: number, end: number }} laughAt  where the laughs sit (inside a sentence left out)
  * @property {{ alone: number, start: number, end: number, inside: number }} emojiAt  G8: where the emojis of the replies
  *   with words sit (DEFAULT_EMOJI_AT without any)
- * @property {Record<string, { n: number, w: number, laugh: number, emoji: number, multi: number }>} byCtx  per ctxType,
+ * @property {Record<string, { n: number, w: number, laugh: number, emoji: number, multi: number, question?: number }>} byCtx  per ctxType,
  *   shrunk toward the overall rates (CTX_PRIOR)
  * @property {Record<string, number[]>} buckets  P(XS..XL | ctxType), shrunk toward the overall distribution
  * @property {number[]} bucketsAll  P(XS..XL)
  * @property {Record<string, { w: number, p: number[] }>} partsByBucket  P(1..4 messages | bucket) and its weight
+ * @property {{ key: string, p: number }[]} [emojis]  G9: the emojis of the person's recent replies with words and their
+ *   shares (recency-weighted, unicode and custom; p ≥ EMOJI_REPERTOIRE_MIN)
  * @property {Record<string, number|null>} [wordsByBucket]  G8 repair 2: the mean words of the person's replies of each
  *   length bucket (recency-weighted, replies with words; null: none): the cue's target length (persona/promptBuilder.js)
  */
@@ -244,7 +254,7 @@ function styleRates(replies, o = {}) {
   const hl = effectiveHalfLife(ages, o.halfLifeMs ?? STYLE_HALF_LIFE_MS, o.minWeight ?? STYLE_MIN_WEIGHT);
   const weightOf = (/** @type {number|null} */ ts) => (ts !== null && Number.isFinite(newest) && Number.isFinite(hl) && hl > 0
     ? 0.5 ** (Math.max(0, newest - ts) / hl) : 1);
-  const acc = () => ({ n: 0, w: 0, wText: 0, laugh: 0, emoji: 0, multi: 0, buckets: [0, 0, 0, 0, 0] });
+  const acc = () => ({ n: 0, w: 0, wText: 0, laugh: 0, emoji: 0, question: 0, multi: 0, buckets: [0, 0, 0, 0, 0] });
   const all = acc();
   // G8 repair 2: the words of the replies of each bucket and their weight (recency-weighted sums), for wordsByBucket
   const bucketWords = [0, 0, 0, 0, 0];
@@ -257,6 +267,8 @@ function styleRates(replies, o = {}) {
   let casedW = 0;
   const at = { alone: 0, start: 0, end: 0 };
   const eAt = { alone: 0, start: 0, end: 0, inside: 0 };
+  /** G9: the emojis of the replies with words, recency-weighted. @type {Map<string, number>} */
+  const emo = new Map();
   for (const { f, ctxType, ts } of items) {
     const w = weightOf(ts);
     const bi = BUCKETS.indexOf(bucketOf(f.words));
@@ -269,6 +281,7 @@ function styleRates(replies, o = {}) {
         c.wText += w;
         if (f.laugh) c.laugh += w;
         if (f.emoji) c.emoji += w;
+        if (f.question) c.question += w;
       }
       if (f.text || f.words > 0) c.buckets[bi] += w;
     }
@@ -281,10 +294,12 @@ function styleRates(replies, o = {}) {
     casedW += w * f.cased;
     if (f.laughAt && f.laughAt !== 'inside') at[f.laughAt] += w;
     if (f.emojiAt) eAt[f.emojiAt] += w;
+    for (const k of f.emojiKeys ?? []) emo.set(k, (emo.get(k) ?? 0) + w);
   }
   const share = (/** @type {number} */ x, /** @type {number} */ d) => (d > 0 ? x / d : 0);
   const laugh = share(all.laugh, all.wText);
   const emoji = share(all.emoji, all.wText);
+  const question = share(all.question, all.wText);
   const multi = share(all.multi, all.w);
   const bucketsAll = normalize(all.buckets);
   /** @type {StyleRates['byCtx']} */
@@ -297,6 +312,7 @@ function styleRates(replies, o = {}) {
       w: c.w,
       laugh: (c.laugh + CTX_PRIOR * laugh) / (c.wText + CTX_PRIOR),
       emoji: (c.emoji + CTX_PRIOR * emoji) / (c.wText + CTX_PRIOR),
+      question: (c.question + CTX_PRIOR * question) / (c.wText + CTX_PRIOR),
       multi: (c.multi + CTX_PRIOR * multi) / (c.w + CTX_PRIOR),
     };
     buckets[k] = normalize(c.buckets.map((x, i) => x + CTX_PRIOR * bucketsAll[i]));
@@ -320,10 +336,14 @@ function styleRates(replies, o = {}) {
     w: all.w,
     laugh,
     emoji,
+    question,
     multi,
     wordsByBucket,
     lowerStart: casedW > 0 ? lowerW / casedW : null,
     laughAt: atTotal > 0 ? { alone: at.alone / atTotal, start: at.start / atTotal, end: at.end / atTotal } : { ...DEFAULT_LAUGH_AT },
+    // G9 (G9 diag P1 §3: the bot's emojis were the style card's top three, 42 % one emote for 22 % recent, never a
+    // unicode one): the person's recent emoji repertoire (p ≥ EMOJI_REPERTOIRE_MIN), where the post pipeline draws a reply's emoji
+    emojis: emojiRepertoire(emo),
     emojiAt: eTotal > 0
       ? { alone: eAt.alone / eTotal, start: eAt.start / eTotal, end: eAt.end / eTotal, inside: eAt.inside / eTotal }
       : { ...DEFAULT_EMOJI_AT },
@@ -332,6 +352,21 @@ function styleRates(replies, o = {}) {
     bucketsAll,
     partsByBucket,
   };
+}
+
+/** G9: the smallest share an emoji keeps in the recent repertoire. */
+const EMOJI_REPERTOIRE_MIN = 0.005;
+
+/**
+ * G9: weighted emoji counts → the repertoire ({ key, p }, the most used first, p ≥ EMOJI_REPERTOIRE_MIN).
+ * @param {ReadonlyMap<string, number>} counts
+ * @returns {{ key: string, p: number }[]}
+ */
+function emojiRepertoire(counts) {
+  const total = [...counts.values()].reduce((a, b) => a + b, 0);
+  if (!(total > 0)) return [];
+  return [...counts].map(([key, w]) => ({ key, p: Math.round((w / total) * 10_000) / 10_000 }))
+    .filter((e) => e.p >= EMOJI_REPERTOIRE_MIN).sort((a, b) => b.p - a.p || (a.key < b.key ? -1 : 1));
 }
 
 /** @param {readonly number[]} xs */
@@ -395,7 +430,7 @@ function planStats(stats, rates, o = {}) {
 
 // ───────────────────────────── apply ─────────────────────────────
 
-/** A plan with the planner's optional draws (`emoteOnly` A11.1, `emoji` G7). @typedef {Plan & { emoteOnly?: boolean, emoji?: boolean }} FormPlan */
+/** A plan with the planner's optional draws (`emoteOnly` A11.1, `emoji` G7, `question` G9). @typedef {Plan & { emoteOnly?: boolean, emoji?: boolean, question?: boolean }} FormPlan */
 
 /**
  * @typedef {object} PlanFormsOptions
@@ -412,6 +447,8 @@ function planStats(stats, rates, o = {}) {
  *   sit (DEFAULT_EMOJI_AT when unknown)
  * @property {number} [parts]  G8: the messages the reply may have (1 when the shape step made one message of it; default
  *   plan.parts): a laugh or an emoji goes into a message of its own only below it
+ * @property {number} [emojiRoom]  G9: the messages an emoji may take one of its own within (the claim's reserved ones; default
+ *   `parts`)
  * @property {boolean} [startOk]  G8 B: a laugh may go in front of the first line (the session casing redraws the starts)
  * @property {ReadonlySet<string>|null} [names]  G8 B: folded first names (keep their capital behind a laugh put in front)
  * @property {number|null} [lowerStart]  G8: the person's lowercase-start rate, drawn for the first word of a line whose
@@ -468,20 +505,31 @@ function applyPlanForms(lines, plan, o) {
       out = stripped;
       flags.push('emoji-cut');
     }
-  } else if (plan.emoji === true && !emojis) {
+  } else if (plan.emoji === true) {
     const pool = o.emojis.filter((e) => (plan.laugh !== false || !LAUGH_EMOJI_RE.test(emojiKey(e.key))) && !isBlocked(e.key, o.blocked ?? []));
     const key = drawWeighted(Object.fromEntries(pool.map((e) => [e.key, e.p])), o.rng.fork('emoji').u());
+    // G9 (G9 diag P1 §3, P2 §2): the emoji is the one drawn from the person's recent repertoire (the model's own goes —
+    // it took the style card's top three; a laughing one stays when the plan laughs), at the end of the last line or a
+    // message of its own at the person's alone share — the claim's reserved messages allowing (`emojiRoom`: an emote
+    // message is no part of the plan, nor of the multi-message quota)
+    const room = Math.min(4, o.emojiRoom ?? parts);
     if (key) {
-      // G8: at the end of the last line, or a message of its own (the person's emoji positions), never in front
-      const i = lastTextIndex(out);
-      if (out.length < Math.min(4, parts) && o.rng.fork('emoji-at').u() < aloneShare(emojiAt)) out.splice(i + 1, 0, key);
-      else out[i] = `${out[i]} ${key}`;
-      flags.push('emoji-add');
+      const kept = emojis
+        ? out.map((l) => (isGifSlot(l) ? l : tidy(l.replace(emojiTokenRe(), (m) => (keepLaughEmoji && LAUGH_EMOJI_RE.test(emojiKey(m)) ? m : ' ')))))
+          .filter(Boolean)
+        : out;
+      if (hasText(kept)) {
+        const i = lastTextIndex(kept);
+        out = [...kept];
+        if (out.length < room && o.rng.fork('emoji-at').u() < aloneShare(emojiAt)) out.splice(i + 1, 0, key);
+        else out[i] = `${out[i]} ${key}`;
+        flags.push(emojis ? 'emoji-swap' : 'emoji-add');
+      }
     }
   }
   // G8: an emoji never leads a line that has words (moved, not dropped)
   const placed = placeEmojis(out, {
-    at: emojiAt, parts, u: o.rng.fork('emoji-place').u(), lowerStart: o.lowerStart ?? null, uCase: o.rng.fork('emoji-case').u(),
+    at: emojiAt, parts: Math.min(4, o.emojiRoom ?? parts), u: o.rng.fork('emoji-place').u(), lowerStart: o.lowerStart ?? null, uCase: o.rng.fork('emoji-case').u(),
   });
   if (placed.moved) {
     out = placed.lines;
@@ -583,12 +631,9 @@ function lastTextIndex(lines) {
 
 /** @param {string} s @param {readonly RegExp[]} blocked */
 function isBlocked(s, blocked) {
-  return blocked.some((re) => {
-    re.lastIndex = 0;
-    const hit = re.test(s);
-    re.lastIndex = 0;
-    return hit;
-  });
+  // G9: tested like a tic (custom emotes masked unless the formula is written for one): a drawn emote is never refused
+  // for a tic its name happens to contain (G9 diag P2 §2: `:OUAAAAH:` blocked by the tic « aaah »)
+  return blocked.some((re) => ticHit(re, s));
 }
 
 /**
@@ -666,12 +711,23 @@ function sendableEmojis(repertoire, guildEmojis) {
  * ask for it.
  */
 const BALANCE_SLACK = 0.2;
+/**
+ * G9 repair 1: the question draw's balance runs up to this many times the ctxType's share (no slack): a question the
+ * model did not write, or a reply the pipeline replaced, is a deficit no plan can make up.
+ */
+const QUESTION_BALANCE_RATIO = 1.5;
+/**
+ * G9 repair 1: a laugh or an emoji (forms the pipeline adds when the plan draws them) a whole one behind the person's
+ * share is drawn with at least this probability — the deficit is made up within a reply or two, not left to chance.
+ */
+const CATCH_UP_P = 0.5;
 
 /**
  * @typedef {object} FormHistory  the persona's own earlier replies with words (ReplyStyle.text), newest last
  * @property {number} n  text replies counted
  * @property {number} laugh  of which with a laugh
  * @property {number} emoji  of which with an emoji
+ * @property {number} [question]  G9: of which with a question (a « ? »)
  */
 
 /**
@@ -685,7 +741,7 @@ const BALANCE_SLACK = 0.2;
 function formHistory(ownOutputs, ownReplyParts = null) {
   const outs = ownOutputs ?? [];
   const parts = ownReplyParts ?? [];
-  const h = { n: 0, laugh: 0, emoji: 0 };
+  const h = { n: 0, laugh: 0, emoji: 0, question: 0 };
   let end = outs.length;
   let k = parts.length - 1;
   while (end > 0) {
@@ -696,6 +752,7 @@ function formHistory(ownOutputs, ownReplyParts = null) {
     h.n++;
     if (f.laugh) h.laugh++;
     if (f.emoji) h.emoji++;
+    if (f.question) h.question++;
   }
   return h;
 }
@@ -713,13 +770,17 @@ const unit = (x) => (Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0);
  * @param {number} target  the person's overall share
  * @param {number} n  earlier text replies
  * @param {number} hits  of which with the form
+ * @param {number|null} [capRatio]  G9 repair 1: the cap is capRatio × rate instead (a form the pipeline cannot make)
+ * @param {number|null} [catchUp]  G9 repair 1: a form the pipeline makes (a laugh, an emoji) a whole one behind the target
+ *   (hits + 1 ≤ target × n) has its cap raised to at least catchUp
  */
-function balancedRate(rate, target, n, hits) {
+function balancedRate(rate, target, n, hits, capRatio = null, catchUp = null) {
   const r = unit(rate);
   const t = unit(target);
-  const cap = r > 0 ? Math.min(1, 2 * r + BALANCE_SLACK) : 0;
+  let cap = r > 0 ? Math.min(1, capRatio !== null ? capRatio * r : 2 * r + BALANCE_SLACK) : 0;
   if (!(n > 0)) return Math.min(r, cap);
   const due = t * n;
+  if (r > 0 && catchUp !== null && hits + 1 <= due + 1e-9) cap = Math.max(cap, unit(catchUp));
   const lo = Math.max(0, hits - due);
   const hi = Math.min(1, hits + 1 - due);
   const p = hi - lo <= 1e-9 ? (hits > due ? 0 : 1) : Math.max(0, hi - Math.max(lo, hits + 1 - due - r)) / (hi - lo);
@@ -760,21 +821,29 @@ function coupledDraw(drawn, p, target, u) {
  * count from partsRow's 2..4, one moved to 1 gets 1; an emote alone or a GIF plan is left as is.
  * @template {FormPlan} P
  * @param {P} plan
- * @param {{ laugh?: FormRate|null, emoji?: FormRate|null, multi?: MultiRate|null, replyParts?: readonly number[]|null,
- *   history: FormHistory, rng: Rng }} o
- * @returns {{ plan: P, changed: ('laugh'|'emoji'|'multi')[] }}
+ * @param {{ laugh?: FormRate|null, emoji?: FormRate|null, question?: FormRate|null, multi?: MultiRate|null,
+ *   replyParts?: readonly number[]|null, history: FormHistory, rng: Rng }} o  G9: `question` balanced like the others
+ * @returns {{ plan: P, changed: ('laugh'|'emoji'|'question'|'multi')[] }}
  */
 function balancePlanForms(plan, o) {
-  /** @type {('laugh'|'emoji'|'multi')[]} */
+  /** @type {('laugh'|'emoji'|'question'|'multi')[]} */
   const changed = [];
   /** @type {P} */
   let out = plan;
-  for (const key of /** @type {const} */ (['laugh', 'emoji'])) {
+  for (const key of /** @type {const} */ (['laugh', 'emoji', 'question'])) {
     const fr = o[key];
     const drawn = plan[key];
     if (!fr || typeof drawn !== 'boolean') continue;
     if (key === 'emoji' && plan.emoteOnly === true) continue;
-    const p = balancedRate(fr.rate, fr.target, o.history.n, o.history[key]);
+    // G9 repair 1 (G9 DEV check n° 1: one persona's plans asked a question 14 times in 25 for a real share of 0.14 — its
+    // questions opened on a formula at quota, were regenerated or replaced by the last resort, the balance saw no « ? »
+    // and asked again): the pipeline adds a laugh or an emoji the plan drew, never a question — the question's balance
+    // stays within QUESTION_BALANCE_RATIO × the ctxType's share
+    // G9 repair 1 (G9 DEV check n° 1: one persona's plans drew no laugh in 23 replies for 1.2 due — the cap of 2 × rate + 0.2
+    // let a whole missing laugh wait 4–5 replies at p ≈ 0.3): a laugh or an emoji a whole one behind is drawn at ≥ CATCH_UP_P
+    const p = key === 'question'
+      ? balancedRate(fr.rate, fr.target, o.history.n, o.history[key] ?? 0, QUESTION_BALANCE_RATIO)
+      : balancedRate(fr.rate, fr.target, o.history.n, o.history[key] ?? 0, null, CATCH_UP_P);
     const next = coupledDraw(drawn, fr.rate, p, o.rng.fork(key).u());
     if (next !== drawn) {
       out = { ...out, [key]: next };
@@ -1102,11 +1171,78 @@ function multiAllowed(ownReplyParts, rate) {
  */
 const MULTI_PRIOR = 10;
 
+// ───────────────────────────── continuation messages (G9) ─────────────────────────────
+
+/**
+ * G9 (G8 REPORT §5.1 / §7: « des chutes trop construites, souvent sur plusieurs lignes » — every judge; replies of 2
+ * messages fooled at 0.14, of 3 or more at 0.05, one message at 0.25; G9 diags: the model splits a setup and its
+ * punchline): a message after the first is a continuation, as long as the person's own continuations at most. TRAIN, 11
+ * persons' replies of ≥ 2 messages (G9 FIX9A): a continuation has 4–5 words at the median, 8–13 at the 90th percentile.
+ * The quantile of the person's continuation messages a continuation may reach (continuationLimit).
+ */
+const CONTINUATION_Q = 0.9;
+/** G9: the continuation limit without the person's measure (the 11 persons' 90th percentiles: 8 to 13). */
+const DEFAULT_CONTINUATION_MAX = 11;
+
+/**
+ * G9: the words a continuation message of the person may have (CONTINUATION_Q of their messages after the first, in
+ * their replies of ≥ 2 messages with words; emote-alone and GIF messages left out); null with fewer than 30 of them.
+ * @param {Iterable<{ lines: readonly string[] }>} replies
+ * @returns {number|null}
+ */
+function continuationLimit(replies) {
+  /** @type {number[]} */
+  const words = [];
+  for (const r of replies) {
+    const texts = (r.lines ?? []).map((l) => String(l ?? '').trim()).filter((l) => l && !isGifSlot(l) && !isEmoteOnly(l));
+    for (const l of texts.slice(1)) words.push(countWords(l));
+  }
+  if (words.length < 30) return null;
+  words.sort((a, b) => a - b);
+  return words[Math.min(words.length - 1, Math.floor(CONTINUATION_Q * words.length))];
+}
+
+/**
+ * G9: a message after the first longer than the person's continuations (`max` words) is joined back to the message before
+ * it (the setup and its punchline become one message: G6, one-line replies fooled 3 × more than the multi-line ones);
+ * GIF slots and emote-alone messages are left as they are.
+ * @param {readonly string[]} lines
+ * @param {number|null|undefined} max  continuationLimit (DEFAULT_CONTINUATION_MAX when unknown)
+ * @returns {{ lines: string[], joined: number }}
+ */
+function joinLongContinuations(lines, max) {
+  const limit = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : DEFAULT_CONTINUATION_MAX;
+  /** @type {string[]} */
+  const out = [];
+  let joined = 0;
+  let prevText = -1;
+  for (const l of lines) {
+    const text = !isGifSlot(l) && !isEmoteOnly(l);
+    if (text && prevText >= 0 && countWords(l) > limit) {
+      out[prevText] = `${out[prevText].trim()} ${l.trim()}`;
+      joined++;
+      continue;
+    }
+    out.push(l);
+    if (text) prevText = out.length - 1;
+  }
+  return { lines: out, joined };
+}
+
+/**
+ * G9: whether every message after the first text message stays within the continuation limit (fillParts' accept).
+ * @param {readonly string[]} lines @param {number|null|undefined} max
+ */
+function continuationsFit(lines, max) {
+  return joinLongContinuations(lines, max).joined === 0;
+}
+
 module.exports = {
   replyStyleOf, laughPosition, emojiPosition, styleRates, planStats, applyPlanForms, drawLaugh, insertLaugh, sendableEmojis,
   multiAllowed, formHistory, balancedRate, coupledDraw, balancePlanForms, placeEmojis, aloneShare, effectiveHalfLife,
   replyWords, balancedBucket, LENGTH_PRIOR, LENGTH_WINDOW, LENGTH_MAX_RATIO, DEFAULT_BUCKET_WORDS,
   lowerStartOf, casingKey, lowerProb, sessionCasing, casingCounts, casingTable, applySessionCasing,
   STYLE_HALF_LIFE_DAYS, STYLE_HALF_LIFE_MS, STYLE_MIN_WEIGHT, CTX_PRIOR, STATS_PRIOR, DEFAULT_LAUGH_AT, DEFAULT_EMOJI_AT,
-  BALANCE_SLACK, CASING_GAP_MS, CASING_MEMORY, CASING_PRIOR, MULTI_PRIOR,
+  BALANCE_SLACK, QUESTION_BALANCE_RATIO, CATCH_UP_P, CASING_GAP_MS, CASING_MEMORY, CASING_PRIOR, MULTI_PRIOR,
+  continuationLimit, joinLongContinuations, continuationsFit, CONTINUATION_Q, DEFAULT_CONTINUATION_MAX,
 };

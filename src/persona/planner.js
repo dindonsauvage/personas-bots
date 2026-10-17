@@ -37,8 +37,9 @@ const { reasonText } = require('./promptBuilder');
  * `stats.replyForms` (PersonaRuntime, to move into src/types.js PersonStats): the person's real rates of an emote
  * alone and of a reply with a GIF (A11.1), and, since G7, of a text reply with a laugh and with an emoji (post/forms.js
  * styleRates), overall and per ctxType.
- * @typedef {{ emoteOnly: number, gif: number, laugh?: number, emoji?: number,
- *   byCtx?: Record<string, { n?: number, emoteOnly?: number, gif?: number, laugh?: number, emoji?: number }> }} ReplyForms
+ * G9: and of text replies with a question (a « ? »).
+ * @typedef {{ emoteOnly: number, gif: number, laugh?: number, emoji?: number, question?: number,
+ *   byCtx?: Record<string, { n?: number, emoteOnly?: number, gif?: number, laugh?: number, emoji?: number, question?: number }> }} ReplyForms
  */
 
 /** @type {readonly Bucket[]} */
@@ -161,6 +162,12 @@ function samplePlan(stats, o, rng) {
     const u = rng.fork('emoji').u();
     /** @type {PlanA11} */ (plan).emoji = !/** @type {PlanA11} */ (plan).emoteOnly && u < forms.emoji;
   }
+  // G9 (G9 diags: 2.8 % of the generated replies held a question for 16.6 % real, 11 personas): a question, at the
+  // person's share of text replies with a « ? » in this ctxType (own fork); the cue asks for one when drawn
+  if (forms.question !== null) {
+    const u = rng.fork('question').u();
+    plan.question = !/** @type {PlanA11} */ (plan).emoteOnly && !plan.gifOk && u < forms.question;
+  }
   if (o.mode?.plannerAdjust) plan = normalizePlan(o.mode.plannerAdjust({ ...plan }, o.modeCtx ?? {}), plan, stats);
   return plan;
 }
@@ -182,11 +189,11 @@ function emoteOnlyRate(stats) {
  * G7: likewise the shares of text replies with a laugh and with an emoji (post/forms.js styleRates).
  * @param {PersonStats|null} stats
  * @param {CtxType} ctxType
- * @returns {{ emoteOnly: number|null, gif: number|null, laugh: number|null, emoji: number|null }}
+ * @returns {{ emoteOnly: number|null, gif: number|null, laugh: number|null, emoji: number|null, question: number|null }}
  */
 function replyFormRates(stats, ctxType) {
   const f = /** @type {{ replyForms?: ReplyForms }|null} */ (stats)?.replyForms;
-  if (!f) return { emoteOnly: null, gif: null, laugh: null, emoji: null };
+  if (!f) return { emoteOnly: null, gif: null, laugh: null, emoji: null, question: null };
   const cell = f.byCtx?.[ctxType];
   /** @param {unknown} x */
   const ok = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : null);
@@ -195,6 +202,7 @@ function replyFormRates(stats, ctxType) {
     gif: ok(cell?.gif) ?? ok(f.gif),
     laugh: ok(cell?.laugh) ?? ok(f.laugh),
     emoji: ok(cell?.emoji) ?? ok(f.emoji),
+    question: ok(cell?.question) ?? ok(f.question),
   };
 }
 

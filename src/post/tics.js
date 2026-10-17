@@ -23,11 +23,13 @@
  *   never above its quota (floor(1.5 × rate × n)); at most one per reply, the most overdue; at the start of the first
  *   message (`start`, an opener) or the end of the last one (`end`, before its final punctuation and emojis), where the
  *   person puts it (TRAIN). Laughs are the plan's (post/forms.js), emojis too; the mined tics are left to the model
- *   (one added would take the place of the model's own next one under the 40-message rule).
+ *   (one added would take the place of the model's own next one under the 40-message rule). G9 repair 1: except the mined
+ *   interjections the person writes at a message's edge (minedInterjection), made up to their whole real rate
+ *   (MINED_INSERT_SHARE) — the model left them at 0.66 × in G9 DEV check n° 1.
  */
 
 const { fold, countWords, isGifSlot, emojiTokenRe, tidy } = require('./text');
-const { openerCut, compileTic, testRe, untag, formulaAllowance, DISCOURSE_OPENERS, FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX } = require('./repetition');
+const { openerCut, compileTic, ticHit, ticExec, untag, formulaAllowance, DISCOURSE_OPENERS, FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX } = require('./repetition');
 const { laughRe } = require('./idiolect');
 const { hash32 } = require('../core/rng');
 
@@ -183,6 +185,176 @@ function openerDiversity(lines, ctx) {
   return { ...none, lines: out, cut };
 }
 
+/**
+ * G9: a first word may open at most max(1, floor(OPENER_WORD_RATIO × its share of the person's messages × n)) of the
+ * persona's last n messages (window + candidate; the A12.2 strict reading's 2 ×, one use always allowed).
+ */
+const OPENER_WORD_RATIO = 2;
+/** G9: first words below this share of the person's messages are not kept in the table (they count as 0). */
+const FIRST_WORD_MIN_SHARE = 0.002;
+/** G9: a first word below this share of the person's messages is alien to them: over its quota and not cut, it rejects. */
+const ALIEN_SHARE = 0.002;
+
+/**
+ * G9: the person's first-word shares (firstWordOf over their real messages), the words of at least FIRST_WORD_MIN_SHARE.
+ * @param {readonly string[]} lines  the person's real messages
+ * @returns {Record<string, number>|null}  null without any first word
+ */
+function firstWordShares(lines) {
+  /** @type {Map<string, number>} */
+  const c = new Map();
+  let n = 0;
+  for (const l of lines) {
+    const w = firstWordOf(l);
+    if (w === null) continue;
+    c.set(w, (c.get(w) ?? 0) + 1);
+    n++;
+  }
+  if (!n) return null;
+  /** @type {Record<string, number>} */
+  const out = {};
+  for (const [w, k] of [...c].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))) {
+    if (k / n < FIRST_WORD_MIN_SHARE) break;
+    out[w] = Math.round((k / n) * 10_000) / 10_000;
+  }
+  return out;
+}
+
+/**
+ * G9 (G9 diag P1 §2: one bot opened 17.7 % of its messages with « c'est » for 3.7 % real, 6.3 % with « pourquoi » for
+ * 0.6 %, 5.1 % with « faut » for 0.01 %; P2 §3: « mais » 12 % for 2.5 %): the first-word quota — a message of the
+ * candidate whose first word w was already used more than max(1, floor(2 × share(w) × (n + 1))) times over the persona's
+ * last OPENER_WINDOW messages (plus the candidate's earlier ones) has that opener cut when it leaves cleanly
+ * (repetition.js openerCut: an interjection, a discourse word, a name, a stressed pronoun — and `accept`), else the
+ * candidate is rejected (`opener-word`) when the word is alien to the person (ALIEN_SHARE), else kept (`kept`); on the
+ * claim's last call it is kept (a style quota never costs a silence).
+ * @param {readonly string[]} lines
+ * @param {{ ownOutputs?: readonly string[], shares?: Readonly<Record<string, number>>|null, names?: ReadonlySet<string>|null,
+ *   lastCall?: boolean, accept?: (lines: string[]) => boolean }} ctx
+ * @returns {{ lines: string[], reject: boolean, cut: number, kept: boolean, word: string|null }}
+ */
+function openerWordQuota(lines, ctx) {
+  const none = { lines: [...lines], reject: false, cut: 0, kept: false, word: /** @type {string|null} */ (null) };
+  if (!ctx.shares) return none;
+  const shares = ctx.shares;
+  const hist = (ctx.ownOutputs ?? []).map(firstWordOf).filter((w) => w !== null).slice(-OPENER_WINDOW);
+  let out = [...lines];
+  let cut = 0;
+  for (let i = 0; i < out.length; i++) {
+    for (let pass = 0; pass < 3; pass++) {
+      const w = firstWordOf(out[i]);
+      if (w === null) break;
+      const before = /** @type {string[]} */ ([...hist, ...out.slice(0, i).map(firstWordOf).filter((x) => x !== null)]);
+      const used = before.filter((x) => x === w).length;
+      const allowed = Math.max(1, Math.floor(OPENER_WORD_RATIO * (shares[w] ?? 0) * (before.length + 1) + 1e-9));
+      if (used + 1 <= allowed) break;
+      const raw = /^\s*@?([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*['’]?)/u.exec(untag(out[i]))?.[1];
+      const re = raw ? new RegExp(`^\\s*@?${raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu') : null;
+      const c = re ? openerCut(out[i], re, ctx.names ?? null) : null;
+      const after = c === null ? null : out.map((l, j) => (j === i ? c : l));
+      if (after && (!ctx.accept || ctx.accept(after))) {
+        out = after;
+        cut++;
+        continue;
+      }
+      // G9 DEV replay (g9-baseline's answers: 46 first calls of 255 rejected when every over-used opener that could not go
+      // rejected — a person's common word twice in a short window is how people write too): only a word ALIEN to the
+      // person (a share below ALIEN_SHARE: « faut » for someone who keeps the « il ») rejects; another one is kept
+      if (ctx.lastCall || (shares[w] ?? 0) >= ALIEN_SHARE) return { lines: out, reject: false, cut, kept: true, word: w };
+      return { lines: [...lines], reject: true, cut: 0, kept: false, word: w };
+    }
+  }
+  return { ...none, lines: out, cut };
+}
+
+/** G9 repair 1: over-used first words the first call's hint names at most. */
+const OPENER_HINT = 2;
+
+/**
+ * G9 repair 1 (G9 DEV check n° 1: one persona opened 12 of its 22 messages with its 3 most frequent first words, 0.545
+ * for 0.265 real — the opener diversity rejected 6 first answers, and each regeneration, the claim's last call, kept its
+ * over-used opener, as a style rule must there): prevention before the rejection — the first words a message opening with
+ * which would now break the opener diversity (openerDiversity: the window's top-3 share above OPENER_RATIO × the person's
+ * at that size, a top-3 word used twice) or the first-word quota (openerWordQuota: more than 2 × the person's share of the
+ * word, a word used twice already — the quota keeps such a word when it cannot be cut, the hint asks before), the most
+ * used first, at most OPENER_HINT: the composer names them in the first call's « évite : … » hint (G9 repair 1 live
+ * check: with the diversity rule alone, one persona still opened 4 of 21 messages with « c'est », 3 × its share, and 3
+ * with « t'as », 19 × its share).
+ * @param {readonly string[]} ownOutputs  oldest first
+ * @param {{ top3?: Readonly<Record<string, number>>|null, shares?: Readonly<Record<string, number>>|null }} rates
+ * @returns {string[]}  the first words as the persona wrote them last (lowercase; generated text: to the model only)
+ */
+function openersAtQuota(ownOutputs, rates) {
+  const hist = (ownOutputs ?? []).map(firstWordOf).filter((w) => w !== null).slice(-OPENER_WINDOW);
+  if (!hist.length) return [];
+  /** @type {Map<string, string>} folded → as written (the last use) */
+  const written = new Map();
+  for (const o of ownOutputs ?? []) {
+    const w = firstWordOf(o);
+    const raw = /^\s*@?([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*['’]?)/u.exec(untag(String(o ?? '')))?.[1];
+    if (w !== null && raw) written.set(w, raw.toLowerCase());
+  }
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const w of hist) counts.set(/** @type {string} */ (w), (counts.get(/** @type {string} */ (w)) ?? 0) + 1);
+  /** @type {string[]} */
+  const out = [];
+  const measured = rates.top3 ? OPENER_WINDOWS.filter((w) => Number.isFinite(rates.top3?.[String(w)])) : [];
+  const minN = Math.max(OPENER_MIN_N, measured.length ? measured[0] : Infinity);
+  for (const [w, c] of [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))) {
+    let over = false;
+    // the opener diversity, with one more message opening on w
+    const words = [...hist, w];
+    const real = rates.top3 ? realTop3At(rates.top3, words.length) : null;
+    if (real !== null && words.length >= minN && c >= 2 && top3Share(words) > OPENER_RATIO * real + 1e-9) {
+      const next = new Map(counts).set(w, c + 1);
+      const top = [...next].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 3).map(([x]) => x);
+      over = top.includes(w);
+    }
+    // the first-word quota (openerWordQuota: 2 × the person's share of the word), for a word already used twice
+    if (!over && rates.shares && c >= 2) over = c + 1 > Math.max(1, Math.floor(OPENER_WORD_RATIO * (rates.shares[w] ?? 0) * (hist.length + 1) + 1e-9));
+    if (over) out.push(written.get(/** @type {string} */ (w)) ?? /** @type {string} */ (w));
+    if (out.length >= OPENER_HINT) break;
+  }
+  return out;
+}
+
+/** G9 repair 1: uses an opener formula needs in the person's messages for its question share to be read there. */
+const QUESTION_OPENER_MIN_USES = 10;
+/** G9 repair 1: the share of those uses in a message with a « ? » that makes it one of the person's question openers. */
+const QUESTION_OPENER_SHARE = 0.3;
+
+/**
+ * G9 repair 1 (G9 DEV check n° 1: 21 of the formula interventions — 14 rejections, 7 messages dropped — were one
+ * « t'as / tu as » opener formula, the plan's question cue made it the model's way to ask, and a formula at 0.5–0.9 % of
+ * the messages cannot be used before 55 to 100 lines under the A12.2 strict reading): the opener formulas (`mode` set,
+ * kind `opener`) the person writes in a message with a « ? » at least QUESTION_OPENER_SHARE of the time (≥
+ * QUESTION_OPENER_MIN_USES uses in their TRAIN messages): the composer names those at quota in the first call's hint when
+ * the plan draws a question.
+ * @param {Lexicon|null|undefined} lexicon
+ * @param {readonly string[]} lines  the person's real messages (TRAIN)
+ * @returns {string[]}  formula ids (data)
+ */
+function questionOpeners(lexicon, lines) {
+  /** @type {string[]} */
+  const out = [];
+  for (const t of lexicon?.tics ?? []) {
+    if (!t.mode || t.kind !== 'opener') continue;
+    const re = compileTic(t.regex);
+    if (!re) continue;
+    let n = 0;
+    let q = 0;
+    for (const l of lines) {
+      const s = String(l ?? '');
+      if (!ticHit(re, s)) continue;
+      n++;
+      if (/\?/.test(s)) q++;
+    }
+    if (n >= QUESTION_OPENER_MIN_USES && q >= QUESTION_OPENER_SHARE * n) out.push(t.id);
+  }
+  return out;
+}
+
 // ───────────────────────────── tic insertion ─────────────────────────────
 
 /**
@@ -225,9 +397,14 @@ function insertableTics(lexicon, lines = []) {
     if (!(t.ratePerMsg > 0) || t.kind === 'laugh') continue;
     const re = compileTic(t.regex);
     if (!re) continue;
-    // a formula with a form to add (data): the mined tics are at their rate already (G8 DEV replay, 1.75 × theirs) and
-    // the model writes them on its own — one added would take the place of the model's next one (40-message rule)
-    const form = t.mode && t.insert ? t.insert : null;
+    // G9 repair 1: a mined interjection the person writes at a line's edge (minedInterjection: its form and place)
+    if (!t.mode) {
+      const mined = minedInterjection(re, lines);
+      if (mined) out.push({ id: t.id, form: mined.form, at: mined.at, rate: t.ratePerMsg, regex: t.regex, formula: false, when: null });
+      continue;
+    }
+    // a formula with a form to add (data)
+    const form = t.insert ? t.insert : null;
     if (!form) continue;
     /** @type {'start'|'end'} */
     let at = 'start';
@@ -236,9 +413,7 @@ function insertableTics(lexicon, lines = []) {
       let end = 0;
       for (const l of lines) {
         const s = String(l ?? '').trim();
-        re.lastIndex = 0;
-        const m = re.exec(s);
-        re.lastIndex = 0;
+        const m = ticExec(re, s);
         if (!m) continue;
         const before = /[\p{L}\p{N}]/u.test(s.slice(0, m.index).replace(emojiTokenRe(), ' '));
         const after = /[\p{L}\p{N}]/u.test(s.slice(m.index + m[0].length).replace(emojiTokenRe(), ' '));
@@ -250,6 +425,63 @@ function insertableTics(lexicon, lines = []) {
     out.push({ id: t.id, form, at, rate: t.ratePerMsg, regex: t.regex, formula: Boolean(t.mode), when: t.when ?? null });
   }
   return out;
+}
+
+/**
+ * G9: the share of a formula's real rate the pipeline may add (insertTic); G8 B made up the whole rate (the hint kept the
+ * model off every formula then), the G8 TEST replies with an added formula fooled at 0.11 against 0.23 without.
+ */
+const INSERT_SHARE = 0.5;
+
+/**
+ * G9 repair 1 (G9 DEV check n° 1: the mined tics at 0.66 × their real rate — 11 for 16.6 due —, the interjections the
+ * persons write most at 0: one at 4.35 % of the messages 0 of 1.2 due, another's at 1.90 % 0 of 0.7): the share of a
+ * mined interjection's real rate the pipeline may make up (insertTic) — the whole of it: an interjection the person
+ * writes alone at a message's edge (minedInterjection) is how they write, not a formula the bots over-played.
+ */
+const MINED_INSERT_SHARE = 1;
+/** G9 repair 1: uses of a mined tic in the person's messages for its form and place to be read there. */
+const MINED_MIN_USES = 10;
+/** G9 repair 1: share of those uses at a message's edge (nothing but punctuation or emojis before or after it). */
+const MINED_EDGE_SHARE = 0.7;
+
+/**
+ * G9 repair 1: a mined tic the pipeline may add — its uses in the person's real messages (TRAIN, the index units) are
+ * ≥ MINED_MIN_USES, ≥ MINED_EDGE_SHARE of them at a message's edge (a message of its own included, but not most of
+ * them), and its most frequent form there is an interjection (INTERJECTIONS, letter runs collapsed); the form as the
+ * person writes it most (lowercase: the session casing sets the first letter), at the edge where they put it most
+ * (a tie: the end for « hein »). null otherwise (a word of a sentence: « objection », « go »…).
+ * @param {RegExp} re  the tic (global)
+ * @param {readonly string[]} lines
+ * @returns {{ form: string, at: 'start'|'end' }|null}
+ */
+function minedInterjection(re, lines) {
+  let uses = 0;
+  let start = 0;
+  let end = 0;
+  let alone = 0;
+  /** @type {Map<string, number>} */
+  const forms = new Map();
+  for (const l of lines) {
+    const s = String(l ?? '').trim();
+    const m = ticExec(re, s);
+    if (!m) continue;
+    uses++;
+    const before = /[\p{L}\p{N}]/u.test(s.slice(0, m.index).replace(emojiTokenRe(), ' '));
+    const after = /[\p{L}\p{N}]/u.test(s.slice(m.index + m[0].length).replace(emojiTokenRe(), ' '));
+    if (before && after) continue;
+    // a message of its own counts as an edge use, not as a side
+    if (!before && after) start++;
+    else if (before && !after) end++;
+    else alone++;
+    const f = m[0].trim().toLowerCase().replace(/’/g, "'");
+    if (f) forms.set(f, (forms.get(f) ?? 0) + 1);
+  }
+  // mostly a message of its own: adding it in front of (or after) words is not how the person writes it
+  if (uses < MINED_MIN_USES || start + end + alone < MINED_EDGE_SHARE * uses || alone > start + end) return null;
+  const form = [...forms].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0]?.[0];
+  if (!form || !INTERJECTIONS.has(squash(form))) return null;
+  return { form, at: end > start || (end === start && END_INTERJECTIONS.has(squash(form))) ? 'end' : 'start' };
 }
 
 /** A fixed phase in [0, 1) per persona and tic (the systematic sample's). @param {string} key */
@@ -284,18 +516,22 @@ function insertTic(lines, ctx) {
   let best = null;
   for (const t of tics) {
     const re = compileTic(t.regex);
-    if (!re || texts.some((l) => testRe(re, l))) continue;
-    const used = history.filter((l) => testRe(re, l)).length;
-    const due = Math.floor(t.rate * n + phaseOf(`${ctx.personaKey ?? ''}|${t.id}`));
+    if (!re || texts.some((l) => ticHit(re, l))) continue;
+    const used = history.filter((l) => ticHit(re, l)).length;
+    // G9 (G8 REPORT §7 item 4: fewer tic additions): the pipeline makes up at most INSERT_SHARE of the real rate, the
+    // model writes the rest on its own now that the first call's hint names only the pressured formulas
+    // G9 repair 1: a mined interjection up to its whole real rate (MINED_INSERT_SHARE)
+    const share = t.formula ? INSERT_SHARE : MINED_INSERT_SHARE;
+    const due = Math.floor(share * t.rate * n + phaseOf(`${ctx.personaKey ?? ''}|${t.id}`));
     if (used + 1 > due) continue;
     // never above the tic's own quota (post/repetition.js)
     const quota = t.formula ? formulaAllowance(t.rate, n) : Math.max(1, TIC_RATIO_MAX * t.rate * (recent.length + 1));
-    if ((t.formula ? used : recent.filter((l) => testRe(re, l)).length) + 1 > quota) continue;
+    if ((t.formula ? used : recent.filter((l) => ticHit(re, l)).length) + 1 > quota) continue;
     const index = t.at === 'start' ? lines.findIndex((l) => texts.includes(l)) : lines.length - 1 - [...lines].reverse().findIndex((l) => texts.includes(l));
     const added = withTic(lines[index], t, ctx);
     if (added === null) continue;
     if (ctx.accept && !ctx.accept(lines.map((l, i) => (i === index ? added : l)))) continue;
-    const gap = t.rate * n - used;
+    const gap = share * t.rate * n - used;
     if (!best || gap > best.gap) best = { t, gap, line: added, index };
   }
   if (!best) return { lines: [...lines], added: null };
@@ -338,6 +574,9 @@ function withTic(line, t, ctx) {
 }
 
 module.exports = {
-  firstWordOf, top3Share, openerTop3, realTop3At, openerDiversity, insertableTics, insertTic, withTic, phaseOf,
+  firstWordOf, top3Share, openerTop3, realTop3At, openerDiversity, insertableTics, insertTic, withTic, phaseOf, INSERT_SHARE,
+  minedInterjection, MINED_INSERT_SHARE, MINED_MIN_USES, MINED_EDGE_SHARE,
+  firstWordShares, openerWordQuota, openersAtQuota, OPENER_HINT, OPENER_WORD_RATIO, FIRST_WORD_MIN_SHARE, ALIEN_SHARE,
+  questionOpeners, QUESTION_OPENER_MIN_USES, QUESTION_OPENER_SHARE,
   INTERJECTIONS, OPENER_WINDOW, OPENER_MIN_N, OPENER_WINDOWS, OPENER_RATIO,
 };

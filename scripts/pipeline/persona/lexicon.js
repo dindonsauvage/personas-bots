@@ -17,6 +17,7 @@
  *   idiolect lives in stats/<personId>.json, step 05).
  */
 const { foldText } = require('../../../src/core/normalize');
+const { ticText } = require('../../../src/post/text');
 
 /** Prior sample size α0 of the informative Dirichlet prior (α_w = α0 · server share of w). */
 const ALPHA0 = 1000;
@@ -235,7 +236,9 @@ function ticRate(regex, texts) {
   if (texts.length === 0) return 0;
   const re = new RegExp(regex, 'i');
   let n = 0;
-  for (const t of texts) if (re.test(t)) n++;
+  // G9 (G9 diag P2 §2): on the text with its custom emotes masked (src/post/text.js ticText), as the post pipeline
+  // tests it — a tic « aaah » no longer counts the emote `:OUAAAAH:` among its uses
+  for (const t of texts) if (re.test(ticText(regex, t))) n++;
   return n / texts.length;
 }
 

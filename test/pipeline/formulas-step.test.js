@@ -130,8 +130,11 @@ test('step 15 on the synthetic export: train rates, dates, merge into the lexico
     await runStep(step15, { args, log: stepLogger('15', { sink: (l) => lines.push(l) }), force: true });
     const after = LexiconSchema.parse(JSON.parse(fs.readFileSync(statsFile, 'utf8')));
     const raw = JSON.parse(fs.readFileSync(statsFile, 'utf8'));
-    assert.deepEqual(Object.keys(raw).filter((k) => !(k in after)).sort(), Object.keys(before).filter((k) => !['personId', 'terms', 'tics'].includes(k)).sort(),
-      'step 06 extras (variants…) are kept');
+    // G9 B: the schema keeps step 06's raw variant shares (persona/persona.js ownVariants); the other extras stay in the file
+    assert.deepEqual(Object.keys(raw).filter((k) => !(k in after)).sort(), Object.keys(before).filter((k) => !['personId', 'terms', 'tics', 'variants', 'variantN', 'dates', 'casing'].includes(k)).sort(),
+      'step 06 extras (messages…) are kept');
+    assert.deepEqual(after.variants, before.variants, 'step 06 raw variant shares kept');
+    assert.deepEqual(after.variantN, before.variantN);
     const legend = after.tics.find((t) => t.id === 'legende');
     assert.ok(legend && legend.mode === 'reject' && legend.kind === 'opener' && legend.label === '« Prénom qui… »');
     assert.ok(/** @type {any} */ (legend).ratePerMsg > 0, 'the legend is measured on her train messages');

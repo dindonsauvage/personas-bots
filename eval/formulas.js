@@ -19,7 +19,7 @@
  */
 const path = require('node:path');
 const { compileTic } = require('../src/post/repetition');
-const { isGifSlot } = require('../src/post/text');
+const { isGifSlot, ticText } = require('../src/post/text');
 const { hasYear, hasClockTime } = require('../src/post/dates');
 const { readJsonIfExists } = require('../scripts/pipeline/lib/common');
 const { DEFAULT_DATA_DIR, runDirOf, readRun, writeJsonFile, parseCli, runCli, isSpoken, round, personaOrder } = require('./common');
@@ -61,7 +61,8 @@ function formulaRefs(dataDir, personId) {
 /** @param {RegExp} re @param {string} s */
 function hit(re, s) {
   re.lastIndex = 0;
-  const h = re.test(s);
+  // G9: custom emotes masked unless the formula is written for one (the post pipeline's test, src/post/text.js ticText)
+  const h = re.test(ticText(re, s));
   re.lastIndex = 0;
   return h;
 }

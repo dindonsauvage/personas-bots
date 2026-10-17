@@ -2,10 +2,13 @@
 /**
  * Reactions (SPEC §15): emoji reactions from the persons' measured habits, no LLM.
  *
- * Evaluated on each settled human burst (on its anchor) and on bot messages (× 0.5), for each persona that is allowed,
- * `online` or engaged, and not speaking this tick:
+ * Evaluated on each settled human burst (on its anchor) and on bot messages (× 0.5), for each persona that is allowed
+ * and not speaking this tick (G9: whatever its status — the `around` factor carries the presence):
  *   P = perSeen × byClass[cls].lift × (≥ 2 of an emoji of its repertoire already on the message ? pileOnLift : 1)
- *       × (twin HERE ? 0.3 : 1) × scales.reactions × mode factor
+ *       × (twin HERE ? 0.3 : 1) × scales.reactions × mode factor × around (G9: 1 while engaged, else the twin's online
+ *       probability at this hour — perSeen is measured on the messages the person saw while engaged); G9 review: a
+ *       persona not engaged uses idleAround (the person's rate on the messages they did not see while engaged, per unit of
+ *       online probability) in place of perSeen when the stats have it
  *   emoji: pile-on and u < pileSame → that emoji; else drawn from byClass[cls].emojis; skipped if the twin already
  *   put it on the message.
  * Limits: 1 per persona per message, ≤ maxBotPerMessage bot reactions per message, ≤ personaPerHour per persona,
@@ -40,7 +43,10 @@ const PILE_MIN = 2;
  * @property {TwinState} twin
  * @property {string[]} twinUserIds  the twin's Discord ids (his own reactions are never duplicated)
  * @property {string|null} botUserId  this persona's bot account (already reacted?)
- * @property {boolean} eligible  allowed in the channel, not muted, online or engaged, not speaking this tick
+ * @property {boolean} eligible  allowed in the channel, not muted, not speaking this tick (G9: no longer `online` or
+ *   engaged — the presence is the `around` factor)
+ * @property {number} [around]  G9: the probability the persona is around to see the message (presence.aroundProb: 1 while
+ *   engaged, else the twin's online probability at this hour; default 1)
  * @property {number} usedLastHour  reactions this persona made in the last hour
  * @property {number} [modeFactor]
  */
@@ -111,8 +117,15 @@ function decideReactions({ turn, reactClass, botMessage, personas, rng, cfg, now
     if (!cls) continue;
     const rep = repertoireOf(c.stats);
     const pile = turn.reactions.find((r) => r.count >= PILE_MIN && rep.has(r.key)) ?? null;
-    const p = st.perSeen * cls.lift * (pile ? st.pileOnLift : 1) * (c.twin === 'HERE' ? (cfg.twinHereFactor ?? TWIN_HERE_FACTOR) : 1)
-      * c.scale * (c.modeFactor ?? 1) * (botMessage ? BOT_MESSAGE_FACTOR : 1);
+    // G9 review: a persona not engaged reacts at the person's rate on the messages they did not see while engaged, per
+    // unit of their online probability (stats idleAround, step 05) — they react nearly as much while lurking (TRAIN, last
+    // year: 0.8–0.9 × the engaged rate for the most active reactors), so perSeen × the posting probability ran ~4 × low.
+    // Stats without it: perSeen (G9 A)
+    const base = !c.engaged && typeof st.idleAround === 'number' ? st.idleAround : st.perSeen;
+    const p = base * cls.lift * (pile ? st.pileOnLift : 1) * (c.twin === 'HERE' ? (cfg.twinHereFactor ?? TWIN_HERE_FACTOR) : 1)
+      * c.scale * (c.modeFactor ?? 1) * (botMessage ? BOT_MESSAGE_FACTOR : 1)
+      // G9: the person's rate is per message seen while engaged: × the chance the persona is around now
+      * Math.min(1, Math.max(0, c.around ?? 1));
     const r = rng.fork('react', turn.id, c.id);
     if (!(r.u() < Math.min(1, p))) continue;
     const emoji = pile && r.u() < st.pileSame ? pile.key : drawEmoji(cls.emojis, r.u());

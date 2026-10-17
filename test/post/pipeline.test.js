@@ -457,8 +457,9 @@ test('G7: the plan\'s emoji holds — dropped when not drawn, one of the person\
     const r = await P.postProcess(['trop bien'], flatCtx({ plan: makePlan({ emoji: true }), guildEmojis, rng: makeRngFor(i) }));
     const text = speakParts(r).map((p) => p.text).join('\n');
     // the plan does not laugh: never the laugh emoji
-    assert.match(text, /^trop bien (?:💀|<:pepe_triste:123456789012345678>)$/, text);
-    seen.add(text.split(' ').pop());
+    // G9: at the end of the line or a message of its own (the person's alone share, the claim's reserved messages)
+    assert.match(text, /^trop bien[ \n](?:💀|<:pepe_triste:123456789012345678>)$/, text);
+    seen.add(text.split(/[ \n]/).pop());
   }
   assert.ok(seen.size >= 2);
   // without the guild cache, a custom emote cannot be sent: only unicode ones are added

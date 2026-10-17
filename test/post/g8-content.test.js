@@ -59,7 +59,8 @@ const formOpts = (o = {}) => ({ laughForms: { mdr: 1 }, banter: false, rng: make
 
 test('G8 applyPlanForms: a model emoji in front is moved (emoji-moved), a drawn one is added at the end or alone (emojiAt, parts)', () => {
   const moved = F.applyPlanForms(['😎 trop bien'], formPlan({ emoji: true, parts: 1 }), formOpts());
-  assert.deepEqual([moved.lines, moved.flags], [['trop bien 😎'], ['emoji-moved']]);
+  // G9: a drawn emoji replaces the model's own (here the same key), at the end
+  assert.deepEqual([moved.lines, moved.flags], [['trop bien 😎'], ['emoji-swap']]);
   // no emoji draw at all: still never in front
   assert.deepEqual(F.applyPlanForms(['😎 trop bien'], formPlan({ parts: 1 }), formOpts()).lines, ['trop bien 😎']);
   // added: alone when the person sends them alone and the reply may have one more message
@@ -77,7 +78,8 @@ test('G8 pipeline: the candidate never keeps an emoji in front of its words (fla
   for (const isRegen of [false, true]) {
     const c = P.runCandidate(':pepe_triste: il est sérieux lui', makeCtx({ isRegen }));
     assert.equal(c.reject, null);
-    assert.deepEqual(c.lines.map((l) => l.startsWith(':pepe_triste:')), c.lines.map(() => false), c.lines.join('|'));
+    // G9: the emote may be a message of its own (the claim's reserved messages), never in front of words
+    assert.deepEqual(c.lines.map((l) => l.startsWith(':pepe_triste:') && /[a-z]/.test(l.replace(':pepe_triste:', ''))), c.lines.map(() => false), c.lines.join('|'));
     assert.ok(c.lines.join(' ').includes(':pepe_triste:'), 'moved, not dropped');
     assert.ok(c.flags.includes('emoji-moved'));
   }
@@ -86,9 +88,11 @@ test('G8 pipeline: the candidate never keeps an emoji in front of its words (fla
 // ───────────────────────────── length (§6.1) ─────────────────────────────
 
 test('G8 enforceLength: within the bucket + margin untouched; longer → the last messages go, else a sentence head, else rejected', () => {
-  assert.deepEqual([S.lengthLimit('XS'), S.lengthLimit('S'), S.lengthLimit('M'), S.lengthLimit('L'), S.lengthLimit('XL')], [5, 11, 26, 59, Infinity]);
-  const ok = S.enforceLength(['un deux trois quatre cinq'], 'XS');
-  assert.deepEqual([ok.lines, ok.cut, ok.reject], [['un deux trois quatre cinq'], false, null]);
+  // G9: the margin is 15 % of the bucket's upper bound, at least one word (G8: 30 %, at least two)
+  assert.deepEqual([S.lengthLimit('XS'), S.lengthLimit('S'), S.lengthLimit('M'), S.lengthLimit('L'), S.lengthLimit('XL')], [4, 10, 23, 52, Infinity]);
+  const ok = S.enforceLength(['un deux trois quatre'], 'XS');
+  assert.deepEqual([ok.lines, ok.cut, ok.reject], [['un deux trois quatre'], false, null]);
+  assert.equal(S.enforceLength(['un deux trois quatre cinq'], 'XS').reject, 'long');
   // two messages: the second goes
   const two = S.enforceLength(['ah ouais carrément', 'et en plus il a raison sur tout le reste'], 'XS');
   assert.deepEqual([two.lines, two.cut, two.reject], [['ah ouais carrément'], true, null]);

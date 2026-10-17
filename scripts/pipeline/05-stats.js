@@ -17,7 +17,9 @@
  * - affinity: P's reply edges to Q (step 03) / Q's bursts while P was engaged (±45 min), normalized to mean 1,
  *   shrunk n/(n + 50);
  * - reactions: per message seen while P was engaged, by reaction class of its burst (§15); the pile-on lift is
- *   relative to the class rate (lib/stats pileOnLiftOf);
+ *   relative to the class rate (lib/stats pileOnLiftOf); G9 review: also per message P did not see while engaged
+ *   (perIdle, lurking reactions) and that rate per unit of P's online probability (idleAround), all with their own
+ *   recency half-life (REACTION_HALF_LIFE_DAYS);
  * - style rates from lib/style.js (the post-processing's own helpers).
  */
 const fs = require('node:fs');
@@ -50,6 +52,13 @@ const OVERLAP_MS = 10_000;
 const HALF_LIFE_DAYS = 540;
 /** A9.2: half-life of the latency distributions (persons with a recency window only). */
 const LATENCY_HALF_LIFE_DAYS = 180;
+/**
+ * G9 review: half-life of the reaction rates (perSeen, perIdle, class lifts, emojis). Reactions took off recently (one
+ * person's per-message rate ×10 in a year), so the 540-day weights kept the rates 3–4 × under the last train quarter's:
+ * rates estimated before that quarter with HL 45 / 90 / 180 / 365 / 540 days, against the quarter's real reactions (train
+ * split, 11 persons): absolute error 196 / 113 / 295 / 486 / 560 reactions — 90 days.
+ */
+const REACTION_HALF_LIFE_DAYS = 90;
 /** A9.2 validation: half-lives compared on the last train quarter (null = all-time). */
 const LATENCY_HL_CANDIDATES = Object.freeze([null, 540, 365, 180, 90]);
 /** First day of the last train quarter (TRAIN_END = 2026-06-30). */
@@ -222,6 +231,8 @@ async function run(ctx, fp) {
     };
     /** A9.2: the latency distributions' own half-life (persons with a recency window). @param {string} p @param {number} ts */
     const latencyWeight = (p, ts) => (halfLife.get(p) ? Math.pow(0.5, Math.max(0, refTs - ts) / (LATENCY_HALF_LIFE_DAYS * DAY_MS)) : 1);
+    /** G9 review: the reactions' own half-life (persons with a recency window). @param {string} p @param {number} ts */
+    const reactionWeight = (p, ts) => (halfLife.get(p) ? Math.pow(0.5, Math.max(0, refTs - ts) / (REACTION_HALF_LIFE_DAYS * DAY_MS)) : 1);
     /** @type {{ p: string, cond: string, end: number, L: number }[]} latency rows of the A9.2 validation */
     const latencyRows = [];
     /** @param {string} p @returns {(week: number) => number} */
@@ -540,19 +551,28 @@ async function run(ctx, fp) {
       reactionsOf.set(r.message_id, list);
     }
     const progD = progress(log, 'statistiques : réactions', 200_000);
-    const reactStmt = db.prepare(`SELECT m.id, m.ts, m.person_id, b.react_class FROM messages m JOIN bursts b ON b.id = m.burst_id
+    const reactStmt = db.prepare(`SELECT m.id, m.ts, m.paris_how AS how, m.person_id, b.react_class FROM messages m JOIN bursts b ON b.id = m.burst_id
       JOIN channels c ON c.id = m.channel_id WHERE c.mined = 1 AND m.split = 'train'`);
     for (const r of /** @type {Iterable<Record<string, any>>} */ (reactStmt.iterate())) {
       progD.tick();
       const ts = Number(r.ts);
+      const how = Number(r.how);
       const cls = String(r.react_class);
       const list = reactionsOf.get(r.id) ?? [];
       for (const [p, acc] of accs) {
-        if (r.person_id === p || !postedIn(p, ts - ENGAGED_MS, ts + ENGAGED_MS)) continue;
-        const w = weight(p, ts);
+        if (r.person_id === p) continue;
+        // G9 review: the reactions' own recency weight (REACTION_HALF_LIFE_DAYS, validated on the last train quarter)
+        const w = reactionWeight(p, ts);
         const mine = list.filter(([, u]) => personOfUser.get(u) === p).map(([k]) => k);
-        const others = list.filter(([, u]) => personOfUser.get(u) !== p);
         const reacted = mine.length > 0;
+        if (!postedIn(p, ts - ENGAGED_MS, ts + ENGAGED_MS)) {
+          // G9 review: a message the person did not see while engaged (lurking reactions), by hour of week (idleAround)
+          acc.reactIdle.add(reacted, w);
+          server.reactIdle.add(reacted, 1);
+          if (how >= 0 && how < 168) acc.reactIdleHow[how] += w;
+          continue;
+        }
+        const others = list.filter(([, u]) => personOfUser.get(u) !== p);
         acc.reactSeen.add(reacted, w);
         server.reactSeen.add(reacted, 1);
         acc.reactByClass[cls]?.add(reacted, w);
@@ -743,6 +763,7 @@ function renderReport(persons, written, accs, validation = null) {
 const step = { id: '05', title: 'stats', fingerprint, run };
 module.exports = {
   ...step, headline, weekOf, findLateAnswer, weightedKs, validateLatencyHalfLife, LATENCY_HALF_LIFE_DAYS, LATENCY_HL_CANDIDATES,
+  REACTION_HALF_LIFE_DAYS,
 };
 
 if (require.main === module) cli(step);

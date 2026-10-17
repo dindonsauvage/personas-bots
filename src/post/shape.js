@@ -134,9 +134,37 @@ function splitsOf(line, maisWords) {
   if (s.length === 2) out.push([s[0], s[1]]);
   const c = clauseCut(line);
   if (c && !out.some(([a]) => a === c[0])) out.push(c);
+  // G9 (G8 REPORT §5.1: the second message is a short follow-up, not a punchline): then the line's last sentence, else
+  // its last clause, as a short second message (the caller's `accept` holds it to the person's continuation length)
+  for (const t of tailCuts(line)) if (!out.some(([a]) => a === t[0])) out.push(t);
   // each message has words (an emoji is placed by the emoji rule, never split off here), and the second does not hang
   // on the first (« Putain » / « de merde »), unless it opens on one of the connectors a message opens with
   return out.filter(([a, b]) => hasWords(a) && hasWords(b) && (!continuesPrevious(b) || CONNECTOR_START_RE.test(b)));
+}
+
+/**
+ * G9: the splits of a line that leave its END as the second message: before its last sentence (. ! ? … then a space),
+ * then before its last comma, then before its last connector of CLAUSE_CONNECTOR_RE; each first piece keeps ≥ 2 words.
+ * @param {string} line
+ * @returns {[string, string][]}
+ */
+function tailCuts(line) {
+  const t = line.trim();
+  /** @type {[string, string][]} */
+  const out = [];
+  /** @param {number} i @param {number} j */
+  const add = (i, j) => {
+    const a = t.slice(0, i).trim().replace(/,$/, '');
+    const b = t.slice(j).trim();
+    if (countWords(a) >= 2 && countWords(b) >= 2) out.push([a, b]);
+  };
+  const sent = [...t.matchAll(/[.!?…]+\s+/g)].at(-1);
+  if (sent) add((sent.index ?? 0) + sent[0].trimEnd().length, (sent.index ?? 0) + sent[0].length);
+  const comma = [...t.matchAll(/,\s+/g)].filter((m) => !(/\d$/.test(t.slice(0, m.index ?? 0)) && /^\d/.test(t.slice((m.index ?? 0) + m[0].length)))).at(-1);
+  if (comma) add(comma.index ?? 0, (comma.index ?? 0) + comma[0].length);
+  const conn = [...t.matchAll(CLAUSE_CONNECTOR_RE)].at(-1);
+  if (conn) add(conn.index ?? 0, (conn.index ?? 0) + conn[0].length);
+  return out;
 }
 
 /** @param {string} s */
@@ -363,14 +391,18 @@ function splitSentences(line, parts, o = {}) {
 const BUCKET_UPPER = Object.freeze({ XS: 3, S: 8, M: 20, L: 45, XL: Infinity });
 
 /**
- * G8: words a candidate may have above its plan's bucket: max(2, ⌈0.3 × the bucket's upper bound⌉) — XS 3 + 2, S 8 + 3,
- * M 20 + 6, L 45 + 14 (a reply a little longer than planned reads fine; one twice as long is the "prepared" reply).
+ * G8: words a candidate may have above its plan's bucket. G9 (G8 REPORT §7 item 3, G8 repair 2 question 1: a reply 5 words
+ * or more above the real one fooled at 0.10, a fifth of the replies; 16 words or more 0.01): max(1, ⌈LENGTH_MARGIN × the
+ * bucket's upper bound⌉) — XS 3 + 1, S 8 + 2, M 20 + 3, L 45 + 7 (was 0.3: + 2, + 3, + 6, + 14).
  * @param {import('../types').Bucket} bucket
  */
 function lengthLimit(bucket) {
   const up = BUCKET_UPPER[bucket] ?? BUCKET_UPPER.S;
-  return Number.isFinite(up) ? up + Math.max(2, Math.ceil(0.3 * up)) : Infinity;
+  return Number.isFinite(up) ? up + Math.max(1, Math.ceil(LENGTH_MARGIN * up)) : Infinity;
 }
+
+/** G9: the share of a bucket's upper bound a candidate may run above it (lengthLimit; G8: 0.3). */
+const LENGTH_MARGIN = 0.15;
 
 /**
  * G8: the plan's length enforced (see the header). Cuts keep whole messages first (the last ones go), then a sentence
@@ -428,5 +460,5 @@ function sentenceHead(line, maxWords) {
 
 module.exports = {
   shape, trimToLastSentence, fitParts, cutToBudget, splitSentences, splitClauses, clauseCut, joinText, enforceLength,
-  lengthLimit, sentenceHead, fillParts, splitsOf, BUCKET_UPPER, Q75,
+  lengthLimit, sentenceHead, fillParts, splitsOf, tailCuts, BUCKET_UPPER, Q75, LENGTH_MARGIN,
 };

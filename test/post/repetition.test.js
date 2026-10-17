@@ -113,18 +113,51 @@ test('a tic regex that matches the empty string is ignored (it would hit every c
   assert.deepEqual(r.lines, ['ouais grave']);
 });
 
-test('REPORT2 §4a: a tic inside an emote name removes the whole emote, never a lone ":"', () => {
+test('REPORT2 §4a / G9: a tic never takes an emote for itself; a tic written for an emote removes the whole emote, never a lone ":"', () => {
   const re = /(?:aaaah)/gi;
-  assert.deepEqual(removePureTic([':aaaah: salut'], re), ['salut']);
-  assert.deepEqual(removePureTic([':aaaah:', 'salut'], re), ['salut']);
-  assert.deepEqual(removePureTic(['salut :aaaah:'], re), ['salut']);
-  assert.deepEqual(removePureTic(['<:aaaah:123456789012345678> salut'], re), ['salut']);
-  assert.deepEqual(removePureTic([':AAAAAH_2: ok'], /(?:aaaah)/gi), ['ok'], 'case and a longer emote name');
-  assert.deepEqual(removePureTic([':aaaah_aaaah: ok'], re), ['ok'], 'two hits in one emote: removed once');
+  // G9 (G9 diag P2 §2): a word tic no longer matches inside an emote's name — the emote stays, untouched
+  assert.deepEqual(removePureTic([':aaaah: salut'], re), [':aaaah: salut']);
+  assert.deepEqual(removePureTic([':aaaah:', 'salut'], re), [':aaaah:', 'salut']);
+  assert.deepEqual(removePureTic(['<:aaaah:123456789012345678> salut'], re), ['<:aaaah:123456789012345678> salut']);
+  assert.deepEqual(removePureTic([':OUAAAAH_2: ok'], /(?:aaaah)/gi), [':OUAAAAH_2: ok'], 'case and a longer emote name');
+  // a tic written for an emote (a literal ":" in its regex) still removes the whole token
+  const emote = /:a+h+:/gi;
+  assert.deepEqual(removePureTic([':aaaah: salut'], emote), ['salut']);
+  assert.deepEqual(removePureTic([':aaaah:', 'salut'], emote), ['salut']);
+  assert.deepEqual(removePureTic(['salut :aaaah:'], emote), ['salut']);
+  assert.deepEqual(removePureTic(['<:aaaah:123456789012345678> salut'], emote), ['salut']);
+  assert.equal(removePureTic(['ok :aaaah: ok'], emote), null, 'an emote inside a sentence stays (counted, not removed)');
+  // the word tic in plain text, next to emotes
   assert.deepEqual(removePureTic(['aaaah :chat: ok'], re), [':chat: ok'], 'plain text tic before an emote');
   assert.deepEqual(removePureTic(['ok :chat: aaaah'], re), ['ok :chat:'], 'an emote between the tic and the line end counts as punctuation');
-  assert.equal(removePureTic(['ok :aaaah: ok'], re), null, 'an emote inside a sentence stays (counted, not removed)');
   assert.deepEqual(removePureTic(["@Sam t'es où"], /(?:sam)/gi), ["t'es où"], 'a name under quota goes with its mention mark');
+});
+
+test('G9 emote masking: a tic or formula test never matches an emote name, unless the tic is written for one', () => {
+  const { ticTargetsEmote, maskEmotes, ticText } = require('../../src/post/text');
+  const { ticHit, repetitionCheck: rc, formulasAtQuota } = require('../../src/post/repetition');
+  assert.equal(ticTargetsEmote('(?:aaaah)'), false);
+  assert.equal(ticTargetsEmote('(?-i:(?<![A-Za-z])A+H+(?![A-Za-z]))'), false, 'group syntax is no literal colon');
+  assert.equal(ticTargetsEmote(':a+h+:'), true);
+  assert.equal(maskEmotes('ok :OUAAAAH: <:chat:123456789012345678> 😂').length, 'ok :OUAAAAH: <:chat:123456789012345678> 😂'.length);
+  assert.ok(!/OUAAAAH|chat/.test(maskEmotes('ok :OUAAAAH: <:chat:123456789012345678> 😂')));
+  assert.ok(maskEmotes('😂 mdr').includes('😂'), 'unicode emojis are kept');
+  assert.equal(ticText(':a+h+:', ':aaah:'), ':aaah:');
+  const re = /(?<![A-Za-z])a{2,}h+(?![A-Za-z])/gi;
+  assert.equal(ticHit(re, ':OUAAAAH:'), false);
+  assert.equal(ticHit(re, 'aaaah ok'), true);
+  // the quota: an emote alone is never a "tic-only" of a word tic, and the emote is never cut as that tic
+  const lexicon = { personId: 'exemple', terms: [], tics: [{ id: 'aaah', regex: re.source, ratePerMsg: 0.001 }] };
+  const own = Array.from({ length: 30 }, (_, i) => (i % 3 ? `message ${i}` : ':OUAAAAH:'));
+  const r = rc([':OUAAAAH_2:'], { lexicon, ownOutputs: own, realRates: { n: 10, emoteOnly: 1, gif: 0, byCtx: {}, short: new Map() } });
+  assert.notEqual(r.reject, 'tic-only');
+  assert.deepEqual(r.lines, [':OUAAAAH_2:']);
+  const r2 = rc(['grave :OUAAAAH:'], { lexicon, ownOutputs: own });
+  assert.deepEqual([r2.reject, r2.lines, r2.ticCut], [undefined, ['grave :OUAAAAH:'], undefined]);
+  // a formula: its quota counts no emote either
+  const f = { id: 'aaah-f', regex: re.source, ratePerMsg: 0.01, mode: /** @type {'remove'} */ ('remove'), kind: /** @type {'word'} */ ('word') };
+  assert.deepEqual(formulasAtQuota(own, { personId: 'exemple', terms: [], tics: [f] }).map((t) => t.id), ['aaah-f'], 'no use yet: at quota at 30 lines (1 % rate)');
+  assert.equal(rc(['grave :OUAAAAH:'], { lexicon: { personId: 'exemple', terms: [], tics: [f] }, ownOutputs: own }).reject, undefined);
 });
 
 test('REPORT2 §4b: a copied line of ≥ 3 words is an echo (recent turns, own turns included) or a repeat (own outputs)', () => {

@@ -35,6 +35,18 @@ async function scene(llm = {}) {
   return { persona, people, transcript, ...l };
 }
 
+/**
+ * G9: the scene's persona without the composer's last resort (no short reply of the person, no reaction emoji): the
+ * no-survivor silence of the tests written before it.
+ * @param {Awaited<ReturnType<typeof scene>>} s
+ */
+const noLastResort = (s) => ({
+  ...s,
+  persona: Object.assign(Object.create(s.persona), {
+    shortForms: null, stats: { ...s.persona.stats, reactions: { ...s.persona.stats.reactions, byClass: {} } },
+  }),
+});
+
 /** @param {Awaited<ReturnType<typeof scene>>} s */
 const chats = (s) => s.stub.calls.filter((c) => c.kind === 'chat').map((c) => /** @type {ChatReq} */ (c.req));
 
@@ -143,7 +155,8 @@ test('compose: no survivor → one regeneration, warmer, with the reject cue; th
   assert.ok(first.messages.at(-1)?.content.endsWith('2 messages.'));
   // G8: a short reaction, not a rewrite (a copy can recur: G8 repair 1 keeps the plan only after laugh / opener rejects);
   // G8 repair 1: its messages follow the claim's at the short length's rate (here 2 asked, S or XS)
-  assert.match(String(second.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message|2 messages)\. Réagis plutôt en quelques mots, à chaud, avec tes propres mots\.$/);
+  // G9 repair 2: a short reaction kept in 2 messages says them in its lead
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message\. Réagis plutôt en quelques mots, à chaud|2 messages\. Réagis plutôt à chaud, en 2 messages courts), avec tes propres mots\.$/);
   assert.equal(res.meta.calls, 2);
   assert.equal(res.meta.regenerated, true);
   assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['copy', 'copy', 'copy']);
@@ -164,7 +177,7 @@ test('G8 repair 1: the regeneration keeps the claim\'s plan after rejections the
   assert.equal(res2.kind, 'speak');
   assert.deepEqual(res2.meta.post[0].candidates.map((c) => c.reject), ['long', 'long', 'long']);
   const [, second2] = chats(s2);
-  assert.match(String(second2.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message|2 messages)\. Réagis plutôt en quelques mots, à chaud\.$/);
+  assert.match(String(second2.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message\. Réagis plutôt en quelques mots, à chaud|2 messages\. Réagis plutôt à chaud, en 2 messages courts)\.$/);
 });
 
 test('G8 repair 1 hintedFormulas: the regeneration names the opener formulas first, up to REGEN_HINT_FORMULAS labels', () => {
@@ -172,7 +185,9 @@ test('G8 repair 1 hintedFormulas: the regeneration names the opener formulas fir
   /** @param {number} i @param {string} kind @returns {any} */
   const f = (i, kind) => ({ id: `f${i}`, regex: `x${i}`, ratePerMsg: 0.01, mode: 'reject', kind, label: `« f${i} »` });
   const atQuota = [...Array.from({ length: 10 }, (_, i) => f(i, 'word')), f(10, 'opener'), f(11, 'opener')];
-  const first = hintedFormulas(atQuota).map((t) => t.id);
+  // G9: the first call names only what the persona wrote lately or was rejected for
+  assert.deepEqual(hintedFormulas(atQuota).map((t) => t.id), []);
+  const first = hintedFormulas(atQuota, null, null, { written: new Set(atQuota.map((t) => t.id)) }).map((t) => t.id);
   assert.equal(first.length, HINT_FORMULAS);
   assert.ok(!first.includes('f10') && !first.includes('f11'), 'first call: the lexicon order');
   const regen = hintedFormulas(atQuota, null, null, { regen: true }).map((t) => t.id);
@@ -400,7 +415,7 @@ test('compose: the cue names the CURRENT anchor author after a Director re-ancho
 test('A8.4: maxPersonaCalls bounds the persona calls (no regeneration with one left; nothing at all with none)', async () => {
   const copy = "j ai arrêté pour ma santé mentale\nj ai arrêté pour ma santé mentale";
   const one = await scene({ script: [[copy, copy, copy], ['grave', 'ouais', 'jsp']] });
-  const r1 = await compose(makeClaim(), composeDeps(one, { maxPersonaCalls: 1 }));
+  const r1 = await compose(makeClaim(), composeDeps(noLastResort(one), { maxPersonaCalls: 1 }));
   assert.deepEqual([r1.kind, r1.kind === 'silence' && r1.reason, r1.meta.calls], ['silence', 'no-survivor', 1]);
   assert.equal(chats(one).length, 1);
 
@@ -434,7 +449,7 @@ test('G8 repair 2: no survivor at the last call → the first answer judged agai
   assert.deepEqual([r1.kind, r1.meta.calls, r1.meta.fallbackFirst], ['speak', 1, true]);
   // a first answer the last call's rules refuse too: silence, as before
   const both = await scene({ script: [[copy, copy, copy], [copy, copy, copy]] });
-  const r2 = await compose(makeClaim(), composeDeps(both));
+  const r2 = await compose(makeClaim(), composeDeps(noLastResort(both)));
   assert.deepEqual([r2.kind, r2.kind === 'silence' && r2.reason, r2.meta.post.length, r2.meta.fallbackFirst], ['silence', 'no-survivor', 3, undefined]);
 });
 
@@ -468,7 +483,7 @@ test('A8.5: threshold_P comes from stats.scoreThreshold (absent: the best non-re
   const high = /** @type {any} */ ({ ...persona, stats: { ...persona.stats, scoreThreshold: 1e9 }, styleCard: persona.styleCard });
   Object.setPrototypeOf(high, Object.getPrototypeOf(persona));
   const s1 = await scene({ responder: () => ['grave', 'ouais', 'jsp'] });
-  const r1 = await compose(makeClaim(), { ...composeDeps(s1), persona: high });
+  const r1 = await compose(makeClaim(), { ...composeDeps(s1), persona: noLastResort({ ...s1, persona: high }).persona });
   assert.deepEqual([r1.kind, r1.kind === 'silence' && r1.reason, r1.meta.calls], ['silence', 'no-survivor', 2], 'nobody reaches the threshold');
 
   const low = /** @type {any} */ ({ ...high, stats: { ...persona.stats, scoreThreshold: -1e9 } });
@@ -646,11 +661,11 @@ test('G7 repair 1: compose balances the plan\'s laugh over the persona\'s earlie
   const res = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs });
   // (G8 B: the multi-message draw is balanced too: these one-message replies may move it; G8 repair 2: the length too)
   const { parts: _p, bucket: _b, ...metaForms } = /** @type {any} */ (res.meta.forms);
-  assert.deepEqual({ ...metaForms, balanced: metaForms.balanced.filter((/** @type {string} */ k) => k !== 'multi' && k !== 'length') }, { laugh: false, emoji: null, balanced: ['laugh'] });
+  assert.deepEqual({ ...metaForms, balanced: metaForms.balanced.filter((/** @type {string} */ k) => k !== 'multi' && k !== 'length') }, { laugh: false, emoji: null, question: null, balanced: ['laugh'] });
   assert.deepEqual(res.kind === 'speak' && res.parts.map((p) => p.text), ['grave'], 'the laugh the balance took back is cut');
   // off (eval --oracle-plan): the plan's draw holds
   const kept = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs, formBalance: false });
-  assert.deepEqual(kept.meta.forms, { laugh: true, emoji: null, parts: 1, bucket: 'S', balanced: [] });
+  assert.deepEqual(kept.meta.forms, { laugh: true, emoji: null, question: null, parts: 1, bucket: 'S', balanced: [] });
   // no earlier reply: the planner's draw is kept as is
   const fresh = await compose(claim, { ...composeDeps({ ...s, persona }), ownOutputs: [] });
   assert.deepEqual(fresh.meta.forms?.balanced.filter((k) => k !== 'multi' && k !== 'length'), []);

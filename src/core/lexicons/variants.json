@@ -8,10 +8,11 @@
     "c'est pas": ["c pas", "cest pas", "c'pas", "spa"],
     "c'était": ["cetait", "c t"],
     "je suis": ["jsuis", "j'suis", "jsui", "chuis", "chui"],
-    "tu es": ["t'es", "t'e", "t es"],
+    "tu es": ["t'es", "t'e", "t es", "t'est"],
     "tu as": ["t'as", "t as"],
     "il y a": ["y'a", "ya", "y a", "il ya"],
     "il y avait": ["y'avait", "yavait"],
+    "il faut": ["faut"],
     "je vais": ["jvais", "j'vais", "chvais"],
     "je veux": ["jveux", "j'veux", "jvx"],
     "je peux": ["jpeux", "j'peux", "jpx"],
@@ -56,6 +57,10 @@
     "attends": ["attend", "atta", "att"],
     "ça va": ["sava", "sa va"],
     "trop": ["trp"],
+    "tout": ["tt"],
+    "toute": ["tte"],
+    "en train de": ["entrain de"],
+    "putain": ["ptn"],
     "tranquille": ["tranquilou", "tranqui", "tranquil"]
   }
 }

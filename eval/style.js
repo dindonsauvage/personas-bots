@@ -40,7 +40,7 @@ const { LEXICONS } = require('../src/core/lexicons');
 const { assistanteseHits } = require('../src/post/score');
 const { copyKey, normalizeForCopy } = require('../src/post/anticopy');
 const { compileTic } = require('../src/post/repetition');
-const { countWords, bucketOf, isGifSlot, normalizeForCompare, emojiTokenRe, isEmoteOnly } = require('../src/post/text');
+const { countWords, bucketOf, isGifSlot, normalizeForCompare, emojiTokenRe, isEmoteOnly, ticText } = require('../src/post/text');
 const { echoShare } = require('../src/post/echo');
 const { gifKeyOf } = require('../src/post/gifs');
 const { firstWordOf, top3Share } = require('../src/post/tics');
@@ -144,7 +144,8 @@ function replyFeatures(lines, ctx = {}) {
     let n = 0;
     for (const l of texts) {
       t.re.lastIndex = 0;
-      if (t.re.test(l)) n++;
+      // G9: custom emotes masked unless the tic is written for one (the post pipeline's test, src/post/text.js ticText)
+      if (t.re.test(ticText(t.re, l))) n++;
     }
     t.re.lastIndex = 0;
     if (n) tics[t.id] = n;

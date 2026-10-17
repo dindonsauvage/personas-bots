@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { checkPath, scanContent, findViolations, collectIds, loadRealIds } = require('../../scripts/check-public');
+const { checkPath, scanContent, findViolations, collectIds, loadRealIds, loadRealNames } = require('../../scripts/check-public');
 
 const ROOT = path.join(__dirname, '..', '..');
 /** Secret-shaped values built at runtime, so that no such literal sits in the repo. */
@@ -78,6 +78,43 @@ test('findViolations combines path and content checks and skips binaries', () =>
   assert.match(problems[0], /^data\/config\.json : /);
   assert.match(problems[1], /^src\/a\.js:1 : ressemble à un token Discord$/);
   assert.ok(problems.every((p) => !p.includes(FAKE_TOKEN)));
+});
+
+test('G9 review: scanContent flags real first names, person / persona ids and aliases as whole words (A7.11), never the author field', () => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-names-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'identity'));
+    // synthetic people file: the real one lives in the gitignored data/
+    fs.writeFileSync(path.join(dir, 'identity', 'people.json'), JSON.stringify({
+      version: 1,
+      persons: [{ personId: 'zoltan', firstName: 'Zoltán', pronoun: 'il', userIds: [], aliases: [{ a: 'zozo', m: 'word' }, { a: 'zz', m: 'word' }], personaId: 'zol-tan9' }],
+    }));
+    const names = loadRealNames(dir);
+    assert.ok(names);
+    const text = [
+      'ok',
+      '// G9 (diag zol-tan9 §2): …',
+      'const who = "ZOLTAN";',
+      'salut zozo',
+      'zozotte and zoltanesque are other words',
+      'zz is too short to be checked',
+      '  "author": "Zoltan",',
+    ].join('\n');
+    assert.deepEqual(scanContent(text, new Set(), names).map((f) => f.line), [2, 3, 4]);
+    assert.equal(loadRealNames(path.join(dir, 'nothing')), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('G9 review: the committed sources and tests name nobody real (names from the local data/ when present)', () => {
+  const names = loadRealNames(path.join(ROOT, 'data'));
+  if (!names) return;
+  const paths = ['src', 'eval', 'scripts', 'sim', 'test'].flatMap((d) => walk(d)).filter((p) => /\.(?:js|json|md|txt)$/.test(p));
+  assert.ok(paths.length > 50);
+  const problems = findViolations({ paths, read: (p) => fs.readFileSync(path.join(ROOT, p)), realIds: new Set(), realNames: names });
+  assert.deepEqual(problems, []);
 });
 
 test('collectIds finds ids in keys and values', () => {
