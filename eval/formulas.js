@@ -22,6 +22,7 @@ const { compileTic } = require('../src/post/repetition');
 const { isGifSlot, ticText } = require('../src/post/text');
 const { hasYear, hasClockTime } = require('../src/post/dates');
 const { readJsonIfExists } = require('../scripts/pipeline/lib/common');
+const { lexiconFileFor } = require('./overlay');
 const { DEFAULT_DATA_DIR, runDirOf, readRun, writeJsonFile, parseCli, runCli, isSpoken, round, personaOrder } = require('./common');
 
 /** @typedef {import('./common').Triple} Triple */
@@ -41,12 +42,13 @@ const gateMax = (realRate, genLines) => Math.max(1, Math.ceil(2 * Math.max(0, re
 const strictMax = (realRate, genLines) => Math.floor(2 * Math.max(0, realRate) * genLines + 1e-9);
 
 /**
- * The formulas and date rates of a person (lexicon of step 15); empty without it.
- * @param {string} dataDir @param {string} personId
+ * The formulas and date rates of a person (lexicon of step 15); empty without it. G10: a run made with an overlay that
+ * changed the person's lexicon (eval/generate.js --overlay) is measured against that lexicon (`runDir`).
+ * @param {string} dataDir @param {string} personId @param {string|null} [runDir]
  * @returns {{ formulas: { id: string, kind: string|null, mode: string, rate: number, re: RegExp }[], dates: { year: number, clock: number }|null }}
  */
-function formulaRefs(dataDir, personId) {
-  const lex = readJsonIfExists(path.join(dataDir, 'stats', `${personId}.lexicon.json`));
+function formulaRefs(dataDir, personId, runDir = null) {
+  const lex = readJsonIfExists(lexiconFileFor(dataDir, personId, runDir));
   const formulas = [];
   for (const t of lex?.tics ?? []) {
     if (!t.mode) continue;
@@ -93,7 +95,8 @@ function rejections(ts) {
     for (const ids of hinted ?? []) for (const id of Array.isArray(ids) ? ids : []) cell(String(id)).hinted++;
     for (const [k, p] of (s.post ?? []).entries()) {
       // G8 repair 2: the composer's second look at the first answer (`fallback`) is no new candidate: counted once
-      if (p.fallback) continue;
+      // G10: nor the noCommit last resort's pass with its cuts (`forcedCut`)
+      if (p.fallback || p.forcedCut) continue;
       for (const c of p.candidates ?? []) {
         if (c.reject) rejects[c.reject] = (rejects[c.reject] ?? 0) + 1;
         if (c.reject === 'tic-quota' && c.tic) {
@@ -213,7 +216,7 @@ async function main(argv) {
   if (!a.run) throw new Error('usage : node eval/formulas.js --run <dossier|nom>');
   const dir = runDirOf(a.data, a.run);
   const { run, triples } = readRun(dir);
-  const r = formulaMetrics(triples, { refs: (personId) => formulaRefs(a.data, personId), order: personaOrder(run, triples) });
+  const r = formulaMetrics(triples, { refs: (personId) => formulaRefs(a.data, personId, dir), order: personaOrder(run, triples) });
   writeJsonFile(path.join(dir, 'formulas.json'), r);
   const out = [`formules : ${triples.length} cas, ${r.pooled.formulas} formules suivies, ${r.pooled.failing} au-dessus de 2 × le réel (stricte, sans usage toléré : ${r.pooled.strictFailing}) (part des réponses avec formule ${r.pooled.replyShare ?? '-'})`];
   for (const [p, s] of Object.entries(r.personas)) {

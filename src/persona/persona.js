@@ -18,7 +18,7 @@ const { renderStyleCard } = require('./styleCard');
 const { Retriever } = require('./retrieval');
 const { realRates } = require('../post/repetition');
 const { realEchoShare } = require('../post/echo');
-const { styleRates, planStats, continuationLimit } = require('../post/forms');
+const { styleRates, planStats, continuationLimit, joinSepOf } = require('../post/forms');
 const { gifRepeatRate } = require('../post/gifs');
 const { motifRate } = require('../post/motifs');
 const { bibleWords, bibleWordShare } = require('../post/lore');
@@ -459,6 +459,15 @@ class PersonaRuntime {
     // G9 repair 1: the opener formulas the person mostly opens a question with (post/tics.js questionOpeners): the first
     // call's hint names those at quota when the plan draws a question
     if (this.realRates && measured) this.realRates = { ...this.realRates, questionOpeners: questionOpeners(this.quotaLexicon, measured.lines) };
+    // G10: the person's TRAIN openers (step 05 stats.openers: post/tics.js openerQuota) and how they join two sentences in
+    // one message (stats.joins: post/forms.js joinLongContinuations); absent from older stats → the G9 rules
+    if (this.realRates) {
+      this.realRates = {
+        ...this.realRates,
+        openers: o.stats.openers ?? null,
+        joinSep: joinSepOf(o.stats.joins ?? null),
+      };
+    }
     /**
      * G8 B: the session casing (post/forms.js applySessionCasing): step 15's P(lowercase | the session's last messages),
      * a session's first message at the plan's lowercase-start rate; null without step 15's table.

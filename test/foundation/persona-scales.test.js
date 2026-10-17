@@ -52,12 +52,25 @@ test('withPersonaScales: replaces only the given keys, keeps the others, is idem
   const g = GlobalConfigSchema.parse({ version: 2, personaScales: { exemple: { speak: 3, reactions: 0 } } });
   const p = PersonaConfigSchema.parse({ version: 2, id: 'exemple', scales: { speak: 0.5, latency: 1.2, initiative: 2 } });
   const q = withPersonaScales(g, p);
-  assert.deepEqual(q.scales, { speak: 3, latency: 1.2, reactions: 0, initiative: 2, length: 1, mentions: 1 });
+  assert.deepEqual(q.scales, { speak: 3, latency: 1.2, reactions: 0, initiative: 2, length: 1, mentions: 1, lengthShift: 0 });
   assert.equal(p.scales.speak, 0.5, 'the input is not mutated');
   assert.deepEqual(withPersonaScales(g, q), q, 'idempotent');
   assert.equal(withPersonaScales(g, q), q, 'nothing to change: same object');
   const other = PersonaConfigSchema.parse({ version: 2, id: 'autre' });
   assert.equal(withPersonaScales(g, other), other);
+});
+
+test('G10 the length knob: personaScales.<id>.lengthShift is 0 or -1 (default 0) and reaches the persona\'s scales', () => {
+  const g = GlobalConfigSchema.parse({ version: 2, personaScales: { exemple: { lengthShift: -1 } } });
+  assert.deepEqual(g.personaScales.exemple, { lengthShift: -1 });
+  for (const bad of [1, -2, 0.5, '-1']) {
+    assert.throws(() => parseOrThrow(GlobalConfigSchema, { version: 2, personaScales: { exemple: { lengthShift: bad } } }, 'c'), /invalide/, String(bad));
+  }
+  const p = PersonaConfigSchema.parse({ version: 2, id: 'exemple' });
+  assert.equal(p.scales.lengthShift, 0, 'default: the plan as drawn');
+  assert.equal(withPersonaScales(g, p).scales.lengthShift, -1);
+  assert.equal(withPersonaScales(GlobalConfigSchema.parse({ version: 2, personaScales: { exemple: { lengthShift: 0 } } }), withPersonaScales(g, p)).scales.lengthShift, 0);
+  assert.throws(() => PersonaConfigSchema.parse({ version: 2, id: 'exemple', scales: { lengthShift: 2 } }));
 });
 
 test('loadConfig (v2): personaScales are merged into the persona configs, an unknown persona id is warned about', () => {

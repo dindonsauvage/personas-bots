@@ -164,10 +164,12 @@ test('G8 B recentGifKeys / resolveGifs: a GIF already sent is excluded once the 
     { url: 'https://tenor.com/view/chat-qui-danse-gif-1', slug: 'chat qui danse', tokens: ['chat', 'danse'], uses: 9, alive: true, checkedAt: '' },
     { url: 'https://tenor.com/view/chat-qui-dort-gif-2', slug: 'chat qui dort', tokens: ['chat', 'dort'], uses: 2, alive: true, checkedAt: '' },
   ];
-  const own = ['ok', '[gif: chat qui danse]', 'mdr'];
+  // G10: the rate rule reads the outputs older than the last GIF_NO_REPEAT_WINDOW (those are never sent again)
+  const own = ['ok', '[gif: chat qui danse]', ...Array.from({ length: G.GIF_NO_REPEAT_WINDOW }, (_, i) => `phrase ${i}`)];
   assert.deepEqual(G.recentGifKeys(own, 0, gifs), ['chat qui danse'], 'a person who never repeats: no repeat allowed');
-  assert.deepEqual(G.recentGifKeys(own, 0.9, gifs), [], 'floor(1.5 × 0.9 × 2) = 2 repeats allowed');
+  assert.deepEqual(G.recentGifKeys(own, 0.9, gifs), [], 'the person\'s reuse rate allows a repeat');
   assert.deepEqual(G.recentGifKeys(own, null, gifs), [], 'no rate (no index): no cap');
+  assert.deepEqual(G.recentGifKeys(['ok', '[gif: chat qui danse]', 'mdr'], 0.9, gifs), ['chat qui danse'], 'G10: within the last 40 outputs, never again');
   assert.deepEqual(G.resolveGifs(['[gif: chat]'], gifs), [gifs[0].url]);
   assert.deepEqual(G.resolveGifs(['[gif: chat]'], gifs, { exclude: ['chat qui danse'] }), [gifs[1].url]);
   assert.deepEqual(G.resolveGifs(['[gif: danse]'], gifs, { exclude: ['chat qui danse'] }), [], 'no other match: the slot goes');

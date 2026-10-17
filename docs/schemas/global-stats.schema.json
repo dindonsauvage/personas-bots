@@ -764,6 +764,64 @@
                   "type": "string"
                 }
               }
+            },
+            "openers": {
+              "type": "object",
+              "properties": {
+                "words": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "bigrams": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                }
+              },
+              "required": [
+                "words",
+                "bigrams"
+              ],
+              "additionalProperties": false
+            },
+            "joins": {
+              "type": "object",
+              "properties": {
+                "period": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "comma": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "upper": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "period",
+                "comma",
+                "upper"
+              ],
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

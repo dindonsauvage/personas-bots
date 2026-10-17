@@ -53,8 +53,10 @@ test('G9 first-word quota: no first word over 2 × the person\'s share of it (on
 
 test('G9 continuations: a message after the first longer than the person\'s continuations joins the one before (no setup + punchline)', () => {
   const long = 'tu te rends compte que la carte graphique coûte plus cher que ta voiture';
-  assert.deepEqual(F.joinLongContinuations(['quand t’achètes un pc', long], 8), { lines: [`quand t’achètes un pc ${long}`], joined: 1 });
-  assert.deepEqual(F.joinLongContinuations(['ouais', 'grave il a raison'], 8), { lines: ['ouais', 'grave il a raison'], joined: 0 });
+  // G10: joined with the person's separator (here a comma), never glued; without one, cut (see g10-generic.test.js)
+  const comma = /** @type {const} */ ({ mark: ',', upper: false });
+  assert.deepEqual(F.joinLongContinuations(['quand t’achètes un pc', long], 8, comma), { lines: [`quand t’achètes un pc, ${long}`], joined: 1, cut: 0, kept: 0 });
+  assert.deepEqual(F.joinLongContinuations(['ouais', 'grave il a raison'], 8, comma), { lines: ['ouais', 'grave il a raison'], joined: 0, cut: 0, kept: 0 });
   // emote-alone and GIF messages are no continuation
   assert.equal(F.joinLongContinuations(['ok', ':chat:', '[gif: un chat qui danse sur une table en bois vernie]'], 2).joined, 0);
   assert.equal(F.continuationsFit(['ah', long], 8), false);
@@ -63,7 +65,7 @@ test('G9 continuations: a message after the first longer than the person\'s cont
   assert.equal(F.continuationLimit(replies), 10);
   assert.equal(F.continuationLimit(replies.slice(0, 5)), null, 'fewer than 30 continuations');
   // in the pipeline: flagged, and no message after the first beyond the limit
-  const ctx = makeCtx({ lexicon: lex([]), ownOutputs: [], plan: makePlan({ bucket: 'M', parts: 2 }), realRates: { n: 10, emoteOnly: 0, gif: 0, byCtx: {}, short: new Map(), contMax: 6 } });
+  const ctx = makeCtx({ lexicon: lex([]), ownOutputs: [], plan: makePlan({ bucket: 'M', parts: 2 }), realRates: { n: 10, emoteOnly: 0, gif: 0, byCtx: {}, short: new Map(), contMax: 6, joinSep: comma } });
   const c = P.runCandidate(`quand t’achètes un pc\n${long}`, ctx);
   assert.equal(c.reject, null);
   assert.ok(c.flags.includes('cont-join'), c.flags.join(','));

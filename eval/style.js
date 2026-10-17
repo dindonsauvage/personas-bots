@@ -47,6 +47,7 @@ const { firstWordOf, top3Share } = require('../src/post/tics');
 const { messageStyle } = require('../scripts/pipeline/lib/style');
 const { readJsonIfExists } = require('../scripts/pipeline/lib/common');
 const { indexFile } = require('../scripts/pipeline/persona/shared');
+const { lexiconFileFor } = require('./overlay');
 const { floorFlags, FLOOR_TARGET } = require('../scripts/pipeline/12-evalsets');
 const {
   DEFAULT_DATA_DIR, runDirOf, readRun, writeJsonFile, parseCli, runCli, isSpoken, jsd, round, mean, personaOrder,
@@ -362,11 +363,12 @@ function aggregate(cases, ticRates = {}, formulaIds = []) {
 }
 
 /**
- * The persona's tics (train lexicon) and production copyset.
- * @param {string} dataDir @param {string} personaId @param {string} personId
+ * The persona's tics (train lexicon) and production copyset. G10: the lexicon a run's overlay changed, when it did
+ * (eval/overlay.js lexiconFileFor, `runDir`).
+ * @param {string} dataDir @param {string} personaId @param {string} personId @param {string|null} [runDir]
  */
-function personaRefs(dataDir, personaId, personId) {
-  const lex = readJsonIfExists(path.join(dataDir, 'stats', `${personId}.lexicon.json`));
+function personaRefs(dataDir, personaId, personId, runDir = null) {
+  const lex = readJsonIfExists(lexiconFileFor(dataDir, personId, runDir));
   /** @type {{ id: string, re: RegExp }[]} */
   const tics = [];
   /** @type {Record<string, number>} */
@@ -493,7 +495,7 @@ async function main(argv) {
   const last = corpusLastText(a.data);
   let r;
   try {
-    r = styleMetrics(triples, { refs: (p, personId) => personaRefs(a.data, p, personId), order: personaOrder(run, triples), lastTextOf: last?.lastTextOf ?? null });
+    r = styleMetrics(triples, { refs: (p, personId) => personaRefs(a.data, p, personId, dir), order: personaOrder(run, triples), lastTextOf: last?.lastTextOf ?? null });
   } finally {
     last?.close();
   }

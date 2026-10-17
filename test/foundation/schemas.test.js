@@ -120,7 +120,7 @@ test('persona config: defaults, and an enabled persona needs a personId', () => 
   const p = S.PersonaConfigSchema.parse({ version: 2, id: 'exemple' });
   assert.equal(p.enabled, false);
   assert.equal(p.personId, null);
-  assert.deepEqual(p.scales, { speak: 1, latency: 1, reactions: 1, initiative: 1, length: 1, mentions: 1 });
+  assert.deepEqual(p.scales, { speak: 1, latency: 1, reactions: 1, initiative: 1, length: 1, mentions: 1, lengthShift: 0 });
   assert.deepEqual(p.initiative, { enabled: true, channels: [], seeds: [] });
   assert.throws(() => S.parseOrThrow(S.PersonaConfigSchema, { version: 2, id: 'exemple', enabled: true }, 'p'), /personId confirmé/);
   assert.throws(

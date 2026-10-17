@@ -197,6 +197,17 @@ const PersonStatsSchema = z.object({
   scoreThreshold: z.number().optional(),
   initiative: z.object({ openerRatePerHour: PerHow, quietGapMinMedian: NonNeg, pingRate: Prob }),
   aliasesUsedFor: z.record(z.string(), z.array(z.string())),
+  /**
+   * G10 (step 05, TRAIN): the shares of the person's messages opening with each first word / first two words
+   * (src/post/tics.js openerKeys): the server's vocabulary and the person's own, shrunk toward the server — the openers'
+   * quota (post/tics.js openerQuota). Absent (older stats): the G9 first-word quota.
+   */
+  openers: z.object({ words: z.record(z.string(), Prob), bigrams: z.record(z.string(), Prob) }).optional(),
+  /**
+   * G10 (step 05, TRAIN): among the person's messages of ≥ 6 words, the share holding a sentence mark inside, a comma
+   * inside, and P(a capital after the mark): the separator of a joined continuation (post/forms.js joinSepOf).
+   */
+  joins: z.object({ period: Prob, comma: Prob, upper: Prob }).optional(),
 }).meta({ id: 'PersonStats', title: 'data/stats/<personId>.json (§20)' });
 
 const GlobalStatsSchema = z.object({
@@ -470,13 +481,24 @@ const LlmSchema = z.strictObject({
   }
 });
 
-/** The activity scales a global `personaScales` entry may set (A11.7); absent keys keep the persona file's value. */
-const PERSONA_SCALE_KEYS = /** @type {const} */ (['speak', 'initiative', 'reactions']);
+/**
+ * The activity scales a global `personaScales` entry may set (A11.7); absent keys keep the persona file's value. G10:
+ * `lengthShift` too (the length knob, see PersonaConfigSchema.scales).
+ */
+const PERSONA_SCALE_KEYS = /** @type {const} */ (['speak', 'initiative', 'reactions', 'lengthShift']);
+
+/**
+ * G10 (G9 REPORT §2: the replies of ≥ 16 words fooled the judges at 0.009): a plan of M, L or XL drawn for the persona is
+ * asked one bucket shorter (M → S, L → M, XL → L) at -1; 0 (default) leaves the plan as drawn. A per-persona knob the DEV
+ * tournament sets (no persona's value is changed by the code).
+ */
+const LengthShift = z.union([z.literal(0), z.literal(-1)]);
 
 const PersonaScalesSchema = z.strictObject({
   speak: NonNeg.optional(),
   initiative: NonNeg.optional(),
   reactions: NonNeg.optional(),
+  lengthShift: LengthShift.optional(),
 });
 
 const GlobalConfigSchema = z.strictObject({
@@ -738,6 +760,8 @@ const PersonaConfigSchema = z.strictObject({
     initiative: NonNeg.default(1),
     length: z.number().positive().default(1),
     mentions: NonNeg.default(1),
+    /** G10: the length knob (LengthShift): -1 asks a plan of M / L / XL one bucket shorter; 0 leaves it */
+    lengthShift: LengthShift.default(0),
   }),
   /** keyed by personId, multiplies the data affinity */
   affinityOverrides: z.record(PersonIdStr, z.number().positive()).default(() => ({})),
@@ -802,7 +826,7 @@ function parseOrThrow(schema, value, label) {
  * there replaces the persona's own value; nothing else changes. Idempotent (loadConfig and the Director both apply
  * it). Returns the same object when there is nothing to merge.
  * @template {{ id: string, scales: Record<string, number> }} P
- * @param {{ personaScales?: Record<string, { speak?: number, initiative?: number, reactions?: number }> }} global
+ * @param {{ personaScales?: Record<string, { speak?: number, initiative?: number, reactions?: number, lengthShift?: number }> }} global
  * @param {P} persona
  * @returns {P}
  */
@@ -813,7 +837,8 @@ function withPersonaScales(global, persona) {
   const over = {};
   for (const k of PERSONA_SCALE_KEYS) {
     const v = entry[k];
-    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) over[k] = v;
+    // G10: the length knob is 0 or -1 (LengthShift); the activity scales are ≥ 0
+    if (k === 'lengthShift' ? v === 0 || v === -1 : typeof v === 'number' && Number.isFinite(v) && v >= 0) over[k] = /** @type {number} */ (v);
   }
   if (!Object.keys(over).length || Object.entries(over).every(([k, v]) => persona.scales[k] === v)) return persona;
   return { ...persona, scales: { ...persona.scales, ...over } };

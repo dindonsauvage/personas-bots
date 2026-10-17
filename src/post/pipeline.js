@@ -53,6 +53,12 @@
  * G9 repair 2: the motif and bible-word rules drop a sentence before a message (`motif-sentence`, `lore-sentence`); the
  * bible words are held as a set at the person's share (lore.js); a short regeneration that keeps several messages says
  * them in its lead (regenCueFor).
+ * G10 (G9 REPORT §2 / §3): a GIF of the persona's last 40 outputs is never sent again (gifs.js); a rare opener (first word
+ * or first two words, the person's TRAIN table, stats.openers) stays within twice the person's rate — cut when clean, else
+ * rejected `opener-rare` (a short reaction, then the last resort; tics.js openerQuota); a long continuation is joined with
+ * the person's separator, else cut (`cont-join` / `cont-cut`, forms.js joinLongContinuations); with `forceCut` (the
+ * composer's noCommit last resort) an opener or a formula over quota is cut out of its line instead of rejecting
+ * (`opener-forced`, `formula-forced:<id>`).
  * Selection (`selectCandidates`): a majority `[rien]` among the VALID candidates is silence (invalid ones —
  * truncated, empty, unusable reaction — abstain, AMENDMENTS A7.7); otherwise the best non-rejected candidate with
  * S ≥ threshold_P, a candidate of the form the plan drew (an emote alone, a GIF) first; no survivor → regenerate
@@ -85,7 +91,7 @@ const { parseGrammar, resolveReaction } = require('./grammar');
 const { clean } = require('./clean');
 const { shape, enforceLength, fillParts, Q75 } = require('./shape');
 const { idiolect } = require('./idiolect');
-const { repetitionCheck, formulasAtQuota, compileTic, formulaAllowance, FORMULA_WINDOW } = require('./repetition');
+const { repetitionCheck, formulasAtQuota, compileTic, formulaAllowance, holdsCommitGuard, FORMULA_WINDOW } = require('./repetition');
 const { trimInventedDates } = require('./dates');
 const { anticopy } = require('./anticopy');
 const { scoreBreakdown, assistanteseHits, withNeDropped } = require('./score');
@@ -94,11 +100,13 @@ const { resolveGifs, recentGifKeys } = require('./gifs');
 const { resolveEmojis } = require('./emojis');
 const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
-const { applyPlanForms, sendableEmojis, multiAllowed, placeEmojis, applySessionCasing, joinLongContinuations, continuationsFit } = require('./forms');
+const {
+  applyPlanForms, sendableEmojis, multiAllowed, placeEmojis, applySessionCasing, joinLongContinuations, continuationsFit, joinForPerson,
+} = require('./forms');
 const { dropDangling, namesOf } = require('./dangling');
 const { motifQuota } = require('./motifs');
 const { loreQuota } = require('./lore');
-const { insertTic, openerDiversity, openerWordQuota, firstWordOf } = require('./tics');
+const { insertTic, openerDiversity, openerWordQuota, openerQuota, firstWordOf } = require('./tics');
 const { isGifSlot, countWords, bucketOf, bucketIndex, formOfLines, formOfPlan, fold } = require('./text');
 
 /** The plan with the A11.1 `emoteOnly` draw (planner.js; to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
@@ -161,6 +169,9 @@ const STEPS = Object.freeze([
  *   absent → the score.js defaults
  * @property {number} [threshold]  threshold_P (10th percentile of S on real dev replies); absent = no threshold
  * @property {boolean} [isRegen]  this is the one regeneration: no survivor → silence
+ * @property {boolean} [forceCut]  G10: the composer's noCommit last resort — an opener formula, a formula or a rare opener
+ *   over its quota is cut out of the line instead of rejecting the candidate (repetition.js forceCutFormulas, tics.js
+ *   forceOpenerCut: never a negation, ≥ 2 words left); every floor rule holds as on any call
  * @property {number} [regenTempBump]  generation.regenTempBump (default 0.1)
  * @property {'short'|'keep'} [regenPlan]  G8 repair 1: generation.regenPlan, the regeneration's plan (regenKeepsPlan;
  *   default 'short')
@@ -203,6 +214,7 @@ const STEPS = Object.freeze([
  * @property {string[]} blocked  reasons of the winners refused by finalize (moderation, empty)
  * @property {boolean} [fallback]  G8 repair 2: the composer's second look at the first answer under the last call's rules
  * @property {boolean} [shortFallback]  G9: the composer's last resort, one of the person's short replies (post/fallback.js)
+ * @property {boolean} [forcedCut]  G10: the composer's noCommit last resort, an answer with its opener / formula cut (forceCut)
  */
 
 /**
@@ -274,7 +286,11 @@ function runCandidate(raw, ctx, index = 0) {
 
   // 3. shape — G7: one message when the plan asks for one or the person's multi-message quota is used up (forms.js)
   const oneMessage = ctx.plan.parts === 1 || !multiAllowed(ctx.ownReplyParts, ctx.realRates?.multi);
-  lines = shape(lines, ctx.plan, ctx.stats, flags, { oneMessage, maxParts: ctx.maxParts });
+  // G10 review (G9 REPORT §2 « phrases collées »: shape's joins glued two sentences with a space too): with the person's
+  // separator when the stats tell it (forms.js joinForPerson), the G7 space otherwise (older stats)
+  const nameSet = new Set([...namesOf([ctx.firstName, ...(ctx.labels ?? [])])].map(fold));
+  const joinSep = ctx.realRates?.joinSep ?? null;
+  lines = shape(lines, ctx.plan, ctx.stats, flags, { oneMessage, maxParts: ctx.maxParts, join: joinSep ? joinForPerson(joinSep, nameSet) : null });
   // G8 (G7 REPORT §6.1): the plan's length holds — cut at a message or sentence boundary, else rejected
   const len = enforceLength(lines, ctx.lengthBucket ?? ctx.plan.bucket);
   // G8 review: on the claim's last call a reply that cannot be cut at a message or sentence boundary is kept (a style
@@ -288,11 +304,14 @@ function runCandidate(raw, ctx, index = 0) {
   }
   // G9 (G8 REPORT §5.1: built punchlines over several messages): a message after the first longer than the person's
   // continuations is joined to the one before it (post/forms.js joinLongContinuations)
-  const cont = joinLongContinuations(lines, ctx.realRates?.contMax ?? null);
-  if (cont.joined) {
-    flags.add('cont-join');
-    lines = cont.lines;
-  }
+  // G10 (G9 REPORT §2: 18 joined replies glued two sentences without punctuation, 0.03 fooled): with the person's
+  // separator (realRates.joinSep, step 05's stats.joins), else the long continuation is cut (`cont-cut`)
+  // G10 review (A10.4 f): under a noCommit plan a continuation holding a negation, a hedge, a condition, a contrast or a
+  // question is never cut (repetition.js holdsCommitGuard): it stays a message of its own
+  const cont = joinLongContinuations(lines, ctx.realRates?.contMax ?? null, joinSep, nameSet, ctx.plan.noCommit ? holdsCommitGuard : null);
+  if (cont.joined) flags.add('cont-join');
+  if (cont.cut) flags.add('cont-cut');
+  if (cont.joined || cont.cut) lines = cont.lines;
   step('shape', lines);
   const assistantesePre = assistanteseHits(lines, ctx.assistantese);
 
@@ -349,9 +368,11 @@ function runCandidate(raw, ctx, index = 0) {
   const names = namesOf([ctx.firstName, ...(ctx.labels ?? [])]);
   const rep = repetitionCheck(lines, {
     ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, recentTexts: ctx.recentTexts, twinTexts: ctx.twinTexts,
-    lexicon: ctx.lexicon, realRates: ctx.realRates, names, lastCall: Boolean(ctx.isRegen),
+    lexicon: ctx.lexicon, realRates: ctx.realRates, names, lastCall: Boolean(ctx.isRegen), forceCut: Boolean(ctx.forceCut),
   });
   lines = rep.lines;
+  // G10: the noCommit last resort cut a formula out of its line (repetition.js forceCutFormulas; data ids)
+  for (const id of rep.formulaForced ?? []) flags.add(`formula-forced:${id}`);
   // G8: the opener formulas over quota cut instead of a regeneration (data ids)
   for (const id of rep.openerCuts ?? []) flags.add(`opener:${id}`);
   // G8 repair 2: the messages of a formula over quota dropped instead of a regeneration; a tic removed at a line's edge
@@ -463,15 +484,27 @@ function runCandidate(raw, ctx, index = 0) {
   lines = od.lines;
   // G9 (G9 diag P1 §2, P2 §3): no first word over 2 × the person's share of it (one use always allowed): cut when
   // it leaves cleanly, else kept — rejected only for a word alien to the person (post/tics.js openerWordQuota)
-  const ow = openerWordQuota(lines, {
-    ownOutputs: ctx.ownOutputs, shares: ctx.realRates?.firstWords ?? null, names: folded, lastCall: Boolean(ctx.isRegen), accept: passesStep5,
-  });
-  if (ow.reject) return { ...rejected('opener-word', lines), rep: rep.rep, echo: eb.share };
+  // G10 (G9 REPORT §2): with the person's TRAIN opener table (stats.openers, step 05), a rare opener — first word or first
+  // two words — stays within twice the person's rate over the known history: cut when it leaves cleanly, else rejected
+  // (`opener-rare`, a short reaction then the composer's last resort), on the last call too; the noCommit last resort
+  // (`forceCut`) cuts it instead (post/tics.js openerQuota)
+  const table = ctx.realRates?.openers ?? null;
+  const ow = table
+    ? openerQuota(lines, {
+      ownOutputs: ctx.ownOutputs, table, names: folded, lastCall: Boolean(ctx.isRegen), force: Boolean(ctx.forceCut), accept: passesStep5,
+      // a person's name or alias in front (the people of the server): the person spoken to, no opener tic
+      isName: ctx.mentions ? (w) => ctx.mentions?.resolve(w) != null : null,
+    })
+    : { ...openerWordQuota(lines, {
+      ownOutputs: ctx.ownOutputs, shares: ctx.realRates?.firstWords ?? null, names: folded, lastCall: Boolean(ctx.isRegen), accept: passesStep5,
+    }), forced: 0 };
+  if (ow.reject) return { ...rejected(table ? 'opener-rare' : 'opener-word', lines), rep: rep.rep, echo: eb.share };
   if (ow.cut) flags.add('opener-word-cut');
+  if (ow.forced) flags.add('opener-forced');
   if (ow.kept) flags.add('opener-word-kept');
   lines = ow.lines;
   // G8 review: an opener cut there may leave an emoji in front of the line ("ouais 😂 grave" → "😂 grave"): moved again
-  if (od.cut || ow.cut) {
+  if (od.cut || ow.cut || ow.forced) {
     const again = placeEmojis(lines, {
       at: ctx.realRates?.emojiAt ?? null, parts: emojiRoomOf(ctx), u: ctx.rng.fork('emoji-place', regen, index).u(),
       lowerStart: ctx.stats.casing.lowerStart, uCase: ctx.rng.fork('emoji-case', regen, index).u(),
@@ -598,14 +631,14 @@ const GIF_EXCLUDE = new WeakMap();
 
 /**
  * G8 B: the GIF keys the persona may not send again now (gifs.js recentGifKeys over its known outputs), once per context.
+ * G10: with or without the person's reuse rate (a GIF of the last GIF_NO_REPEAT_WINDOW outputs is never sent again).
  * @param {PostContext} ctx
  */
 function gifExcludeOf(ctx) {
-  const rate = ctx.realRates?.gifRepeat;
-  if (typeof rate !== 'number' || !ctx.ownOutputs?.length) return [];
+  if (!ctx.ownOutputs?.length) return [];
   let out = GIF_EXCLUDE.get(ctx.ownOutputs);
   if (!out) {
-    out = recentGifKeys(ctx.ownOutputs, rate, ctx.gifs);
+    out = recentGifKeys(ctx.ownOutputs, ctx.realRates?.gifRepeat ?? null, ctx.gifs);
     GIF_EXCLUDE.set(ctx.ownOutputs, out);
   }
   return out;
@@ -722,8 +755,14 @@ function noSurvivor(cands, ctx) {
   // G8 repair 2: and its echoed words named (the quote alone: the same word again in 3 regenerations of 3)
   const echoWords = echoCand ? echoedWords(echoCand.lines, ctx.lastText) : [];
   // G8 B: the over-used first word of a reply rejected for its opener (the model's own word, to the model only)
-  const openers = cands.filter((c) => c.reject === 'opener-div' || c.reject === 'opener-word')
-    .map((c) => c.lines.map(firstWordOf).find((w) => w !== null) ?? null).filter((w) => w !== null);
+  // G10: a rare opener's key (its first word or its first two words) for a reply rejected `opener-rare`
+  const openers = cands.filter((c) => c.reject === 'opener-div' || c.reject === 'opener-word' || c.reject === 'opener-rare')
+    .map((c) => (c.reject === 'opener-rare' && ctx.realRates?.openers
+      ? openerQuota(c.lines, {
+        ownOutputs: ctx.ownOutputs, table: ctx.realRates.openers, names: new Set([...namesOf([ctx.firstName, ...(ctx.labels ?? [])])].map(fold)),
+        isName: ctx.mentions ? (w) => ctx.mentions?.resolve(w) != null : null,
+      }).word
+      : null) ?? c.lines.map(firstWordOf).find((w) => w !== null) ?? null).filter((w) => w !== null);
   // G8 repair 1: the reaction keeps the claim's plan only when the rejections cannot recur on the last call (the
   // composer's regeneration plan likewise, regenKeepsPlan); otherwise it is asked short
   const short = !regenKeepsPlan(cands, ctx.regenPlan);
@@ -796,7 +835,7 @@ const CUES = /** @type {const} */ ([
   [['tic-only'], 'avec des mots, pas juste une interjection'],
   [['laugh'], 'sans rire ni « mdr »'],
   [['dangling'], 'des phrases finies'],
-  [['opener-div', 'opener-word'], 'commence ta phrase autrement'],
+  [['opener-div', 'opener-word', 'opener-rare'], 'commence ta phrase autrement'],
   // G9: a recurring motif over the person's rate (post/motifs.js), named after it
   [['motif'], 'sans reprendre tes expressions des messages d’avant'],
   // G9: a bible word the person seldom writes, out of the conversation (post/lore.js), named after it

@@ -144,7 +144,10 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   try {
     const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
     const expected = realRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null })));
-    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, motif, firstWords, contMax, emojis, qGivenInterrog, comma, endMarks, questionOpeners, bibleShare, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, motif, firstWords, contMax, emojis, qGivenInterrog, comma, endMarks, questionOpeners, bibleShare, openers, joinSep, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    // G10: the step-05 opener table and join separator (the fixture stats have neither: the G9 rules; tested in post/g10-generic)
+    assert.equal(openers ?? null, /** @type {any} */ (persona.stats).openers ?? null);
+    assert.ok(joinSep === null || joinSep === undefined || ['.', ',', null].includes(joinSep.mark));
     // G9 repair 2: the share of messages holding a bible word, when the bible has some (tested in post/g9-repair-2)
     assert.ok(bibleShare === undefined || bibleShare === null || (bibleShare >= 0 && bibleShare <= 1));
     // G9 B: how the person's messages end (tested in persona/g9b-persona)

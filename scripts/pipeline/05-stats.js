@@ -20,7 +20,9 @@
  *   relative to the class rate (lib/stats pileOnLiftOf); G9 review: also per message P did not see while engaged
  *   (perIdle, lurking reactions) and that rate per unit of P's online probability (idleAround), all with their own
  *   recency half-life (REACTION_HALF_LIFE_DAYS);
- * - style rates from lib/style.js (the post-processing's own helpers).
+ * - style rates from lib/style.js (the post-processing's own helpers);
+ * - G10: the opener table (`openers`: first words and first two words, the server's vocabulary and the person's own,
+ *   lib/stats openerShares) and how the person writes two sentences in one message (`joins`).
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -153,7 +155,8 @@ function fingerprint(ctx) {
   const inputs = {
     split: m04.outputHash,
     people: hashFile(ctx.paths.people),
-    code: codeHash(baseSources(__filename, path.join(post, 'text.js'), path.join(post, 'idiolect.js'))),
+    // G10: the opener keys (post/tics.js openerKeys) are measured here too
+    code: codeHash(baseSources(__filename, path.join(post, 'text.js'), path.join(post, 'idiolect.js'), path.join(post, 'tics.js'))),
   };
   return { hash: hashJson(inputs), inputs };
 }

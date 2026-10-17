@@ -207,6 +207,13 @@ class PersonAcc {
     this.affinity = new Map();
     /** @type {Map<string, Counter>} */
     this.aliasUse = new Map();
+    /** G10: the messages' opener keys (first word; first two words), weighted (src/post/tics.js openerKeys) */
+    this.openerWords = new Counter();
+    this.openerBigrams = new Counter();
+    /** G10: in the messages of ≥ 6 words, a sentence mark inside, a comma inside, a capital after the mark */
+    this.joinPeriod = new Rate();
+    this.joinComma = new Rate();
+    this.joinUpper = new Rate();
   }
 
   /**
@@ -262,6 +269,16 @@ class PersonAcc {
     r.selfCorrection.add(s.selfCorrection, w);
     r.edit.add(m.edited, w);
     this.mention.add(m.mention, w);
+    // G10: openers and the separator of two sentences in one message (older MessageStyle objects have neither)
+    if (s.opener?.word) {
+      this.openerWords.add(s.opener.word, w);
+      if (s.opener.bigram) this.openerBigrams.add(s.opener.bigram, w);
+    }
+    if (s.join) {
+      this.joinPeriod.add(s.join.period, w);
+      this.joinComma.add(s.join.comma, w);
+      if (s.join.upper !== null) this.joinUpper.add(s.join.upper, w);
+    }
     this.how[m.how] += w;
     let wk = this.weeks.get(m.week);
     if (!wk) {
@@ -388,6 +405,40 @@ function idleAroundOf(idleRate, idleHow, onlineProb) {
   const w = idleHow.reduce((s, x) => s + x, 0);
   const mean = w > 0 ? idleHow.reduce((s, x, h) => s + x * (onlineProb[h] ?? 0), 0) / w : 0;
   return mean > 0 ? Math.min(1, idleRate / mean) : idleRate;
+}
+
+/** G10: openers of at least this share of the server's messages are the server's vocabulary (anyone's possible tic). */
+const OPENER_VOCAB_MIN = 0.0005;
+/** G10: a person's own openers of at least this share are kept beyond the server's vocabulary. */
+const OPENER_OWN_MIN = 0.002;
+
+/**
+ * G10 (G9 REPORT §2, the openers the persons almost never use): the opener table of `stats.openers` — the shares of the
+ * messages (with a first word) opening with each first word / first two words (src/post/tics.js openerKeys). The server
+ * (no prior) keeps its vocabulary (≥ OPENER_VOCAB_MIN); a person gets every key of the server's vocabulary — a share of
+ * 0 is information: the person never opens so — and their own keys ≥ OPENER_OWN_MIN, each shrunk toward the server's
+ * share ((k + 50 μ) / (n + 50)). Shares rounded to 6 digits, zeros left out (an untracked key has no rule).
+ * @param {PersonAcc} a
+ * @param {PersonStats|null} S  the server's finalized stats (null: this is the server)
+ * @returns {{ words: Record<string, number>, bigrams: Record<string, number> }|undefined}
+ */
+function openerShares(a, S) {
+  const prior = /** @type {{ openers?: { words: Record<string, number>, bigrams?: Record<string, number> } }|null} */ (S)?.openers ?? null;
+  const n = a.openerWords.n;
+  if (!(n > 0)) return prior ? { words: { ...prior.words }, bigrams: { ...(prior.bigrams ?? {}) } } : undefined;
+  /** @param {Counter} counter @param {Record<string, number>|null} table */
+  const one = (counter, table) => {
+    const keys = new Set([...Object.keys(table ?? {}), ...[...counter.m].filter(([, k]) => k / n >= (table ? OPENER_OWN_MIN : OPENER_VOCAB_MIN)).map(([key]) => key)]);
+    /** @type {Record<string, number>} */
+    const out = {};
+    for (const key of [...keys].sort()) {
+      const k = counter.m.get(key) ?? 0;
+      const v = round(table ? shrink(k, n, table[key] ?? 0) : k / n, 6);
+      if (v > 0) out[key] = v;
+    }
+    return out;
+  };
+  return { words: one(a.openerWords, prior?.words ?? null), bigrams: one(a.openerBigrams, prior ? prior.bigrams ?? {} : null) };
 }
 
 /**
@@ -592,6 +643,14 @@ function finalizeStats(a, server, meta) {
     aliasesUsedFor,
   };
   if (a.fatigue.count >= 10) st.fatigue = { p90Per10Min: Math.max(1, Math.round(a.fatigue.quantile(0.9))) };
+  // G10: the opener table (openerShares) and how the person writes two sentences in one message (forms.js joinSepOf)
+  const openers = openerShares(a, S);
+  if (openers) st.openers = openers;
+  st.joins = {
+    period: rate(a.joinPeriod, S?.joins?.period, 0.02),
+    comma: rate(a.joinComma, S?.joins?.comma, 0.15),
+    upper: rate(a.joinUpper, S?.joins?.upper, 0.9),
+  };
   return st;
 }
 
@@ -611,5 +670,5 @@ function meanArrays(arrays) {
 
 module.exports = {
   CTX_TYPES, REACT_CLASSES, RATE_KEYS, DEFAULT_Q, Sample, Rate, Counter, PersonAcc, finalizeStats, typingFit, onlineRaw,
-  meanArrays, geometricQ, bucketShares, pileOnLiftOf, idleAroundOf,
+  meanArrays, geometricQ, bucketShares, pileOnLiftOf, idleAroundOf, openerShares, OPENER_VOCAB_MIN, OPENER_OWN_MIN,
 };

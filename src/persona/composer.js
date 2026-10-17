@@ -48,7 +48,7 @@ const { emoteCapReached, formulasAtQuota, compileTic, ticHit, FORMULA_WINDOW, TI
 const { balancePlanForms, formHistory, sessionCasing, balancedBucket, replyWords, DEFAULT_BUCKET_WORDS } = require('../post/forms');
 const { recordEcho } = require('../post/echo');
 const { motifsAtQuota } = require('../post/motifs');
-const { openersAtQuota } = require('../post/tics');
+const { openersAtQuota, rareOpenersAtQuota, OPENER_HINT } = require('../post/tics');
 const { drawShortForms } = require('../post/fallback');
 const { laughRe } = require('../post/idiolect');
 const { drawEmoji } = require('../core/reactions');
@@ -297,6 +297,8 @@ function recentlyWritten(atQuota, ownOutputs) {
  * @property {boolean} [fallbackShort]  G9: the sent reply is one of the person's short replies (post/fallback.js): the last
  *   call left no survivor
  * @property {boolean} [fallbackReaction]  G9: no survivor and no short reply passed: an addressed claim reacts instead
+ * @property {boolean} [fallbackCut]  G10: a noCommit claim's last resort — an answer with its opener / formula over quota
+ *   cut out (noCommitCut; its post meta is the last of `post`, `forcedCut: true`)
  * @property {boolean} [fallbackFirst]  G8 repair 2: the sent reply is the first answer, judged again by the last call's
  *   rules once the regeneration left no survivor (its post meta is the last of `post`, `fallback: true`)
  * @property {{ session: number, lower: number, model: boolean }} [casing]  G8 B: the session casing's history (counts)
@@ -663,8 +665,13 @@ async function composeInner(claim, deps, meta) {
   // G9 repair 1 (G9 DEV check n° 1, one persona's top-3 first words at 0.545 for 0.265 real): prevention first — the
   // first words one more message opening on which would break the opener diversity or the first-word quota
   // (post/tics.js openersAtQuota), named in the same hint
-  const openers = openersAtQuota(ctx.ownOutputs, { top3: persona.realRates?.openerTop3 ?? null, shares: persona.realRates?.firstWords ?? null })
-    .map((w) => `« ${w} » en début de message`);
+  // G10: with the person's TRAIN opener table, the rare openers at quota the persona wrote recently first (tics.js
+  // rareOpenersAtQuota), then the G9 ones (the table's first words as the shares)
+  const openerTable = persona.realRates?.openers ?? null;
+  const openers = [...new Set([
+    ...rareOpenersAtQuota(ctx.ownOutputs, openerTable),
+    ...openersAtQuota(ctx.ownOutputs, { top3: persona.realRates?.openerTop3 ?? null, shares: openerTable?.words ?? persona.realRates?.firstWords ?? null }),
+  ])].slice(0, OPENER_HINT).map((w) => `« ${w} » en début de message`);
   meta.openerHint = openers.length;
 
   // retrieval (§11.3): one embed call, BM25 alone if it fails
@@ -702,10 +709,15 @@ async function composeInner(claim, deps, meta) {
     });
   }
 
+  // G10: the persona's length knob (config personaScales.<id>.lengthShift): a plan of M / L / XL one bucket shorter, the
+  // length balance aiming at the shifted distribution (lengthShifted, balanceLength)
+  const shift = lengthShiftOf(persona);
+  const drawnPlan = shift ? lengthShifted(claim.plan, persona.stats, deps.rng.fork('length-shift', claim.id).u()) : claim.plan;
   // G7 repair 1: the laugh / emoji draws balanced over the persona's earlier replies (post/forms.js balancePlanForms)
   const balanced = deps.formBalance === false
-    ? { plan: claim.plan, changed: [] }
-    : balanceForms(claim.plan, persona, ctx, deps.rng.fork('forms-balance', claim.id), { multi: claim.kind !== 'initiative' });
+    ? { plan: drawnPlan, changed: drawnPlan !== claim.plan ? ['length-shift'] : [] }
+    : balanceForms(drawnPlan, persona, ctx, deps.rng.fork('forms-balance', claim.id), { multi: claim.kind !== 'initiative', lengthShift: shift });
+  if (drawnPlan !== claim.plan && deps.formBalance !== false) balanced.changed = ['length-shift', ...balanced.changed];
   // A11.1: a drawn emote alone the cap would reject (the persona's quota of emotes alone is used up) is asked as words
   // G9 review: in the persona's own thread the plan stays as drawn — the cue quotes its message (ownThread), the length is
   // the person's: on TRAIN their replies after one of their own messages (≥ 3 words, 4 turns before the one answered) are
@@ -827,6 +839,32 @@ async function composeInner(claim, deps, meta) {
     meta.fallbackFirst = true;
     return again;
   };
+  /** G10: the regeneration's answers and plan (the noCommit last resort reads them again). @type {{ raws: RawChoice[], plan: PlanForm }|null} */
+  let regenAnswer = null;
+  /**
+   * G10 (G9 REPORT §3: verif-g9's 3 silences were noCommit claims — the short-reply last resort is barred there, A10.4 f —
+   * whose first answer held an opener or a formula over its quota): the claim's answers, written under the noCommit cue,
+   * judged again by the last call's rules with `forceCut` — the opener or formula over quota cut out of its line instead
+   * of rejecting the answer (post/repetition.js forceCutFormulas, post/tics.js forceOpenerCut: never a negation, ≥ 2 words
+   * left) — the first answer first (the claim's plan), then the regeneration's; every floor and moderation rule holds
+   * (never after a reply the floor or the moderation refused: lastResort's guard). None passes: silence.
+   * @returns {Promise<ComposeResult|null>}
+   */
+  const noCommitCut = async () => {
+    const tries = /** @type {{ raws: RawChoice[], plan: PlanForm }[]} */ ([{ raws: firstRaws, plan: post.plan }, ...(regenAnswer ? [regenAnswer] : [])]);
+    for (const t of tries) {
+      const res = await postProcess(t.raws, { ...post, isRegen: true, forceCut: true, plan: t.plan, lengthBucket: post.plan.bucket });
+      // every pass is traced (ids and reasons only): a floor refusal of the cut answer shows there
+      meta.post.push({ ...res.meta, forcedCut: true });
+      if (res.kind === 'silence' && res.reason === 'moderation-unavailable') return { kind: 'silence', reason: res.reason };
+      if (res.kind !== 'speak') continue;
+      meta.fallbackCut = true;
+      const won = res.meta.candidates.find((c) => c.index === res.meta.winner);
+      recordEcho(persona.echoLedger ?? null, won?.echo ?? null);
+      return { kind: 'speak', parts: res.parts, candidateScore: res.candidateScore };
+    }
+    return null;
+  };
   // A8.4: the claim's budget of persona calls may leave no room for this regeneration
   /**
    * G9 (live: 2 of 16 canary claims `silence:no-survivor`; G9 BASELINE: 8 of 255 DEV cases): when the claim's last call
@@ -844,7 +882,10 @@ async function composeInner(claim, deps, meta) {
     // G9 review: the last resort is no LLM call, so nothing reads the plan's noCommit cue — a habitual « ouais » or a 👍 to
     // « tu viens ce soir ? » would commit the real person (A10.4 f): silence. An opener (initiative) has nobody waiting:
     // silence rather than a stray « mdr » out of nowhere
-    if (claim.plan.noCommit || plan.noCommit || claim.kind === 'initiative') return null;
+    if (claim.kind === 'initiative') return null;
+    // G10 (G9 REPORT §3: the 3 silences of the TEST verification, noCommit claims whose answers held an opener or a
+    // formula over its quota): the answers written under the noCommit cue, with that opener / formula cut (noCommitCut)
+    if (claim.plan.noCommit || plan.noCommit) return noCommitCut();
     const r = deps.rng.fork('short-fallback', claim.id);
     // G9 repair 1 (G9 DEV check n° 1: a persona's laughs at 3 in 24 replies for 1.9 due, one of them a short form « mdr »
     // under a plan that drew no laugh): the forms that agree with the plan's laugh draw first (the balanced one), the
@@ -917,7 +958,9 @@ async function composeInner(claim, deps, meta) {
     meta.hinted?.push([...hintedFormulas(atQuota, pressure, failed, { regen: true }).map((t) => t.id), ...failed]);
     const temperature = Math.min(2, params.temperature + result.temperatureBump);
     const regenPlan = regenOf(post.plan);
-    result = await postProcess(await call(second.messages, temperature), {
+    const regenRaws = await call(second.messages, temperature);
+    regenAnswer = { raws: regenRaws, plan: regenPlan };
+    result = await postProcess(regenRaws, {
       ...post, isRegen: true, plan: regenPlan, lengthBucket: post.plan.bucket,
     });
     meta.post.push(result.meta);
@@ -1010,6 +1053,47 @@ function shortReactionPlan(plan, stats, u, uParts = 1) {
   return { ...plan, bucket, parts: keep ? 2 : 1, estChars };
 }
 
+/** G10: the bucket one shorter of the length knob (personaScales.<id>.lengthShift = -1): M → S, L → M, XL → L. */
+const SHIFT_DOWN = Object.freeze(/** @type {Record<string, import('../types').Bucket>} */ ({ M: 'S', L: 'M', XL: 'L' }));
+
+/**
+ * G10: the persona's length knob (config personaScales.<id>.lengthShift, merged into its scales): -1 or 0.
+ * @param {{ scales?: { lengthShift?: number } }} persona
+ * @returns {0|-1}
+ */
+function lengthShiftOf(persona) {
+  return persona.scales?.lengthShift === -1 ? -1 : 0;
+}
+
+/**
+ * G10: P(XS..XL) with the M, L and XL mass moved one bucket down (the length knob's distribution).
+ * @param {readonly number[]} probs
+ * @returns {number[]}
+ */
+function shiftProbsDown(probs) {
+  const p = BUCKETS.map((_, i) => (Number.isFinite(probs[i]) && probs[i] > 0 ? probs[i] : 0));
+  return [p[0], p[1] + p[2], p[3], p[4], 0];
+}
+
+/**
+ * G10 (G9 REPORT §2: the replies of ≥ 16 words fooled the judges at 0.009, 7 to 15 words at 0.09, ≤ 2 words at 0.33): the
+ * length knob on a drawn plan — a text plan of M, L or XL asks one bucket shorter (SHIFT_DOWN), its messages drawn again
+ * from the person's partsByBucket of the new bucket and its estChars taken from it (as balanceLength moves a bucket); an
+ * emote alone, a GIF, an XS or S plan as drawn.
+ * @template {PlanForm} P
+ * @param {P} plan
+ * @param {PersonStats} stats
+ * @param {number} u  uniform in [0, 1): the messages' draw
+ * @returns {P}
+ */
+function lengthShifted(plan, stats, u) {
+  const to = SHIFT_DOWN[plan.bucket];
+  if (!to || formOfPlan(plan) !== 'text') return plan;
+  const row = /** @type {Record<string, number[]|undefined>} */ (stats.partsByBucket ?? {})[to];
+  const parts = /** @type {1|2|3|4} */ ((((Array.isArray(row) ? drawIndex(row, u) : null) ?? Math.min(3, plan.parts - 1)) + 1));
+  return { ...plan, bucket: to, parts, estChars: stats.length?.medianCharsByBucket?.[to] ?? plan.estChars };
+}
+
 /**
  * G7 repair 1: the claim's laugh / emoji draws balanced over the persona's own earlier replies (the outputs the
  * repetition rules read, grouped by reply): the ctxType's rate the planner drew at (planner.js replyFormRates) and
@@ -1019,14 +1103,15 @@ function shortReactionPlan(plan, stats, u, uParts = 1) {
  * @param {PersonaRuntime} persona
  * @param {{ ownOutputs: readonly string[], ownReplyParts: readonly number[] }} ctx
  * @param {Rng} rng
- * @param {{ multi?: boolean }} [o]  G8 B: balance the multi-message draw too (default true; an opener keeps its plan)
+ * @param {{ multi?: boolean, lengthShift?: 0|-1 }} [o]  G8 B: balance the multi-message draw too (default true; an opener
+ *   keeps its plan). G10: `lengthShift`, the persona's length knob (the length balance aims at the shifted distribution)
  * @returns {{ plan: P, changed: string[] }}
  */
 function balanceForms(plan, persona, ctx, rng, o = {}) {
   const overall = /** @type {{ replyForms?: { laugh?: number, emoji?: number } }} */ (persona.stats)?.replyForms;
   if (!overall) return { plan, changed: [] };
   // G8 repair 2: the length first (the multi-message draw depends on the bucket)
-  const len = o.multi !== false ? balanceLength(plan, persona, ctx, rng) : { plan, changed: false };
+  const len = o.multi !== false ? balanceLength(plan, persona, ctx, rng, o.lengthShift ?? 0) : { plan, changed: false };
   const lengthChanged = len.changed;
   plan = len.plan;
   const cell = replyFormRates(persona.stats, plan.ctxType);
@@ -1057,22 +1142,28 @@ function balanceForms(plan, persona, ctx, rng, o = {}) {
  * shortfall against the person's mean words per reply (styleRates: wordsByBucket over bucketsAll); a moved bucket draws
  * its messages again from partsByBucket and takes its estChars. Not for an emote alone or a GIF (their own forms), nor
  * without the person's style rates.
+ * G10: under the persona's length knob (`lengthShift` -1, lengthShifted already moved the drawn bucket) the planner's
+ * distribution and the person's mean words both come from the shifted distribution (shiftProbsDown): the balance aims at
+ * the knob's length instead of drawing the long buckets back.
  * @template {import('../types').Plan} P
  * @param {P} plan
  * @param {PersonaRuntime} persona
  * @param {{ ownOutputs: readonly string[], ownReplyParts: readonly number[] }} ctx
  * @param {Rng} rng
+ * @param {0|-1} [lengthShift]
  * @returns {{ plan: P, changed: boolean }}
  */
-function balanceLength(plan, persona, ctx, rng) {
+function balanceLength(plan, persona, ctx, rng, lengthShift = 0) {
   const style = persona.styleRates;
   const words = style?.wordsByBucket;
   if (!style || !words || /** @type {PlanForm} */ (plan).emoteOnly === true || plan.gifOk === true) return { plan, changed: false };
   const W = BUCKETS.map((b) => words[b] ?? null);
-  const target = style.bucketsAll.reduce((s, p, i) => s + (p > 0 ? p : 0) * (W[i] ?? DEFAULT_BUCKET_WORDS[i]), 0);
+  const all = lengthShift === -1 ? shiftProbsDown(style.bucketsAll) : style.bucketsAll;
+  const target = all.reduce((s, p, i) => s + (p > 0 ? p : 0) * (W[i] ?? DEFAULT_BUCKET_WORDS[i]), 0);
   const drawn = BUCKETS.indexOf(plan.bucket);
   if (drawn < 0) return { plan, changed: false };
-  const probs = shiftBuckets(bucketProbs(persona.stats, plan.ctxType), persona.scales?.length ?? 1);
+  const planned = shiftBuckets(bucketProbs(persona.stats, plan.ctxType), persona.scales?.length ?? 1);
+  const probs = lengthShift === -1 ? shiftProbsDown(planned) : planned;
   const r = balancedBucket(probs, W, drawn, {
     target, history: replyWords(ctx.ownOutputs, ctx.ownReplyParts), u: rng.fork('length').u(), u2: rng.fork('length-excess').u(),
   });
@@ -1167,7 +1258,7 @@ function postContext(claim, deps, ctx, shots) {
 }
 
 module.exports = {
-  ownThreadOf, OWN_THREAD_TURNS,
+  ownThreadOf, OWN_THREAD_TURNS, lengthShifted, lengthShiftOf, shiftProbsDown, SHIFT_DOWN,
   compose, callParams, maxTokensFor, planMaxTokens, regenSeed, gatherContext, plainOutput, liveReason, formulaHint, hintedFormulas, recentlyWritten,
   recordFormulaPressure, balanceForms, shortReactionPlan, STOP, HISTORY, HINT_FORMULAS, REGEN_HINT_FORMULAS, TOKENS_PER_WORD,
 };

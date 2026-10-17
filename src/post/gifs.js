@@ -9,6 +9,9 @@
  * (GIFs sent + 1)) repeats, no minimum (`recentGifKeys` → `resolveGifs(…, { exclude })`: the next best match is sent,
  * else the slot is dropped). A GIF is known by its slug words (`gifKeyOf`: the bank's slug for a URL of the bank, the
  * words of a `[gif: …]` line), two keys being the same GIF when one starts with the other (a slug is clipped).
+ * G10 (G9 REPORT §2: 13 replies with a GIF the bot had already sent, 0 of 13 fooled the judges): a GIF of the persona's
+ * last GIF_NO_REPEAT_WINDOW outputs is never sent again, whatever the person's reuse rate; the rate rule above only
+ * applies to the older outputs of the known history.
  */
 
 /** @typedef {import('../types').GifBank} GifBank */
@@ -19,6 +22,8 @@ const { formulaAllowance, FORMULA_WINDOW } = require('./repetition');
 
 /** G8 B: the replies a real GIF repeat is looked for in (the persona's whole known history, like the formulas). */
 const GIF_WINDOW = FORMULA_WINDOW;
+/** G10: the persona's last outputs (messages) whose GIFs are never sent again, whatever the person's reuse rate. */
+const GIF_NO_REPEAT_WINDOW = 40;
 
 const STOPWORDS = new Set([
   'le', 'la', 'les', 'un', 'une', 'des', 'de', 'du', 'd', 'l', 'qui', 'que', 'qu', 'et', 'ou', 'au', 'aux', 'en',
@@ -137,26 +142,34 @@ function gifRepeatRate(replies) {
 }
 
 /**
- * The GIFs the persona may not send again now: its GIF lines' keys within its known own outputs (≤ GIF_WINDOW), when
- * one more repeat would run above floor(1.5 × rate × (its GIFs + 1)); [] otherwise, or without a rate (no index).
+ * The GIFs the persona may not send again now: G10, every GIF of its last GIF_NO_REPEAT_WINDOW outputs, always; and
+ * (G8 B) its GIF lines' keys within its known own outputs (≤ GIF_WINDOW), when one more repeat would run above the
+ * person's reuse rate (formulaAllowance(rate, its GIFs + 1)) — that part only with a rate (an index).
  * @param {readonly string[]|null|undefined} ownOutputs  oldest first (URLs as sent, or `[gif: …]` lines)
  * @param {number|null|undefined} rate  gifRepeatRate
  * @param {GifBank|GifBank['gifs']|null|undefined} [bank]
  * @returns {string[]}
  */
 function recentGifKeys(ownOutputs, rate, bank) {
-  if (typeof rate !== 'number' || !Number.isFinite(rate)) return [];
+  const outs = ownOutputs ?? [];
+  /** @type {string[]} */
+  const recent = [];
+  for (const o of outs.slice(-GIF_NO_REPEAT_WINDOW)) {
+    const key = gifKeyOf(o, bank);
+    if (key) recent.push(key);
+  }
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return [...new Set(recent)];
   /** @type {string[]} */
   const keys = [];
   let repeats = 0;
-  for (const o of (ownOutputs ?? []).slice(-GIF_WINDOW)) {
+  for (const o of outs.slice(-GIF_WINDOW)) {
     const key = gifKeyOf(o, bank);
     if (!key) continue;
     if (keys.some((k) => sameGif(k, key))) repeats++;
     keys.push(key);
   }
-  if (!keys.length || repeats + 1 <= formulaAllowance(rate, keys.length + 1)) return [];
-  return [...new Set(keys)];
+  const overRate = keys.length > 0 && repeats + 1 > formulaAllowance(rate, keys.length + 1);
+  return [...new Set([...recent, ...(overRate ? keys : [])])];
 }
 
-module.exports = { resolveGifs, pickGif, gifTokens, gifKeyOf, sameGif, gifRepeatRate, recentGifKeys, GIF_WINDOW };
+module.exports = { resolveGifs, pickGif, gifTokens, gifKeyOf, sameGif, gifRepeatRate, recentGifKeys, GIF_WINDOW, GIF_NO_REPEAT_WINDOW };

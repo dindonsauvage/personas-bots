@@ -1203,30 +1203,132 @@ function continuationLimit(replies) {
 }
 
 /**
+ * G10: how a person writes two sentences in one message (stats.joins, pipeline step 05 on TRAIN: among their messages of
+ * ≥ 6 words, the share with a sentence mark inside — « . », « ! », « ? », « … » before a letter —, the share with a comma
+ * inside, and P(a capital after such a mark)).
+ * @typedef {object} JoinSep
+ * @property {'.'|','|null} mark  the separator a joined continuation takes; null: the person has none (the continuation
+ *   is cut instead)
+ * @property {boolean} upper  a capital after a period
+ */
+
+/** G10: the share of the person's long messages with the mark inside from which the mark is theirs. */
+const JOIN_SEP_MIN = 0.05;
+
+/**
+ * G10: the person's separator of two sentences in one message (JoinSep) from step 05's `stats.joins`: a period when ≥
+ * JOIN_SEP_MIN of their long messages hold one inside (a person who separates sentences with periods), else a comma at
+ * that share (the chat's comma splice), else none; null without the stats.
+ * @param {{ period?: number, comma?: number, upper?: number }|null|undefined} joins
+ * @returns {JoinSep|null}
+ */
+function joinSepOf(joins) {
+  if (!joins) return null;
+  const period = Number(joins.period) || 0;
+  const comma = Number(joins.comma) || 0;
+  /** @type {JoinSep['mark']} */
+  const mark = period >= JOIN_SEP_MIN ? '.' : comma >= JOIN_SEP_MIN ? ',' : null;
+  return { mark, upper: (Number.isFinite(joins.upper) ? Number(joins.upper) : 0.9) >= 0.5 };
+}
+
+/** G10: a message that already ends on a separator: a sentence mark, a comma / colon, an emoji or an emote, a laugh. */
+const SEP_END_RE = /(?:[.!?…,;:]|\p{Extended_Pictographic}️?|<a?:\w{2,32}:\d+>|:\w{2,32}:)\s*$/u;
+
+/**
+ * G10: `b`'s first letter in the case a separator asks for (`which`), unless its first word is ALLCAPS (≥ 2 letters), a
+ * name of `names` (folded) or « I »; a line not opening on a letter is left as is.
+ * @param {string} b @param {'upper'|'lower'|null} which @param {ReadonlySet<string>|null} [names]
+ */
+function caseAfterSep(b, which, names = null) {
+  if (!which) return b;
+  const word = /^\p{L}[\p{L}\p{N}'’-]*/u.exec(b)?.[0];
+  if (!word) return b;
+  const letters = word.replace(/[^\p{L}]/gu, '');
+  const folded = word.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
+  if ((letters.length >= 2 && letters === letters.toUpperCase()) || word === 'I' || names?.has(folded)) return b;
+  return (which === 'upper' ? b[0].toUpperCase() : b[0].toLowerCase()) + b.slice(1);
+}
+
+/**
+ * G10: `a` and `b` as one message with the person's separator between them: `a` already ends on one (SEP_END_RE: a mark,
+ * an emoji, a laugh) → a space; else the person's mark (JoinSep) — after a period `b`'s first letter takes the person's
+ * case after a period, after a comma, a colon, an emoji or a laugh a lowercase. null when `a` has no separator and the
+ * person has none (no gluing: cont-join never glues two sentences without the person's separator).
+ * @param {string} a @param {string} b @param {JoinSep|null|undefined} sep @param {ReadonlySet<string>|null} [names]
+ * @returns {string|null}
+ */
+function joinWithSep(a, b, sep, names = null) {
+  const x = a.trim();
+  const y = b.trim();
+  const lastTok = x.split(/\s+/).pop() ?? '';
+  const periodCase = sep ? (sep.upper ? 'upper' : 'lower') : null;
+  if (/[.!?…]\s*$/u.test(x)) return `${x} ${caseAfterSep(y, periodCase, names)}`;
+  if (SEP_END_RE.test(x) || laughRe(true).test(lastTok)) return `${x} ${caseAfterSep(y, 'lower', names)}`;
+  if (!sep?.mark) return null;
+  return `${x.replace(/[\s,;:–—-]+$/u, '')}${sep.mark} ${caseAfterSep(y, sep.mark === '.' ? periodCase : 'lower', names)}`;
+}
+
+/**
+ * G10 review (G9 REPORT §2 « phrases collées », the other path: shape.js joinText / fitParts, when a plan of one message
+ * or the person's multi-message quota makes two lines one — G10 DEV replay: 4 replies of 253 glued that way, against 1
+ * by cont-join after FIX10A): how two of the person's messages become one — joinWithSep with the person's separator; for
+ * a person without one (who writes no two sentences in one message), a lowercase run-on rather than a capital in the
+ * middle of a line (a name, an ALLCAPS word keep theirs).
+ * @param {JoinSep|null} sep  joinSepOf of the person's stats.joins
+ * @param {ReadonlySet<string>|null} [names]  folded first names
+ * @returns {(a: string, b: string) => string}
+ */
+function joinForPerson(sep, names = null) {
+  return (a, b) => joinWithSep(a, b, sep, names) ?? `${a.trim()} ${caseAfterSep(b.trim(), 'lower', names)}`;
+}
+
+/**
  * G9: a message after the first longer than the person's continuations (`max` words) is joined back to the message before
  * it (the setup and its punchline become one message: G6, one-line replies fooled 3 × more than the multi-line ones);
  * GIF slots and emote-alone messages are left as they are.
+ * G10 (G9 REPORT §2: the 18 joined replies glued two sentences without any punctuation and fooled the judges at 0.03): the
+ * join takes the person's separator (joinWithSep, `sep` = JoinSep); a person without one has the long continuation CUT
+ * instead (`cut`), when the messages left still hold ≥ 2 words — else it stays a message of its own (`kept`).
  * @param {readonly string[]} lines
  * @param {number|null|undefined} max  continuationLimit (DEFAULT_CONTINUATION_MAX when unknown)
- * @returns {{ lines: string[], joined: number }}
+ * G10 review (A10.4 f): under a noCommit plan the pipeline passes `guard` (repetition.js holdsCommitGuard): a continuation
+ * that holds a negation, a hedge, a condition, a contrast or a question is never cut (« ouais grave » + « mais seulement si
+ * j'ai fini avant » must not become « ouais grave »): it stays a message of its own (`kept`).
+ * @param {JoinSep|null} [sep]  the person's separator (joinSepOf); null / absent: none
+ * @param {ReadonlySet<string>|null} [names]  folded first names (their capital stays after a separator)
+ * @param {((line: string) => boolean)|null} [guard]  a continuation it holds for is kept rather than cut
+ * @returns {{ lines: string[], joined: number, cut: number, kept: number }}
  */
-function joinLongContinuations(lines, max) {
+function joinLongContinuations(lines, max, sep = null, names = null, guard = null) {
   const limit = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : DEFAULT_CONTINUATION_MAX;
   /** @type {string[]} */
   const out = [];
   let joined = 0;
+  let cut = 0;
+  let kept = 0;
   let prevText = -1;
-  for (const l of lines) {
-    const text = !isGifSlot(l) && !isEmoteOnly(l);
+  const isText = (/** @type {string} */ l) => !isGifSlot(l) && !isEmoteOnly(l);
+  lines.forEach((l, i) => {
+    const text = isText(l);
     if (text && prevText >= 0 && countWords(l) > limit) {
-      out[prevText] = `${out[prevText].trim()} ${l.trim()}`;
-      joined++;
-      continue;
+      const glued = joinWithSep(out[prevText], l, sep, names);
+      if (glued !== null) {
+        out[prevText] = glued;
+        joined++;
+        return;
+      }
+      // no separator: the continuation goes when the rest of the reply still says something
+      const left = [...out, ...lines.slice(i + 1)].filter(isText).reduce((s, x) => s + countWords(x), 0);
+      if (left >= 2 && !guard?.(l)) {
+        cut++;
+        return;
+      }
+      kept++;
     }
     out.push(l);
     if (text) prevText = out.length - 1;
-  }
-  return { lines: out, joined };
+  });
+  return { lines: out, joined, cut, kept };
 }
 
 /**
@@ -1234,7 +1336,14 @@ function joinLongContinuations(lines, max) {
  * @param {readonly string[]} lines @param {number|null|undefined} max
  */
 function continuationsFit(lines, max) {
-  return joinLongContinuations(lines, max).joined === 0;
+  const limit = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : DEFAULT_CONTINUATION_MAX;
+  let seen = false;
+  for (const l of lines) {
+    if (isGifSlot(l) || isEmoteOnly(l)) continue;
+    if (seen && countWords(l) > limit) return false;
+    seen = true;
+  }
+  return true;
 }
 
 module.exports = {
@@ -1245,4 +1354,5 @@ module.exports = {
   STYLE_HALF_LIFE_DAYS, STYLE_HALF_LIFE_MS, STYLE_MIN_WEIGHT, CTX_PRIOR, STATS_PRIOR, DEFAULT_LAUGH_AT, DEFAULT_EMOJI_AT,
   BALANCE_SLACK, QUESTION_BALANCE_RATIO, CATCH_UP_P, CASING_GAP_MS, CASING_MEMORY, CASING_PRIOR, MULTI_PRIOR,
   continuationLimit, joinLongContinuations, continuationsFit, CONTINUATION_Q, DEFAULT_CONTINUATION_MAX,
+  joinSepOf, joinWithSep, JOIN_SEP_MIN, joinForPerson,
 };

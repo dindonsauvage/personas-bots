@@ -101,7 +101,9 @@ test('generate: one triple per case, from the real prefix, the persona\'s human 
 
 test('generate: resumable (done cases are kept), --fresh starts over, --oracle-plan copies the real length', async () => {
   let calls = 0;
-  const stub = { responder: () => { calls++; return { choices: ['ok'] }; } };
+  // G10: answers whose first word the synthetic persons never open with (no opener quota: step 05's openers), all distinct
+  const WORDS = ['tabouret', 'marmotte', 'citrouille', 'parapluie', 'locomotive', 'chaussette', 'pastèque', 'kangourou', 'trombone', 'escargot'];
+  const stub = { responder: () => { calls++; return { choices: [WORDS[calls % WORDS.length]] }; } };
   const g1 = await generate(args({ name: 'gen-b', perPersona: 2 }), { stub });
   const first = calls;
   assert.ok(first > 0);

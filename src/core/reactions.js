@@ -14,6 +14,9 @@
  * Limits: 1 per persona per message, ≤ maxBotPerMessage bot reactions per message, ≤ personaPerHour per persona,
  * never on a message older than maxAgeMin or on the persona's own message (distress is checked by the caller).
  * Pure: draws come from `rng.fork('react', messageId, personaId)`.
+ * G10 (G9 review issue 12; G10 closed-run check, last TRAIN quarter: the bots reacted at 0.69 × the persons, the most
+ * reactive one at 0.46 ×): the rates are per message seen, the decision is made once per burst (on its anchor) — a burst
+ * of k messages gives the person k chances: P_burst = 1 − (1 − P)^k (`messages`, default 1).
  */
 const timing = require('./timing');
 
@@ -98,9 +101,11 @@ function repertoireOf(stats) {
  * @param {GlobalConfig['reactions']} o.cfg
  * @param {number} o.now
  * @param {number} [o.botReactors]  persona bots that already reacted to this message
+ * @param {number} [o.messages]  G10: the messages of the burst the decision stands for (the person's per-message rate
+ *   over k messages: 1 − (1 − P)^k); default 1
  * @returns {ReactionDecision[]}
  */
-function decideReactions({ turn, reactClass, botMessage, personas, rng, cfg, now, botReactors = 0 }) {
+function decideReactions({ turn, reactClass, botMessage, personas, rng, cfg, now, botReactors = 0, messages = 1 }) {
   if (!cfg.enabled || turn.deleted) return [];
   if (now - turn.ts > cfg.maxAgeMin * MIN_MS) return [];
   const room = cfg.maxBotPerMessage - botReactors;
@@ -127,7 +132,10 @@ function decideReactions({ turn, reactClass, botMessage, personas, rng, cfg, now
       // G9: the person's rate is per message seen while engaged: × the chance the persona is around now
       * Math.min(1, Math.max(0, c.around ?? 1));
     const r = rng.fork('react', turn.id, c.id);
-    if (!(r.u() < Math.min(1, p))) continue;
+    // G10: the burst's k messages are k chances at the person's per-message rate
+    const k = Number.isFinite(messages) ? Math.max(1, Math.floor(messages)) : 1;
+    const pk = 1 - (1 - Math.min(1, Math.max(0, p))) ** k;
+    if (!(r.u() < pk)) continue;
     const emoji = pile && r.u() < st.pileSame ? pile.key : drawEmoji(cls.emojis, r.u());
     if (!emoji) continue;
     const twinUsed = turn.reactions.some((x) => x.key === emoji && x.userIds.some((u) => c.twinUserIds.includes(u)));

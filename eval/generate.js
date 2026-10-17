@@ -34,6 +34,12 @@
  * `--concurrency` personas at a time.
  * Resumable: a case already in triples.jsonl with a result other than `error` is kept (`--fresh` starts over), as long
  * as the run parameters are the same (params.json).
+ * G10 `--overlay <dir>`: persona data files that override data/'s for this run only (eval/overlay.js: bibles/<persona>.md,
+ * stats/<person>.json, stats/<person>.lexicon.json, lexicon/formulas.json entries for some persons — measured on their
+ * TRAIN messages as step 15 does —, config.json personaScales knobs); its hash goes into params.json, its paths into
+ * run.json, and the lexicons it changed into <run>/overlay/stats/ (eval/formulas.js and eval/style.js read them for the
+ * run). data/ is never written. The personas' configs take the run config's personaScales (withPersonaScales, as live:
+ * the G10 length knob `lengthShift`).
  * Console and logs: counts, ids and costs only.
  */
 const fs = require('node:fs');
@@ -61,6 +67,7 @@ const { channelKindSource, assertNetworkAllowed } = require('../scripts/pipeline
 const { casesFile } = require('../scripts/pipeline/12-evalsets');
 const { GlobalConfigSchema } = require('../src/data/schemas');
 const { simSecrets } = require('../sim/engine');
+const { readOverlay, overlayGlobal, overlayLoader, trainOfCorpus, runLexiconFile, namesSource } = require('./overlay');
 const { openSimCorpus, selectPersonas, simPersonaConfigs, makeRelabel, loadRunData, simGlobalConfig } = require('../sim/corpus');
 const {
   DEFAULT_DATA_DIR, runDirOf, writeJsonl, appendJsonl, writeJsonFile, parseCli, runCli, replyLine, round,
@@ -82,9 +89,10 @@ const {
  * removed at a line's edge, the plan's messages split at the end (`parts-split`), a laugh cut / alone / kept, a dangling
  * message dropped. G9: a formula's sentence dropped, a recurring motif's or a bible word's message dropped, a long
  * continuation joined, an over-used first word cut or kept, the drawn emoji swapped in or added. G9 repair 2: a motif's
- * or a bible word's sentence dropped.
+ * or a bible word's sentence dropped. G10: a long continuation cut (no separator), a rare opener or a formula cut by the
+ * noCommit last resort.
  */
-const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$|formula-sentence$|motif-line$|lore-line$|motif-sentence$|lore-sentence$|cont-join$|opener-word-cut$|opener-word-kept$|emoji-swap$|emoji-add$)/;
+const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$|formula-sentence$|motif-line$|lore-line$|motif-sentence$|lore-sentence$|cont-join$|opener-word-cut$|opener-word-kept$|emoji-swap$|emoji-add$|cont-cut$|opener-forced$|formula-forced:)/;
 
 const ENGAGED_MS = 45 * 60_000;
 const BURST_TURNS = 10;
@@ -105,6 +113,7 @@ const ADDRESSED_W = 0.7;
  * @property {boolean} fresh
  * @property {'error'|'warn'|'info'|'debug'} logLevel
  * @property {string[]} [set]  config overrides "a.b.c=value" (ablations)
+ * @property {string|null} [overlay]  G10: a folder of persona data files overriding data/'s for the run (eval/overlay.js)
  */
 
 /** @param {readonly string[]} argv @returns {GenerateArgs} */
@@ -113,10 +122,10 @@ function parseArgs(argv) {
     '--name': ['name', 'string'], '--data': ['data', 'path'], '--split': ['split', 'string'], '--per-persona': ['perPersona', 'int'],
     '--personas': ['personas', 'string'], '--llm': ['llm', 'string'], '--config': ['config', 'path'], '--seed': ['seed', 'string'],
     '--oracle-plan': ['oraclePlan', 'flag'], '--concurrency': ['concurrency', 'int'], '--fresh': ['fresh', 'flag'],
-    '--log-level': ['logLevel', 'string'], '--set': ['set', 'list'],
+    '--log-level': ['logLevel', 'string'], '--set': ['set', 'list'], '--overlay': ['overlay', 'path'],
   }, /** @type {GenerateArgs} */ ({
     name: null, data: DEFAULT_DATA_DIR, split: 'test', perPersona: null, personas: 'all', llm: 'cache', config: null, seed: '42',
-    oraclePlan: false, concurrency: 3, fresh: false, logLevel: 'warn', set: [],
+    oraclePlan: false, concurrency: 3, fresh: false, logLevel: 'warn', set: [], overlay: null,
   }));
   if (!a.name) throw new Error('--name requis (dossier data/eval/runs/<nom>)');
   if (!['test', 'dev'].includes(a.split)) throw new Error(`--split : test ou dev (${a.split})`);
@@ -235,7 +244,8 @@ function makeLlm(global, o) {
  * @param {Logger} log
  */
 async function personaWorld(p, all, peopleFile, corpus, global, loader, log) {
-  const cfgs = simPersonaConfigs(all, 'eval').map((c) => (c.id === p.personaId ? c : { ...c, discord: { ...c.discord, botUserId: null } }));
+  // G10: the run config's personaScales merged into the personas' scales, as live (the length knob `lengthShift`)
+  const cfgs = simPersonaConfigs(all, 'eval', global).map((c) => (c.id === p.personaId ? c : { ...c, discord: { ...c.discord, botUserId: null } }));
   const people = People.load(peopleFile, cfgs);
   corpus.rememberNames(people);
   const cfg = /** @type {PersonaConfig} */ (cfgs.find((c) => c.id === p.personaId));
@@ -476,11 +486,13 @@ async function composeCase(kase, world, env, ownOutputs = [], ownReplyParts = nu
         // named (a count), the plan's question draw
         ...(m.fallbackShort ? { fallbackShort: true } : {}),
         ...(m.fallbackReaction ? { fallbackReaction: true } : {}),
+        // G10: a noCommit claim's last resort (an answer with its opener / formula over quota cut)
+        ...(m.fallbackCut ? { fallbackCut: true } : {}),
         ...(m.motifHint ? { motifHint: m.motifHint } : {}),
         // G9 repair 1: the over-used first words the hint named (a count)
         ...(m.openerHint ? { openerHint: m.openerHint } : {}),
         ...(m.forms && typeof m.forms.question === 'boolean' ? { question: m.forms.question } : {}),
-        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, ...(pm.fallback ? { fallback: true } : {}), ...(pm.shortFallback ? { shortFallback: true } : {}), candidates: pm.candidates.map((c) => ({
+        post: m.post.map((pm) => ({ winner: pm.winner, blocked: pm.blocked, ...(pm.fallback ? { fallback: true } : {}), ...(pm.shortFallback ? { shortFallback: true } : {}), ...(pm.forcedCut ? { forcedCut: true } : {}), candidates: pm.candidates.map((c) => ({
           kind: c.kind, reject: c.reject, S: round(c.S),
           ...(c.flags?.some((f) => f.startsWith('tic:')) ? { tic: c.flags.find((f) => f.startsWith('tic:'))?.slice(4) } : {}),
           // G8: the echo share and the G8 cuts (flags: ids and names, no text)
@@ -551,7 +563,9 @@ async function generate(a, o = {}) {
   const runData = loadRunData(dataDir);
   const personas = selectPersonas(runData.peopleFile, a.personas);
   const overrides = [...(a.set ?? [])];
-  const global = evalConfig(a.config, dataDir, overrides);
+  // G10: the overlay (eval/overlay.js), checked before anything is written; its personaScales go into the run's config
+  const overlay = a.overlay ? readOverlay(a.overlay) : null;
+  const global = overlayGlobal(evalConfig(a.config, dataDir, overrides), overlay);
   const log = createLogger({ level: a.logLevel, sink: (line) => process.stderr.write(`${line}\n`) });
   const dir = runDirOf(dataDir, /** @type {string} */ (a.name));
   fs.mkdirSync(dir, { recursive: true });
@@ -559,8 +573,11 @@ async function generate(a, o = {}) {
   const partial = path.join(dir, 'triples.partial.jsonl');
   const paramsFile = path.join(dir, 'params.json');
   const runFile = path.join(dir, 'run.json');
-  const params = { split: a.split, seed: a.seed, oraclePlan: a.oraclePlan, config: a.config, overrides };
-  if (a.fresh) for (const f of [triplesFile, partial, paramsFile, runFile]) fs.rmSync(f, { force: true });
+  const params = {
+    split: a.split, seed: a.seed, oraclePlan: a.oraclePlan, config: a.config, overrides,
+    ...(overlay ? { overlay: { dir: overlay.dir, hash: overlay.hash } } : {}),
+  };
+  if (a.fresh) for (const f of [triplesFile, partial, paramsFile, runFile, path.join(dir, 'overlay')]) fs.rmSync(f, { force: true, recursive: true });
   const prevRun = readJsonIfExists(runFile);
   const startedAt = new Date().toISOString();
   const before = readJsonIfExists(paramsFile);
@@ -592,7 +609,11 @@ async function generate(a, o = {}) {
   const worlds = new Map();
   const t0 = Date.now();
   try {
-    const loader = createDataLoader(dataDir);
+    const base = createDataLoader(dataDir);
+    // G10: the overlay's files first (eval/overlay.js), a formulas.json overlay measured on the corpus's TRAIN messages
+    const loader = overlay
+      ? overlayLoader(base, overlay, { names: namesSource(runData.peopleFile), trainOf: trainOfCorpus(corpus.db) })
+      : base;
     const env = {
       corpus, global, llm, seed: a.seed, oraclePlan: a.oraclePlan, guildEmojis: corpusEmojis(corpus),
       kinds: compileChannelKinds(channelKindSource(dataDir).rules), log,
@@ -610,6 +631,11 @@ async function generate(a, o = {}) {
     // personas load one by one (shared files are read once per loader); then `concurrency` personas at a time, each
     // composing its cases one after the other in case order, so that a case sees the persona's earlier outputs (A11.1)
     for (const id of new Set(todo.map((c) => c.personaId))) await worldOf(id);
+    // G10: the lexicons the overlay changed, for the run's formula gate and style measures (eval/formulas.js, eval/style.js)
+    for (const [personId, lex] of /** @type {{ changedLexicons?: Map<string, any> }} */ (loader).changedLexicons ?? []) {
+      fs.mkdirSync(path.dirname(runLexiconFile(dir, personId)), { recursive: true });
+      writeJsonFile(runLexiconFile(dir, personId), lex);
+    }
     const queues = [...new Set(todo.map((c) => c.personaId))].map((id) => todo.filter((c) => c.personaId === id));
     let next = 0;
     let finished = 0;
@@ -664,6 +690,8 @@ async function generate(a, o = {}) {
     seed: a.seed,
     oraclePlan: a.oraclePlan,
     overrides,
+    // G10: the overlay's paths and hash (never its content)
+    overlay: overlay ? { dir: overlay.dir, hash: overlay.hash, files: overlay.files } : null,
     index: 'eval',
     routes: { reply: global.llm.routes.reply, replyAddressed: global.llm.routes.replyAddressed },
     models,

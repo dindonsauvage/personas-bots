@@ -93,6 +93,62 @@ function compileFormulas(list, names, personId) {
   });
 }
 
+/**
+ * The persons' TRAIN messages the formulas are measured on (step 06's selection: humans, mined channels, no command, in a
+ * burst; content without media placeholders and links, degenerate messages left out), in time order, and (G8 B) the casing
+ * flag of every message with content. G10: shared with eval/generate.js --overlay (a formulas.json overlay measured the
+ * same way, for the run only).
+ * @param {{ prepare: (sql: string) => { iterate: (...a: any[]) => Iterable<any> } }} db  the corpus, read-only
+ * @param {readonly string[]} targets  person ids
+ * @param {{ tick?: () => void }} [o]
+ * @returns {{ texts: Map<string, string[]>, casingMsgs: Map<string, { channelId: string, ts: number, lower: boolean|null }[]> }}
+ */
+function trainTexts(db, targets, o = {}) {
+  const lex = compileLexicons(null);
+  /** @type {Map<string, string[]>} */
+  const texts = new Map(targets.map((p) => [p, []]));
+  /** @type {Map<string, { channelId: string, ts: number, lower: boolean|null }[]>} */
+  const casingMsgs = new Map(targets.map((p) => [p, []]));
+  if (!targets.length) return { texts, casingMsgs };
+  const marks = targets.map(() => '?').join(', ');
+  const stmt = db.prepare(`SELECT m.person_id, m.text, m.media_json, m.channel_id, m.ts FROM messages m JOIN channels c ON c.id = m.channel_id
+    WHERE m.author_kind = 'human' AND m.is_command = 0 AND m.burst_id IS NOT NULL AND c.mined = 1 AND m.split = 'train'
+    AND m.person_id IN (${marks}) ORDER BY m.ts, m.id`);
+  for (const r of /** @type {Iterable<Record<string, any>>} */ (stmt.iterate(...targets))) {
+    o.tick?.();
+    const media = r.media_json ? JSON.parse(r.media_json) : [];
+    const info = analyzeTurn(/** @type {Turn} */ (/** @type {unknown} */ ({ text: String(r.text ?? ''), media })), lex);
+    const content = info.content.trim();
+    if (!content) continue;
+    casingMsgs.get(String(r.person_id))?.push({ channelId: String(r.channel_id), ts: Number(r.ts), lower: lowerStartOf(content) });
+    if (isDegenerate(content, info.tokens)) continue;
+    texts.get(String(r.person_id))?.push(content);
+  }
+  return { texts, casingMsgs };
+}
+
+/**
+ * G10 (eval/generate.js --overlay): a person's lexicon with the formulas of `list` (formulas.json entries for that person)
+ * in place of its formulas, measured on the person's TRAIN messages (`own`, trainTexts) exactly as this step does; the
+ * mined tics, the dates and the casing kept as they are.
+ * @param {import('../../src/types').Lexicon} lexicon
+ * @param {readonly import('./persona/formulas').Formula[]} list
+ * @param {string} names  F.namesSource(people)
+ * @param {string} personId
+ * @param {readonly string[]} own
+ * @returns {import('../../src/types').Lexicon}
+ */
+function withFormulas(lexicon, list, names, personId, own) {
+  const compiled = compileFormulas(list, names, personId);
+  /** @type {LexiconTic[]} */
+  const tics = compiled.map(({ f, regex }) => ({
+    id: f.id, regex, ratePerMsg: round(F.rateOf(regex, own), 6), mode: f.mode ?? 'reject', kind: f.kind,
+    ...(f.label ? { label: f.label } : {}), ...(f.insert ? { insert: f.insert } : {}), ...(f.when ? { when: f.when } : {}),
+  }));
+  const merged = F.mergeFormulas(lexicon, tics, lexicon.dates ?? null, compiled.flatMap(({ f }) => f.replaces ?? []));
+  return { ...lexicon, tics: merged.tics };
+}
+
 /** @param {StepContext} ctx */
 async function run(ctx) {
   const { log } = ctx;
@@ -108,31 +164,15 @@ async function run(ctx) {
   const compiled = new Map(targets.map((p) => [p, compileFormulas(file.formulas[p] ?? [], names, p)]));
 
   // the persons' train messages (step 06's selection; content without media placeholders and links), in time order
-  const lex = compileLexicons(null);
-  /** @type {Map<string, string[]>} */
-  const texts = new Map(targets.map((p) => [p, []]));
-  /** G8 B: the casing flag of every message with content (degenerate ones too: they open or continue a session). @type {Map<string, { channelId: string, ts: number, lower: boolean|null }[]>} */
-  const casingMsgs = new Map(targets.map((p) => [p, []]));
   const db = openCorpus(ctx.paths.corpus, { readOnly: true });
+  /** @type {ReturnType<typeof trainTexts>} */
+  let train;
   try {
-    const prog = progress(log, 'formules : messages', 200_000);
-    const marks = targets.map(() => '?').join(', ');
-    const stmt = db.prepare(`SELECT m.person_id, m.text, m.media_json, m.channel_id, m.ts FROM messages m JOIN channels c ON c.id = m.channel_id
-      WHERE m.author_kind = 'human' AND m.is_command = 0 AND m.burst_id IS NOT NULL AND c.mined = 1 AND m.split = 'train'
-      AND m.person_id IN (${marks}) ORDER BY m.ts, m.id`);
-    for (const r of /** @type {Iterable<Record<string, any>>} */ (stmt.iterate(...targets))) {
-      prog.tick();
-      const media = r.media_json ? JSON.parse(r.media_json) : [];
-      const info = analyzeTurn(/** @type {Turn} */ (/** @type {unknown} */ ({ text: String(r.text ?? ''), media })), lex);
-      const content = info.content.trim();
-      if (!content) continue;
-      casingMsgs.get(String(r.person_id))?.push({ channelId: String(r.channel_id), ts: Number(r.ts), lower: lowerStartOf(content) });
-      if (isDegenerate(content, info.tokens)) continue;
-      texts.get(String(r.person_id))?.push(content);
-    }
+    train = trainTexts(db, targets, { tick: progress(log, 'formules : messages', 200_000).tick });
   } finally {
     db.close();
   }
+  const { texts, casingMsgs } = train;
   // G8 B: the session casing counts per person, and the pooled cells every person's table is shrunk toward
   /** @type {Map<string, Record<string, { w: number, low: number }>>} */
   const casingBy = new Map(targets.map((p) => [p, casingCounts(/** @type {any[]} */ (casingMsgs.get(p)))]));
@@ -199,6 +239,6 @@ async function run(ctx) {
 
 /** @type {import('./lib/runner').Step} */
 const step = { id: '15', title: 'formulas', fingerprint, run };
-module.exports = { ...step, formulasFile, readFormulas, compileFormulas };
+module.exports = { ...step, formulasFile, readFormulas, compileFormulas, trainTexts, withFormulas };
 
 if (require.main === module) cli(step);

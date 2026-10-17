@@ -36,7 +36,7 @@
 
 /** @typedef {import('../types').Lexicon} Lexicon */
 
-const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, isEmoteOnly, tidy, emojiTokenRe, ticText } = require('./text');
+const { normalizeForCompare, charShingles, jaccard, countWords, isGifSlot, isEmoteOnly, tidy, emojiTokenRe, ticText, fold } = require('./text');
 const { standsAlone, dropSentences } = require('./dangling');
 
 const DUP_WINDOW = 50;
@@ -150,6 +150,10 @@ function formulasAtQuota(ownOutputs, lexicon) {
  *   with (post/tics.js questionOpeners; data ids): the first call's hint names those at quota under a question plan
  * @property {number|null} [bibleShare]  G9 repair 2: the person's share of messages holding one of the bible words
  *   (post/lore.js bibleWordShare): the bible-word quota holds the set at it
+ * @property {import('./tics').OpenerTable|null} [openers]  G10: the person's TRAIN opener shares (stats.openers, step 05):
+ *   the openers' quota (post/tics.js openerQuota); absent → the G9 first-word quota on `firstWords`
+ * @property {import('./forms').JoinSep|null} [joinSep]  G10: how the person joins two sentences in one message
+ *   (post/forms.js joinSepOf of stats.joins): a long continuation joined to the message before it (joinLongContinuations)
  */
 
 /** Pseudo-replies at the overall rate added to each ctxType cell of RealRates.byCtx. */
@@ -178,6 +182,8 @@ const RATE_HALF_LIFE_MS = 540 * 86_400_000;
  * @property {boolean} [lastCall]  G8 repair 1: the claim's last persona call — an interjection opener over quota is cut
  *   before a single word too (DISCOURSE_MIN_REST otherwise): a regeneration that opens on one is no silence
  * @property {boolean} [noLineDrop]  G8 repair 2: no formula line drop (dropFormulaLines; the second pass after one)
+ * @property {boolean} [forceCut]  G10: the composer's noCommit last resort — a formula over quota that neither its
+ *   sentence nor its message can take away is cut out of its line (forceCutFormulas) rather than rejecting the candidate
  */
 
 /**
@@ -275,6 +281,7 @@ const untag = (s) => s.replace(/<a?:([A-Za-z0-9_]{2,32}):\d+>/g, ':$1:').replace
  * @property {string[]} [formulaLineCuts]  G8 repair 2: the formulas over quota whose messages were dropped (data ids)
  * @property {boolean} [ticCut]  G8 repair 2: a mined tic over its window quota was removed from a line's edge
  * @property {boolean} [sentenceCut]  G9: the sentences holding a formula over quota were dropped (dropFormulaSentences)
+ * @property {string[]} [formulaForced]  G10: the formulas over quota cut out of their line (forceCut; data ids)
  * @property {number} ticOver
  * @property {number} rep
  * @property {string[]} lines  the lines after pure-tic removal
@@ -398,15 +405,17 @@ function repetitionCheck(lines, ctx) {
     // G9 repair 1 (G9 DEV check n° 1: messages dropped for a formula cost a persona 9 % of its first answers' words and
     // most of its replies of several messages): the sentences first — a message keeps its other sentences —, then the
     // messages
-    for (const drop of [dropFormulaSentences, dropFormulaLines]) {
+    // G10: the noCommit last resort (forceCut) cuts the formula out of its line, last (forceCutFormulas)
+    for (const drop of [dropFormulaSentences, dropFormulaLines, ...(ctx.forceCut ? [forceCutFormulas] : [])]) {
       const dropped = ctx.noLineDrop ? null : drop(out, overQuota, ctx);
       if (!dropped) continue;
-      const again = repetitionCheck(dropped, { ...ctx, noLineDrop: true });
+      const again = repetitionCheck(dropped, { ...ctx, noLineDrop: true, forceCut: false });
       if (!again.reject) {
         const opener = [...openerCuts, ...(again.openerCuts ?? [])];
         return {
           ...again, formulaLineCuts: overQuota, ...(opener.length ? { openerCuts: opener } : {}), ...(ticCut || again.ticCut ? { ticCut: true } : {}),
           ...(drop === dropFormulaSentences ? { sentenceCut: true } : {}),
+          ...(drop === forceCutFormulas ? { formulaForced: overQuota } : {}),
         };
       }
     }
@@ -448,6 +457,114 @@ function dropFormulaSentences(lines, ids, ctx) {
   if (!res.length) return null;
   // G9 repair 2: the sentence rule is shared with the motif and bible-word quotas (dangling.js dropSentences)
   return dropSentences(lines, (s) => res.some((re) => ticHit(/** @type {RegExp} */ (re), s)), isGifSlot);
+}
+
+/** G10: words a forced cut (forceCut, the noCommit last resort) never takes away: a negation flips the answer. */
+const NEGATION_WORDS = new Set(['non', 'nan', 'nn', 'pas', 'jamais', 'rien', 'personne', 'ni', 'ne', "n'", 'nope', 'aucun', 'aucune']);
+
+/** G10: whether a piece of text holds a negation word (NEGATION_WORDS, or an elided « n' »). @param {string} s */
+function holdsNegation(s) {
+  return fold(String(s ?? '')).replace(/’/g, "'").split(/[^\p{L}']+/u).filter(Boolean)
+    .some((w) => NEGATION_WORDS.has(w) || /^n'/.test(w));
+}
+
+/**
+ * G10 review (A10.4 f): besides a negation, what keeps an answer written under the noCommit cue from committing anyone —
+ * a hedge or a condition (« peut-être », « si », « sauf », « on verra », « jsp », « je pense »…), a reluctance (« bof »,
+ * « flemme »), a contrast (« mais », « plutôt »), a question word: a cut that takes one of them away can turn « peut-être
+ * que je passe », « je passe, sauf si je bosse » or « comment je viens ce soir » into « je passe » / « je viens ce soir »,
+ * a commitment the answer did not make (folded text, plain apostrophes).
+ */
+const COMMIT_GUARD_RE = new RegExp(`(?<![\\p{L}\\p{N}'])(?:${[
+  'si', "s'il", "s'ils", 'sinon', 'sauf', 'mais', 'plutot', 'quoique',
+  'peut-?etre', 'pt-?etre', 'ptet(?:e|re)?', 'p-e', 'probablement', 'surement', 'normalement', 'possible', 'possiblement',
+  'eventuellement', 'maybe', 'idk', 'jsp', 'jsais', 'chais', 'chai', 'chepa', 'verra', 'verrai', 'verrais', 'verrons', 'voir',
+  'depend', 'depends', 'dependra', 'pense', 'penses', 'jpense', 'crois', 'jcrois', 'espere', "j'espere", 'inchallah',
+  'inshallah', 'hesite', 'flemme', 'bof', 'mouais',
+  'pourquoi', 'pk', 'pq', 'comment', 'quand', 'combien', 'quel', 'quelle', 'quels', 'quelles', 'lequel', 'laquelle',
+  'lesquels', 'lesquelles', 'est-ce', 'quoi',
+].join('|')})(?![\\p{L}\\p{N}])`, 'u');
+
+/**
+ * G10 review: whether a piece of text a noCommit cut would remove holds a negation (holdsNegation), a « ? », a « où » or a
+ * COMMIT_GUARD_RE word: such a piece is never cut away under a noCommit plan (forced cuts, joinLongContinuations).
+ * @param {string} s
+ */
+function holdsCommitGuard(s) {
+  const raw = String(s ?? '');
+  if (/[?¿]/u.test(raw) || /(?<![\p{L}])où(?![\p{L}])/iu.test(raw) || holdsNegation(raw)) return true;
+  return COMMIT_GUARD_RE.test(fold(raw).replace(/’/g, "'"));
+}
+
+/**
+ * G10 review (the 4 noCommit forced cuts of the G10 DEV replay: a subject + verb opener cut to a participle or a noun phrase,
+ * an inner word cut out of its sentence — fragments and broken sentences, the G9 REPORT §2 giveaways): a line an opener cut
+ * may leave opens on a subject — a personal or demonstrative pronoun, « c'est », « y a », an elided « j' / t' / c' / qu' »,
+ * and their chat spellings (« c trop loin », « jai », « tes », « ya »: the idiolect writes them before step 5); not « ce »
+ * (« ce truc » is a determiner: « C'est quoi ce truc » never becomes « Ce truc »).
+ */
+const SUBJECT_START_RE = /^(?:(?:je|tu|il|ils|elle|elles|on|nous|vous|ça|ca|cela|ceci|moi|toi|lui|eux|ya|jsuis|chui|perso|j|t|c|jai|cest|ct|tes|tas)(?![\p{L}\p{N}'’-])|(?:j|t|c|qu|s)['’]\s*\p{L}|y\s*['’]?\s*a(?![\p{L}\p{N}]))/iu;
+
+/** G10 review: whether a line opens on a subject (SUBJECT_START_RE). @param {string} line */
+const opensOnSubject = (line) => SUBJECT_START_RE.test(String(line ?? '').trim());
+
+/**
+ * G10 (G9 REPORT §3: the 3 silences of the TEST verification were noCommit claims — no short reply may answer a real-life
+ * plan — whose answers held an opener or a formula over its quota): the candidate with each formula `ids` holds cut out of
+ * its line — an opener (the match at the line's start) with the punctuation and the discourse connector after it; inside
+ * a line, the clauses (split after , ; : . ! ? …) holding it — when ≥ 2 words are left on the line; null otherwise. The
+ * noCommit last resort only (`forceCut`); the floor rules run after.
+ * G10 review: nothing removed may hold a negation, a hedge, a condition, a contrast or a question (holdsCommitGuard: a cut
+ * that keeps every negation can still commit — « je passe, sauf si … » → « je passe »); an opener goes only when it stood
+ * apart (punctuation after it) or the line left opens on a subject (opensOnSubject: never « T'es parti quand » → « parti quand »);
+ * an inner formula goes only with its whole clause, never alone (« t'es pire que lui » → « t'es que lui »: a broken line).
+ * @param {readonly string[]} lines
+ * @param {readonly string[]} ids  formula ids over quota
+ * @param {RepetitionContext} ctx
+ * @returns {string[]|null}
+ */
+function forceCutFormulas(lines, ids, ctx) {
+  const res = ids.map((id) => compileTic(ctx.lexicon?.tics.find((t) => t.id === id)?.regex ?? '')).filter((re) => re !== null);
+  if (!res.length) return null;
+  const words = (/** @type {string} */ s) => countWords(s.replace(emojiTokenRe(), ' '));
+  let any = false;
+  /** @type {string[]} */
+  const out = [];
+  for (const line of lines) {
+    let l = line;
+    for (let pass = 0; pass < 3 && !isGifSlot(l); pass++) {
+      const re = /** @type {RegExp|undefined} */ (res.find((r) => ticHit(/** @type {RegExp} */ (r), l)));
+      if (!re) break;
+      const m = ticExec(re, l);
+      if (!m) break;
+      /** @type {string|null} */
+      let next = null;
+      if (!l.slice(0, m.index).trim()) {
+        // an opener: the match, then the punctuation and a discourse connector (one that holds no guard word)
+        const after = l.slice(m.index + m[0].length);
+        const detached = /^\s*[,;:!.…]/u.test(after);
+        let rest = after.replace(/^[\s,;:!.…-]+/u, '');
+        const conn = AFTER_CUT_CONNECTOR.exec(rest);
+        if (conn && !holdsCommitGuard(conn[0]) && words(rest.slice(conn[0].length)) >= 2) rest = rest.slice(conn[0].length).replace(/^[\s,;:!.…-]+/u, '');
+        if (!holdsCommitGuard(l.slice(0, l.length - rest.length)) && (detached || opensOnSubject(rest))) next = tidy(rest);
+        if (next) {
+          const lead = /\p{L}/u.exec(l)?.[0] ?? '';
+          next = withFirstCase(next, lead && lead === lead.toUpperCase() && lead !== lead.toLowerCase() ? 'upper' : 'lower');
+        }
+      } else {
+        const clauses = l.split(/(?<=[,;:.!?…])\s+/u);
+        const keep = clauses.filter((c) => !ticHit(re, c));
+        if (keep.length && keep.length < clauses.length && !clauses.filter((c) => ticHit(re, c)).some(holdsCommitGuard)) {
+          next = tidy(keep.join(' ').replace(/[,;:]\s*$/u, ''));
+        }
+      }
+      if (!next || words(next) < 2 || next === l) break;
+      l = next;
+      any = true;
+    }
+    out.push(l);
+  }
+  return any ? out : null;
 }
 
 /**
@@ -549,7 +666,8 @@ function openerCut(line, re, names, o = {}) {
   let rest = null;
   if (words.length === 1 && !/['’]/.test(body) && /^\s*[,!:…]/u.test(afterMatch)) rest = afterMatch;
   else if ((body.startsWith('@') || names?.has(first)) && !CAPTION_END.test(body) && AFTER_NAME.test(afterMatch.trimStart())) rest = afterMatch;
-  else if (words.length === 1 && DISCOURSE_OPENERS.has(first) && countWords(afterMatch) >= minRest) rest = afterMatch;
+  // G10: an interjection written long (« Aaaah », « Bahhh ») is the interjection
+  else if (words.length === 1 && (DISCOURSE_OPENERS.has(first) || DISCOURSE_OPENERS.has(first.replace(/(\p{L})\1+/gu, '$1'))) && countWords(afterMatch) >= minRest) rest = afterMatch;
   else if (STRESSED_SUBJECT[first]?.test(afterFirst.trimStart())) rest = afterFirst;
   if (rest === null) return null;
   let l = tidy(rest.replace(/^[\s,;:!.…-]+/u, ''));
@@ -691,6 +809,7 @@ function withFirstCase(line, which) {
 
 module.exports = {
   repetitionCheck, removePureTic, stripOpener, openerCut, compileTic, testRe, ticHit, ticExec, untag, dropFormulaSentences, withFirstCase, realRates,
+  forceCutFormulas, holdsNegation, NEGATION_WORDS, holdsCommitGuard, COMMIT_GUARD_RE, opensOnSubject, SUBJECT_START_RE,
   emoteCapReached, formulasAtQuota, formulaAllowance, quotaLines, DISCOURSE_OPENERS, DISCOURSE_MIN_REST, SHORT_WINDOW,
   FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX, FIRST_USE_RATIO,
 };

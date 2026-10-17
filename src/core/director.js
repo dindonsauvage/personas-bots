@@ -1760,6 +1760,8 @@ class Director {
       cfg,
       now,
       botReactors: this.botReactors(target) + [...this.reactionTimers.values()].filter((r) => r.messageId === target.id).length,
+      // G10: the person's rate is per message: the burst's speech messages are as many chances (core/reactions.js)
+      messages: Math.max(1, burst.turns.filter(isSpeech).length),
     });
     for (const d of decisions) this.queueReaction(d.personaId, channelId, d.messageId, d.emoji, d.delayMs);
   }

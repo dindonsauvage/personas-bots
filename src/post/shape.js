@@ -58,19 +58,21 @@ function trimToLastSentence(text) {
  * @param {Plan} plan
  * @param {PersonStats} stats
  * @param {Set<string>} [flags]  receives 'long' when the length cut fired, 'multi' when the text lines became one
- * @param {{ oneMessage?: boolean, maxParts?: number }} [o]  G7: the reply must be one message (the plan asks for one, or the person's
+ * @param {{ oneMessage?: boolean, maxParts?: number, join?: ((a: string, b: string) => string)|null }} [o]  G7: the reply must be one message (the plan asks for one, or the person's
  *   multi-message quota is used up, post/forms.js multiAllowed): its text lines are joined when they fit the budget
  *   together (else the budget cut keeps the first ones), and a long line is never split. `maxParts` (G8 review): the
  *   messages the claim reserved — a plan the multi-message balance raised by one keeps no extra tolerance beyond them
  *   (the Director drops what exceeds its reservation)
+ *   G10 review: `join` — how two messages become one (the pipeline's: the person's separator, post/forms.js joinWithSep);
+ *   absent, a space (the G7 rule, which glued two sentences: « … un crime Mais bon … », the G9 REPORT §2 sign)
  * @returns {string[]}
  */
 function shape(lines, plan, stats, flags, o = {}) {
   // G8 repair 1: the word budget never below the plan's own length limit (enforceLength's) — the person's per-message
   // p95 × 1.3 (13 to 25 words) cut the reply of a plan drawn long (21–45 words) before the plan's rule could judge it
   const budget = Math.max(1, Math.round((stats.length.words[Q95] ?? 20) * LENGTH_SLACK), lengthLimit(plan.bucket));
-  let out = o.oneMessage ? joinText(lines, budget, flags) : lines;
-  out = fitParts(out, plan.parts, stats.length.words[Q50] ?? 5, o.maxParts ?? Infinity);
+  let out = o.oneMessage ? joinText(lines, budget, flags, o.join) : lines;
+  out = fitParts(out, plan.parts, stats.length.words[Q50] ?? 5, o.maxParts ?? Infinity, o.join);
   const cut = cutToBudget(out, budget);
   if (cut.length !== out.length || cut.some((l, i) => l !== out[i])) flags?.add('long');
   // G7 review: lines too long to join before the cut may leave two (the second trimmed to a sentence): one message
@@ -79,7 +81,7 @@ function shape(lines, plan, stats, flags, o = {}) {
   // (fillParts): a split made here gave new message starts to step 5 (« Trop tard » / « j'ai déjà… » rejected for an
   // opener formula the one line did not hold) and pieces later steps removed (a laugh the plan did not draw, an
   // interjection at quota: DEV check n° 2, 5 clause splits, all back to one message)
-  return o.oneMessage ? joinText(cut, budget, flags) : cut;
+  return o.oneMessage ? joinText(cut, budget, flags, o.join) : cut;
 }
 
 /**
@@ -246,11 +248,13 @@ function clauseCut(s) {
  * G7 (G6 REPORT §4 item 3, "setup then punchline" in several messages): the text lines as one message, where the first
  * one was, when they fit the word budget together; GIF slots stay messages of their own. Too long together: unchanged
  * (the budget cut then keeps the first lines that fit).
+ * G10 review: the lines joined by `join` (the person's separator, post/pipeline.js) when given, else by a space.
  * @param {string[]} lines
  * @param {number} budget
  * @param {Set<string>} [flags]
+ * @param {((a: string, b: string) => string)|null} [join]
  */
-function joinText(lines, budget, flags) {
+function joinText(lines, budget, flags, join = null) {
   const texts = lines.filter((l) => !isGifSlot(l));
   if (texts.length < 2 || texts.reduce((s, l) => s + countWords(l), 0) > budget) return lines;
   flags?.add('multi');
@@ -259,7 +263,7 @@ function joinText(lines, budget, flags) {
   const out = [];
   lines.forEach((l, i) => {
     if (isGifSlot(l)) out.push(l);
-    else if (i === first) out.push(texts.map((t) => t.trim()).join(' '));
+    else if (i === first) out.push(texts.map((t) => t.trim()).reduce((a, b) => (join ? join(a, b) : `${a} ${b}`)));
   });
   return out;
 }
@@ -271,8 +275,9 @@ function joinText(lines, budget, flags) {
  * @param {number} parts
  * @param {number} mergeMaxWords
  * @param {number} [maxParts]  G8 review: the messages the claim reserved (default: no limit beyond parts + 1)
+ * @param {((a: string, b: string) => string)|null} [join]  G10 review: how two fragments merge (joinText's `join`)
  */
-function fitParts(lines, parts, mergeMaxWords, maxParts = Infinity) {
+function fitParts(lines, parts, mergeMaxWords, maxParts = Infinity, join = null) {
   // G8 review: the ±1 tolerance never goes beyond the messages the claim reserved (`maxParts`)
   const top = Math.max(1, Math.min(parts + 1, maxParts));
   if (lines.length <= top) return lines;
@@ -289,7 +294,7 @@ function fitParts(lines, parts, mergeMaxWords, maxParts = Infinity) {
       }
     }
     if (best < 0) break;
-    out.splice(best, 2, `${out[best]} ${out[best + 1]}`);
+    out.splice(best, 2, join ? join(out[best], out[best + 1]) : `${out[best]} ${out[best + 1]}`);
   }
   return out.length <= top ? out : out.slice(0, Math.min(parts, top));
 }

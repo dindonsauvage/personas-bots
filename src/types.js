@@ -391,6 +391,10 @@
  * @property {number} [scoreThreshold]  threshold_P of §14 (A8.5, WP15: p10 of S on real dev replies); absent = none
  * @property {{ openerRatePerHour: number[], quietGapMinMedian: number, pingRate: number }} initiative  168 values
  * @property {Record<string, string[]>} aliasesUsedFor
+ * @property {{ words: Record<string, number>, bigrams: Record<string, number> }} [openers]  G10 (step 05): the person's
+ *   opener shares on TRAIN, first words and first two words (post/tics.js openerKeys / openerQuota)
+ * @property {{ period: number, comma: number, upper: number }} [joins]  G10 (step 05): among the messages of ≥ 6 words, a
+ *   sentence mark inside, a comma inside, a capital after the mark (post/forms.js joinSepOf)
  */
 
 /**

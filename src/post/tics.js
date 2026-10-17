@@ -26,10 +26,16 @@
  *   (one added would take the place of the model's own next one under the 40-message rule). G9 repair 1: except the mined
  *   interjections the person writes at a message's edge (minedInterjection), made up to their whole real rate
  *   (MINED_INSERT_SHARE) — the model left them at 0.66 × in G9 DEV check n° 1.
+ *
+ * G10 openers' quota (openerQuota): the person's first words and first two words measured on TRAIN by step 05
+ * (stats.openers); a rare opener stays within twice the person's rate over the whole known history (cut, else rejected).
  */
 
 const { fold, countWords, isGifSlot, emojiTokenRe, tidy } = require('./text');
-const { openerCut, compileTic, ticHit, ticExec, untag, formulaAllowance, DISCOURSE_OPENERS, FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX } = require('./repetition');
+const {
+  openerCut, compileTic, ticHit, ticExec, untag, formulaAllowance, holdsCommitGuard, opensOnSubject, DISCOURSE_OPENERS, FORMULA_WINDOW, TIC_WINDOW,
+  TIC_RATIO_MAX,
+} = require('./repetition');
 const { laughRe } = require('./idiolect');
 const { hash32 } = require('../core/rng');
 
@@ -265,6 +271,207 @@ function openerWordQuota(lines, ctx) {
     }
   }
   return { ...none, lines: out, cut };
+}
+
+// ───────────────────────────── G10: the openers' quota from the person's TRAIN distribution ─────────────────────────────
+
+/**
+ * G10 (G9 REPORT §2: openers the persons almost never use — « faut / il faut » 30 generated for 5 real, « pourquoi » 29
+ * for 6, « c'est quoi » 14 for 1, « Aaaah » —, while the G9 first-word quota only cut or kept them): the opener keys of a
+ * message, as pipeline step 05 measures them on the person's TRAIN messages (stats.openers) — its first word and its first
+ * two words (a space between them, nothing else: « bah, faut » has no two-word key), folded, plain apostrophes, a run of
+ * three or more of the same letter written twice (« Aaaah » → « aah », kept apart from « ah »). null parts when absent
+ * (a GIF slot, a message opening on an emoji or a punctuation mark, one word).
+ * @param {string} line
+ * @returns {{ word: string|null, bigram: string|null }}
+ */
+function openerKeys(line) {
+  if (isGifSlot(line)) return { word: null, bigram: null };
+  const t = untag(String(line ?? '')).trim().replace(/^@/, '');
+  const m = /^([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*['’]?)(?:[ \t]+([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*))?/u.exec(t);
+  if (!m) return { word: null, bigram: null };
+  const key = (/** @type {string} */ s) => fold(s).replace(/’/g, "'").replace(/(\p{L})\1{2,}/gu, '$1$1');
+  const word = key(m[1]);
+  return { word, bigram: m[2] ? `${word} ${key(m[2])}` : null };
+}
+
+/**
+ * G10: from this share of the person's messages on, an opener is COMMON: the G9 first-word rule (OPENER_WINDOW, cut or
+ * kept); below it, the opener's uses over the persona's whole known history hold to the person's rate (openerAllowance).
+ */
+const OPENER_COMMON_SHARE = 0.01;
+
+/**
+ * G10: the uses of a rare opener (share < OPENER_COMMON_SHARE) allowed over `n` messages of the persona's known history
+ * (the candidate's included): twice the person's rate, one use tolerated — the A12.2 gate's tolerant reading
+ * (eval/formulas.js gateMax). (A strict reading for the openers a person almost never uses — floor(2 × share × n) under
+ * 0.05 % — rejected 19 more first answers of the 255 of the G9 DEV check n° 3 replayed, mostly first uses of ordinary words
+ * and of names: not kept. One use per run is no tic; « faut » 8 times in 60 cases was.)
+ * @param {number} share @param {number} n
+ */
+function openerAllowance(share, n) {
+  const s = Number.isFinite(share) ? Math.max(0, share) : 0;
+  return Math.max(1, Math.ceil(OPENER_WORD_RATIO * s * n - 1e-9));
+}
+
+/**
+ * G10: the line without its first `k` words (and the punctuation and discourse connector after them, repetition.js
+ * openerCut's tail rule), when at least 2 words are left and none of the removed words is a negation; null otherwise. The
+ * cut words' case goes to the new first word. Only for the noCommit last resort (a cut that may leave a rougher line).
+ * G10 review: nothing removed may hold a hedge, a condition, a contrast or a question either (repetition.js
+ * holdsCommitGuard: « Peut-être je passe ce soir » never becomes « Je passe ce soir »), a connector that holds one stays,
+ * and the words go only when they stood apart (punctuation after them) or the line left opens on a subject
+ * (repetition.js opensOnSubject: never a participle or an infinitive left alone, « T'es parti quand » → « parti quand »).
+ * @param {string} line @param {number} k
+ * @returns {string|null}
+ */
+function forceOpenerCut(line, k) {
+  const t = String(line ?? '').trim();
+  const re = new RegExp(`^\\s*@?(?:[\\p{L}\\p{N}]+(?:['’-][\\p{L}\\p{N}]+)*['’]?)(?:[ \\t]+(?:[\\p{L}\\p{N}]+(?:['’-][\\p{L}\\p{N}]+)*['’]?)){${Math.max(0, k - 1)}}`, 'u');
+  const m = re.exec(t);
+  if (!m) return null;
+  // never a negation, a hedge, a condition, a contrast or a question (repetition.js holdsCommitGuard, A10.4 f)
+  if (holdsCommitGuard(m[0])) return null;
+  const detached = /^\s*[,;:!.…]/u.test(t.slice(m[0].length));
+  let rest = tidy(t.slice(m[0].length).replace(/^[\s,;:!.…-]+/u, ''));
+  const conn = /^(?:mais|bon|enfin|bref|donc|alors|ben|bah|beh|et|puis)(?![\p{L}\p{N}'’-])[\s,]*/iu.exec(rest);
+  if (conn && !holdsCommitGuard(conn[0]) && countWords(rest.slice(conn[0].length)) >= 2) rest = tidy(rest.slice(conn[0].length).replace(/^[\s,;:!.…-]+/u, ''));
+  if (countWords(rest.replace(emojiTokenRe(), ' ')) < 2) return null;
+  if (!detached && !opensOnSubject(rest)) return null;
+  const lead = /\p{L}/u.exec(t)?.[0] ?? '';
+  const upper = lead !== '' && lead === lead.toUpperCase() && lead !== lead.toLowerCase();
+  const word = /^\p{L}[\p{L}\p{N}'’-]*/u.exec(rest)?.[0] ?? '';
+  const letters = word.replace(/[^\p{L}]/gu, '');
+  if (!word || (letters.length >= 2 && letters === letters.toUpperCase())) return rest;
+  return (upper ? rest[0].toUpperCase() : rest[0].toLowerCase()) + rest.slice(1);
+}
+
+/**
+ * @typedef {object} OpenerTable  G10: the person's opener shares on TRAIN (stats.openers, pipeline step 05)
+ * @property {Readonly<Record<string, number>>} words
+ * @property {Readonly<Record<string, number>>} [bigrams]
+ */
+
+/**
+ * G10: the openers' quota (see openerKeys). For each message of the candidate, its two-word key then its first word, when
+ * the person's table tracks them (the server's common openers and the person's own: a content word nobody opens with is
+ * no tic):
+ * - a COMMON first word (≥ OPENER_COMMON_SHARE): the G9 rule (the last OPENER_WINDOW messages, max(1, floor(2 × share ×
+ *   (n + 1))) uses) — cut when it leaves cleanly, else kept;
+ * - a RARE key: its uses over the persona's known history (≤ FORMULA_WINDOW messages with a first word, the candidate's
+ *   earlier ones included) within openerAllowance — over it, the opener is cut when it leaves cleanly (repetition.js
+ *   openerCut: an interjection, a discourse word, a name, a stressed pronoun; `accept`), else the candidate is rejected
+ *   (`opener-rare`: the regeneration's short reaction, then the composer's last resort) — on the claim's last call too:
+ *   the person's short reply rather than an opener the person never writes. With `force` (the noCommit last resort, which
+ *   sends no short reply) the key's words are cut instead (forceOpenerCut: never a negation, ≥ 2 words left).
+ * @param {readonly string[]} lines
+ * A first word that is a name (`names`, `isName`: the people of the window, the persons' aliases) is the person spoken
+ * to: no rule.
+ * @param {{ ownOutputs?: readonly string[], table: OpenerTable, names?: ReadonlySet<string>|null, isName?: ((w: string) => boolean)|null,
+ *   lastCall?: boolean, force?: boolean, accept?: (lines: string[]) => boolean }} ctx
+ * @returns {{ lines: string[], reject: boolean, cut: number, forced: number, kept: boolean, word: string|null }}
+ */
+function openerQuota(lines, ctx) {
+  const words = ctx.table.words ?? {};
+  const bigrams = ctx.table.bigrams ?? {};
+  const keysOf = (/** @type {string} */ l) => openerKeys(l);
+  const hist = quotaLinesOf(ctx.ownOutputs ?? []).map(keysOf).filter((k) => k.word !== null).slice(-FORMULA_WINDOW);
+  const hist40 = hist.slice(-OPENER_WINDOW).map((k) => /** @type {string} */ (k.word));
+  let out = [...lines];
+  let cut = 0;
+  let forced = 0;
+  let kept = false;
+  /** @type {string|null} */
+  let keptWord = null;
+  for (let i = 0; i < out.length; i++) {
+    for (let pass = 0; pass < 3; pass++) {
+      const k = keysOf(out[i]);
+      if (k.word === null) break;
+      // a name in front is the person spoken to (who is there), no style: the vocative is the addressing rules' business
+      if (ctx.names?.has(k.word) || ctx.isName?.(k.word)) break;
+      const before = out.slice(0, i).map(keysOf).filter((x) => x.word !== null);
+      /** @type {{ key: string, two: boolean, share: number }|null} */
+      let over = null;
+      // the two-word key first (« c'est quoi » under a common « c'est »)
+      for (const [key, two] of /** @type {[string|null, boolean][]} */ ([[k.bigram, true], [k.word, false]])) {
+        if (key === null) continue;
+        const table = two ? bigrams : words;
+        if (!Object.hasOwn(table, key)) continue;
+        const share = table[key];
+        if (share >= OPENER_COMMON_SHARE) {
+          if (two) continue;
+          // G9's rule for a common first word: the last OPENER_WINDOW messages
+          const recent = [...hist40, ...before.map((x) => /** @type {string} */ (x.word))].slice(-OPENER_WINDOW);
+          const used40 = recent.filter((x) => x === key).length;
+          if (used40 + 1 > Math.max(1, Math.floor(OPENER_WORD_RATIO * share * (recent.length + 1) + 1e-9))) over = { key, two, share };
+        } else {
+          const all = [...hist, ...before];
+          const used = all.filter((x) => (two ? x.bigram : x.word) === key).length;
+          if (used + 1 > openerAllowance(share, all.length + 1)) over = { key, two, share };
+        }
+        if (over) break;
+      }
+      if (!over) break;
+      const raw = /^\s*@?([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*['’]?)/u.exec(untag(out[i]))?.[1];
+      const re = raw ? new RegExp(`^\\s*@?${raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu') : null;
+      const c = re ? openerCut(out[i], re, ctx.names ?? null, ctx.lastCall ? { minRest: 1 } : {}) : null;
+      const after = c === null ? null : out.map((l, j) => (j === i ? c : l));
+      if (after && (!ctx.accept || ctx.accept(after))) {
+        out = after;
+        cut++;
+        continue;
+      }
+      if (over.share >= OPENER_COMMON_SHARE) {
+        // a common first word that cannot go: kept (G9: a person's common word twice in a short window is how people write)
+        kept = true;
+        keptWord ??= over.key;
+        break;
+      }
+      if (ctx.force) {
+        const f = forceOpenerCut(out[i], over.two ? 2 : 1);
+        const fa = f === null ? null : out.map((l, j) => (j === i ? f : l));
+        if (fa && (!ctx.accept || ctx.accept(fa))) {
+          out = fa;
+          forced++;
+          continue;
+        }
+      }
+      return { lines: [...lines], reject: true, cut: 0, forced: 0, kept: false, word: over.key };
+    }
+  }
+  return { lines: out, reject: false, cut, forced, kept, word: keptWord };
+}
+
+/** G10: own outputs a quota counts (GIF slots and bare links left out, repetition.js quotaLines). @param {readonly string[]} own */
+const quotaLinesOf = (own) => own.map((o) => untag(String(o ?? ''))).filter((o) => !isGifSlot(o) && !/^\s*https?:\/\/\S+\s*$/.test(o));
+
+/**
+ * G10: the rare openers (openerQuota) one more message opening on which would now run over their allowance, among those
+ * the persona wrote in its last OPENER_WINDOW messages (a key it never wrote is not named: naming primes), the most used
+ * first, as the persona wrote them last (lowercase; generated text: to the model only).
+ * @param {readonly string[]} ownOutputs  oldest first
+ * @param {OpenerTable|null|undefined} table
+ * @returns {string[]}
+ */
+function rareOpenersAtQuota(ownOutputs, table) {
+  if (!table) return [];
+  const own = quotaLinesOf(ownOutputs ?? []);
+  const hist = own.map((o) => ({ k: openerKeys(o), o })).filter((x) => x.k.word !== null).slice(-FORMULA_WINDOW);
+  const recent = hist.slice(-OPENER_WINDOW);
+  /** @type {Map<string, { n: number, text: string }>} */
+  const cands = new Map();
+  for (const { k, o } of recent) {
+    for (const [key, two] of /** @type {[string|null, boolean][]} */ ([[k.bigram, true], [k.word, false]])) {
+      if (key === null) continue;
+      const share = (two ? table.bigrams ?? {} : table.words)[key];
+      if (typeof share !== 'number' || share >= OPENER_COMMON_SHARE) continue;
+      const used = hist.filter((x) => (two ? x.k.bigram : x.k.word) === key).length;
+      if (used + 1 <= openerAllowance(share, hist.length + 1)) continue;
+      const words = untag(o).trim().replace(/^@/, '').split(/\s+/).slice(0, two ? 2 : 1).join(' ').toLowerCase();
+      cands.set(key, { n: used, text: words.replace(/[,;:!?.…]+$/u, '') });
+    }
+  }
+  return [...cands.values()].sort((a, b) => b.n - a.n).map((c) => c.text).filter((t, i, a) => t && a.indexOf(t) === i).slice(0, OPENER_HINT);
 }
 
 /** G9 repair 1: over-used first words the first call's hint names at most. */
@@ -577,6 +784,7 @@ module.exports = {
   firstWordOf, top3Share, openerTop3, realTop3At, openerDiversity, insertableTics, insertTic, withTic, phaseOf, INSERT_SHARE,
   minedInterjection, MINED_INSERT_SHARE, MINED_MIN_USES, MINED_EDGE_SHARE,
   firstWordShares, openerWordQuota, openersAtQuota, OPENER_HINT, OPENER_WORD_RATIO, FIRST_WORD_MIN_SHARE, ALIEN_SHARE,
+  openerKeys, openerQuota, openerAllowance, forceOpenerCut, rareOpenersAtQuota, OPENER_COMMON_SHARE,
   questionOpeners, QUESTION_OPENER_MIN_USES, QUESTION_OPENER_SHARE,
   INTERJECTIONS, OPENER_WINDOW, OPENER_MIN_N, OPENER_WINDOWS, OPENER_RATIO,
 };

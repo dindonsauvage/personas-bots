@@ -7,6 +7,7 @@
  */
 const { countWords, emojiTokens } = require('../../../src/post/text');
 const { laughRe, longerHeadRe } = require('../../../src/post/idiolect');
+const { openerKeys } = require('../../../src/post/tics');
 const { LEXICONS } = require('../../../src/core/lexicons');
 const { foldText } = require('../../../src/core/normalize');
 
@@ -106,7 +107,14 @@ function variantHits(folded) {
  * @property {boolean} swear
  * @property {boolean} english
  * @property {boolean} selfCorrection
+ * @property {{ word: string|null, bigram: string|null }} opener  G10: the message's opener keys (src/post/tics.js openerKeys)
+ * @property {{ period: boolean, comma: boolean, upper: boolean|null }|null} join  G10: in a message of ≥ JOIN_MIN_WORDS
+ *   words, a sentence mark inside (« . », « ! », « ? », « … » then a letter), a comma inside, and whether the letter after
+ *   the first such mark is a capital (null without one); null for a shorter message
  */
+
+/** G10: the words a message needs to hold two sentences (stats.joins). */
+const JOIN_MIN_WORDS = 6;
 
 /**
  * @param {string} content text without media placeholders (core/scene.analyzeTurn(turn).content)
@@ -135,8 +143,16 @@ function messageStyle(content) {
   const words = folded.match(/[\p{L}']+/gu) ?? [];
   const eng = words.filter((w) => ENGLISH.has(w));
   const strongEng = eng.filter((w) => !ENGLISH_WEAK.has(w));
+  const nWords = countWords(text);
+  const inner = nWords >= JOIN_MIN_WORDS ? /[\p{L}\p{N})][.!?…]+\s+(\p{L})/u.exec(text) : null;
   return {
-    words: countWords(text),
+    opener: openerKeys(text),
+    join: nWords >= JOIN_MIN_WORDS ? {
+      period: inner !== null,
+      comma: /\p{L},\s+\p{L}/u.test(text),
+      upper: inner ? inner[1] === inner[1].toUpperCase() && inner[1] !== inner[1].toLowerCase() : null,
+    } : null,
+    words: nWords,
     chars: text.length,
     lowerStart: first === null || first.toLowerCase() === first.toUpperCase() ? null : first === first.toLowerCase(),
     allCaps: letters.length >= 4 && letters === letters.toUpperCase() && letters !== letters.toLowerCase(),
@@ -159,4 +175,4 @@ function messageStyle(content) {
   };
 }
 
-module.exports = { messageStyle, variantHits, ACCENT_WORDS, VARIANT_FORMS };
+module.exports = { messageStyle, variantHits, ACCENT_WORDS, VARIANT_FORMS, JOIN_MIN_WORDS };
