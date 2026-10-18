@@ -560,6 +560,29 @@ function reactClassOf(f) {
   return 'other';
 }
 
+/** G14: the word of a GIF / of an emote (folded). */
+const GIF_WORD_RE = /(?<![\p{L}\p{N}])gifs?(?![\p{L}\p{N}])/u;
+const EMOTE_WORD_RE = /(?<![\p{L}\p{N}])(?:emotes?|emojis?|emoticones?)(?![\p{L}\p{N}])/u;
+/**
+ * G14: what makes that word a request — a verb asking for it, a 2nd-person owner, "t'as / vous avez / qqn a" (folded);
+ * G14 review: "personne a / qui a" too (« personne a un gif ou quoi »; on the real corpus +3 GIF requests in 547,578
+ * human messages, 2.3 per 10,000 in all).
+ */
+const ASK_CUE_RE = /(?<![\p{L}\p{N}])(?:envoie[sz]?|envoyez|balance[sz]?|balancez|mets|mettez|montre[sz]?|montrez|file[sz]?|filez|donne[sz]?|donnez|poste[sz]?|postez|sors|sortez|trouve[sz]?|trouvez|vos|tes|ton|ta|votre|t'?as|vous avez|qqn a|quelqu'?un a|personne a|qui a)(?![\p{L}\p{N}])/u;
+
+/**
+ * G14 (live test 2026-10-18: "send me your best GIFs" went unanswered by GIF): a human message of the burst asking for
+ * a GIF (or an emote) — the word, with a question or a request cue. 'gif' wins over 'emote'. The Director hands it to
+ * the planner of the bots it is meant for (addressed, or nobody else explicitly), which then draws that form.
+ * @param {readonly TurnInfo[]} infos  the human messages of the burst
+ * @returns {'gif'|'emote'|null}
+ */
+function askOf(infos) {
+  /** @param {RegExp} word */
+  const asked = (word) => infos.some((i) => word.test(i.folded) && (i.question || ASK_CUE_RE.test(i.folded)));
+  return asked(GIF_WORD_RE) ? 'gif' : asked(EMOTE_WORD_RE) ? 'emote' : null;
+}
+
 /**
  * SPEC §4 buildScene(burst, transcript, lexicons) → Scene (§7.3). Commands, system and external-bot messages
  * are ignored. scene.ctxTypeFor(p) reads the addressing that analyze() binds to this scene; before that,
@@ -604,6 +627,7 @@ function buildScene(burst, transcript, lexicons) {
     }),
     ctxTypeFor: (personaId) => ctxTypeOf(scene, null, { personaId }),
     words: infos.reduce((s, i) => s + i.words, 0),
+    ask: askOf(speech.filter((t) => t.author.kind === 'human' || t.teacherForced === true).map((t) => analyzeTurn(t, lex))),
   };
   sceneState.set(scene, {
     hasMedia,
@@ -680,6 +704,7 @@ function ctxTypeOf(scene, addressing, target) {
 
 module.exports = {
   buildScene,
+  askOf,
   ctxTypeOf,
   bindAddressing,
   lexiconsOf,

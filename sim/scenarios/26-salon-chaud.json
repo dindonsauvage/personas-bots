@@ -1,0 +1,30 @@
+{
+  "id": "26",
+  "title": "Salon chaud : un bot interpellé répond en moins de 45 s, même si sa latence habituelle est plus longue",
+  "spec": "G14 point 1 (turnTaking HOT_MAX_LATENCY_MS), test réel du 2026-10-18",
+  "seed": "scn-26",
+  "world": {
+    "personas": ["exemple"],
+    "stats": { "exemple": { "latency.addressed": { "q": [60000, 280000] }, "latency.late.rate": 0 } }
+  },
+  "steps": [
+    { "say": "lea", "text": "ok on lance quoi ce soir" },
+    { "advance": "10s" },
+    { "say": "alex", "text": "je sais pas trop" },
+    { "advance": "10s" },
+    { "say": "sam", "text": "un truc chill" },
+    { "advance": "10s" },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) t'en dis quoi ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "activeClaim.exemple", "present": true },
+      "within": "30s"
+    },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "path": "tick.ping.hot", "eq": true },
+    { "path": "tick.ping.cands.exemple.cond", "eq": "addressed" },
+    { "path": "tick.ping.cands.exemple.L", "lte": 45000, "note": "plafonnée (ses quantiles commencent à 60 s)" },
+    { "path": "sent.length", "gte": 1 }
+  ]
+}

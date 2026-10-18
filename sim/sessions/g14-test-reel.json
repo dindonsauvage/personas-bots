@@ -1,0 +1,60 @@
+{
+  "_comment": "G14 review: SYNTHETIC paraphrase of the live test of 2026-10-18 (16 min, #spam, one human who is the twin of one bot, entre-eux mode): the 27 human messages at their real times, with the same structure — 5 topic changes (a game, another game, an anime night, Minecraft / Rocket League, a party), replies to bot messages, three pings (one to the human's own bot), a request for GIFs, then the complaint that the bots do not follow. Every word is invented; nothing comes from the real messages. The world copies the test server's turn-taking config (chattiness 6, overlapAll, caps 10/40/40, twin factors 1, late answers on) and its slow latencies (cold 1-4 min).",
+  "human": "camille",
+  "tailSec": 180,
+  "world": {
+    "personas": ["exemple", "autre", "tiers"],
+    "config": {
+      "turnTaking": {
+        "chattiness": 6,
+        "overlapAll": true,
+        "maxSpeakersPerTick": 11,
+        "botChain": { "rho": 0.95, "gamma": 0.9, "maxChain": 1000, "maxBotMsgsWithoutHuman": 1000, "humanIdleStopMin": 600, "pingPongFactor": 1 },
+        "caps": { "personaPerHour": 10, "channelPerHour": 40, "serverPerHour": 40 },
+        "twin": { "here": 1, "elsewhere": 1, "explicitBotAddressHere": 1, "announceHere": false },
+        "lateAnswer": { "enabled": true, "maxAgeH": 8 }
+      }
+    },
+    "model": { "weights": { "addr": 0.5 }, "b": -3.4 },
+    "composer": { "kind": "stub", "mention": "next", "delayMs": 6000 },
+    "stats": {
+      "*": {
+        "latency.cold": { "q": [60000, 240000] },
+        "latency.engaged": { "q": [10000, 180000] },
+        "latency.addressed": { "q": [5000, 200000] },
+        "answerWhenAddressedEngaged": 0.72,
+        "latency.late.rate": 0.23,
+        "latency.late.delayMs": { "q": [10800000, 14400000] }
+      }
+    }
+  },
+  "messages": [
+    { "at": 0, "text": "qui est chaud pour une partie de valorant ce soir ?", "topic": "jeu1" },
+    { "at": 213, "text": "nan laissez tomber valorant, on lance plutôt du fortnite", "topic": "jeu2", "replyToLastBot": true },
+    { "at": 226, "text": "fortnite en duo c'est largement mieux", "topic": "jeu2", "replyToLastBot": true },
+    { "at": 263, "text": "grave", "topic": null, "replyToLastBot": true },
+    { "at": 285, "text": "vous construisez jamais rien sur fortnite vous êtes nuls", "topic": "jeu2", "replyToLastBot": true },
+    { "at": 306, "text": "même pas vrai", "topic": null, "replyToLastBot": true },
+    { "at": 315, "text": "la dernière game fortnite était catastrophique", "topic": "jeu2", "replyToLastBot": true },
+    { "at": 337, "text": "sinon soirée anime samedi, on regarde quoi ?", "topic": "anime" },
+    { "at": 351, "text": "naruto ou jujutsu kaisen", "topic": "anime" },
+    { "at": 407, "text": "le dernier épisode de jujutsu kaisen était incroyable franchement", "topic": "anime" },
+    { "at": 428, "text": "vous dormez ou quoi", "topic": null },
+    { "at": 442, "text": "@Alex (bot) naruto ou jujutsu ?", "topic": "anime", "ping": "autre" },
+    { "at": 450, "text": "allô", "topic": null },
+    { "at": 461, "text": "@Camille (bot) et toi t'en dis quoi ?", "topic": "anime", "ping": "exemple" },
+    { "at": 505, "text": "personne répond c'est triste", "topic": null },
+    { "at": 531, "text": "bon je vais me faire des pâtes en attendant", "topic": null },
+    { "at": 541, "text": "carbonara", "topic": null },
+    { "at": 549, "text": "qui veut construire une base sur minecraft", "topic": "minecraft" },
+    { "at": 556, "text": "j'ai trouvé une graine de monde avec un village", "topic": "minecraft" },
+    { "at": 570, "text": "ou alors rocket league en trois contre trois", "topic": "rocket" },
+    { "at": 579, "text": "je suis passé platine sur rocket", "topic": "rocket" },
+    { "at": 645, "text": "@Sam (bot) tu viens à la soirée chez Léa samedi ? faut ramener des boissons et une enceinte", "topic": "soiree", "ping": "tiers" },
+    { "at": 752, "text": "envoyez moi vos meilleurs gifs", "topic": "gif", "ask": "gif" },
+    { "at": 770, "text": "allez les gars", "topic": null },
+    { "at": 813, "text": "personne a un gif ou quoi", "topic": "gif", "ask": "gif" },
+    { "at": 857, "text": "les bots vous suivez pas du tout la conversation c'est fou", "topic": "plainte" },
+    { "at": 878, "text": "vous répondez toujours à côté", "topic": "plainte" }
+  ]
+}

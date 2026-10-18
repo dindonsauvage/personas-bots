@@ -55,10 +55,12 @@ function snowflakeAt(ts, seq) {
 
 /**
  * @param {{ clock: Clock, log?: Logger, echo?: boolean, guildId?: string, idSeed?: number,
- *   history?: (channelId: string, o: { limit: number, after?: string }) => Turn[] }} o
- *   echo: feed sends and reactions back to the Director (default true); history: answers fetchHistory/fetchMessage
+ *   history?: (channelId: string, o: { limit: number, after?: string }) => Turn[],
+ *   guildEmojis?: Map<string, { id: string, animated: boolean }> }} o
+ *   echo: feed sends and reactions back to the Director (default true); history: answers fetchHistory/fetchMessage;
+ *   guildEmojis: the guild's custom emotes (default none; G14 review: the emote repair scenario)
  */
-function createSimTransport({ clock, log = nullLogger, echo = true, guildId = '0', idSeed = 0, history }) {
+function createSimTransport({ clock, log = nullLogger, echo = true, guildId = '0', idSeed = 0, history, guildEmojis }) {
   /** @type {DirectorLike|null} */
   let director = null;
   let seq = idSeed;
@@ -138,7 +140,7 @@ function createSimTransport({ clock, log = nullLogger, echo = true, guildId = '0
       return history?.(channelId, o) ?? [];
     },
     guildEmojis() {
-      return new Map();
+      return new Map(guildEmojis ?? []);
     },
   };
 

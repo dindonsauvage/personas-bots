@@ -1,0 +1,30 @@
+{
+  "id": "22",
+  "title": "Bot interpellé par son jumeau dans un salon actif : il répond maintenant (plancher), jamais des heures plus tard",
+  "spec": "G14 point 3 (§8.4 plancher, §8.5 réponses tardives), test réel du 2026-10-18",
+  "seed": "scn-22",
+  "world": {
+    "personas": ["exemple"],
+    "model": { "weights": {}, "b": -9 },
+    "stats": { "exemple": { "answerWhenAddressedEngaged": 0.97, "latency.late.rate": 1, "latency.late.delayMs": { "q": [3600000, 7200000] } } }
+  },
+  "steps": [
+    { "say": "camille", "text": "salut tout le monde" },
+    { "advance": "10s" },
+    { "say": "alex", "text": "yo ça dit quoi" },
+    { "advance": "10s" },
+    {
+      "repeat": [{ "say": "camille", "text": "@Camille (bot) escalade ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "gte": 1 }
+    },
+    { "advance": "2m" }
+  ],
+  "assert": [
+    { "path": "tick.ping.active", "eq": true },
+    { "path": "tick.ping.cands.exemple.twin", "eq": "HERE" },
+    { "path": "tick.ping.cands.exemple.h", "gte": 0.9, "note": "le plancher « on répond quand on est interpellé » tient, jumeau présent" },
+    { "path": "tick.ping.cands.exemple.lateMs", "absent": true, "note": "aucune réponse tardive programmée" },
+    { "path": "sent.length", "gte": 1 },
+    { "count": { "of": "claims", "where": { "kind": "late" } }, "eq": 0 }
+  ]
+}

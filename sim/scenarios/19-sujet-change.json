@@ -1,0 +1,28 @@
+{
+  "id": "19",
+  "title": "Sujet changé avant la réponse : la réponse lente passe, avant toute composition, sur le nouveau message (jamais sur l'ancien sujet)",
+  "spec": "G14 point 1 (§9.3 règle 3b ; revue G14 : à S0 la claim se ré-ancre sur le dernier message humain au lieu d'un nouveau tirage), test réel du 2026-10-18",
+  "seed": "scn-19",
+  "world": {
+    "personas": ["exemple"],
+    "model": { "weights": {}, "b": 5 },
+    "stats": { "*": { "latency.cold": { "q": [90000, 120000] }, "latency.engaged": { "q": [90000, 120000] }, "latency.late.rate": 0 } }
+  },
+  "steps": [
+    { "say": "lea", "text": "qqn a vu le match de hier soir ?", "as": "q" },
+    { "until": { "path": "activeClaim.exemple", "present": true }, "max": "1m" },
+    { "capture": { "c": "activeClaim.exemple.id" } },
+    { "check": [{ "path": "claim.c.anchorId", "eq": "@q" }] },
+    { "advance": "10s" },
+    { "say": "lea", "text": "bon sinon je repeins ma cuisine en vert ce weekend", "as": "t" },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "claim.c.state", "eq": "sent" },
+    { "path": "claim.c.anchorId", "eq": "@t", "note": "ré-ancrée sur le message qui change de sujet, avant la composition" },
+    { "count": { "of": "composer.calls", "where": { "claimId": "$captured.c" } }, "eq": 1, "note": "une seule composition, sur le nouveau sujet" },
+    { "count": { "of": "composer.calls", "where": { "claimId": "$captured.c", "anchorId": "@q" } }, "eq": 0, "note": "jamais composée sur l'ancien sujet" },
+    { "count": { "of": "sent", "where": { "replyTo": "@q" } }, "eq": 0 },
+    { "count": { "of": "claims", "where": { "anchorId": "@q", "state": "sent" } }, "eq": 0, "note": "rien n'est envoyé sur l'ancien sujet" }
+  ]
+}

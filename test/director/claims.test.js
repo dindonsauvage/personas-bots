@@ -26,52 +26,60 @@ function kit(caps = {}) {
   return { store, claims, draft, count };
 }
 
-test('create reserves plan.parts + 1 units on the three caps and saves the claim with its reservation', () => {
+// G14: the hourly caps count replies — one unit per claim, whatever its parts (claims.js module comment)
+test('create reserves ONE unit (a reply) on the three caps and saves the claim with its reservation', () => {
   const { store, claims, draft, count } = kit();
   const c = claims.create(draft(), { now: T0, traceId: 't1', genStartAt: T0 + 1000 });
   assert.ok(c);
   assert.equal(c.state, 'planned');
   assert.equal(c.genStartAt, T0 + 1000);
-  assert.equal(claims.units(c.id), 3);
-  assert.equal(count('persona:exemple'), 3);
-  assert.equal(count(`channel:${CH}`), 3);
-  assert.equal(count('server'), 3);
+  assert.equal(c.plan.parts, 2, 'the plan keeps its parts');
+  assert.equal(claims.units(c.id), 1);
+  assert.equal(count('persona:exemple'), 1);
+  assert.equal(count(`channel:${CH}`), 1);
+  assert.equal(count('server'), 1);
   const stored = /** @type {any} */ (store.claims.get(c.id));
   assert.equal(stored.state, 'planned');
-  assert.equal(stored.reservation.remaining, 3);
+  assert.equal(stored.reservation.remaining, 1);
   assert.equal(claims.activeFor('exemple')?.id, c.id);
   assert.deepEqual(claims.activeIn(CH).map((x) => x.id), [c.id]);
   assert.deepEqual(claims.busyIn(CH), []);
 });
 
-test('caps: blocked → null; tight caps cut the plan to what fits', () => {
+test('caps: blocked → null; a reply of several parts takes one unit (G14), the plan is never cut', () => {
   const { claims, draft } = kit({ personaPerHour: 2 });
   assert.equal(claims.capsBlocked('exemple', CH, T0), null);
   const a = claims.create(draft({ plan: { ...draft().plan, parts: 3 } }), { now: T0, traceId: 't', genStartAt: T0 });
-  assert.equal(a?.plan.parts, 2, '4 then 3 did not fit, 2 did');
+  assert.equal(a?.plan.parts, 3, 'three messages, one reply');
+  assert.equal(claims.capsBlocked('exemple', CH, T0), null, 'one reply of 2 left');
+  const b = claims.create(draft({ plan: { ...draft().plan, parts: 4 } }), { now: T0, traceId: 't', genStartAt: T0 });
+  assert.equal(b?.plan.parts, 4);
   assert.equal(claims.capsBlocked('exemple', CH, T0), 'persona:exemple');
   assert.equal(claims.create(draft(), { now: T0, traceId: 't', genStartAt: T0 }), null);
   // another persona is not blocked by this persona's cap
   assert.ok(claims.create(draft({ personaId: 'autre' }), { now: T0, traceId: 't', genStartAt: T0 }));
 });
 
-test('state machine (§9.2): legal transitions only; ending releases the unused units, sent parts keep theirs', () => {
+test('state machine (§9.2): legal transitions only; a reply that posted keeps its unit, one that did not gives it back', () => {
   const { store, claims, draft, count } = kit();
   const c = /** @type {import('../../src/types').Claim} */ (claims.create(draft(), { now: T0, traceId: 't', genStartAt: T0 }));
   assert.throws(() => claims.transition(c.id, 'sending'), /transition interdite/);
   claims.transition(c.id, 'composing');
   claims.transition(c.id, 'composing');
   assert.equal(claims.busyIn(CH).length, 1);
-  // two parts composed: the third unit is given back now
-  assert.equal(claims.release(c.id, { keep: 2 }), 1);
-  assert.equal(count('persona:exemple'), 2);
+  assert.equal(count('persona:exemple'), 1);
   claims.transition(c.id, 'typing');
   claims.transition(c.id, 'sending');
   claims.markSent(c.id, 'out1');
   claims.transition(c.id, 'typing');
   assert.deepEqual(/** @type {any} */ (store.claims.get(c.id)).sentIds, ['out1']);
   claims.transition(c.id, 'cancelled', 'anchor-deleted');
-  assert.equal(count('persona:exemple'), 1, 'the sent part keeps its unit');
+  assert.equal(count('persona:exemple'), 1, 'the reply that posted keeps its unit');
+  // a claim that ends without posting gives its unit back
+  const d = /** @type {import('../../src/types').Claim} */ (claims.create(draft(), { now: T0, traceId: 't', genStartAt: T0 }));
+  assert.equal(count('persona:exemple'), 2);
+  claims.transition(d.id, 'cancelled', 'stale');
+  assert.equal(count('persona:exemple'), 1);
   assert.equal(claims.get(c.id), null);
   assert.equal(claims.activeFor('exemple'), null);
   const stored = /** @type {any} */ (store.claims.get(c.id));

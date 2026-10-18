@@ -212,14 +212,15 @@ test('scenario 14: a restart mid-claim drops the claim (a sent part keeps its ca
   await a.repeatUntil(() => a.say('alex', '@Camille (bot) raconte', { mentions: [U.botExemple] }), () => a.sent.length === 1);
   const claim = /** @type {any} */ (a.director.claims.activeFor('exemple'));
   assert.equal(claim.parts.length, 2);
-  assert.equal(a.store.counters.count('persona:exemple', HOUR, a.clock.now()), 2, 'two parts held');
+  // G14: the hourly caps count replies: the claim of two parts holds one unit
+  assert.equal(a.store.counters.count('persona:exemple', HOUR, a.clock.now()), 1, 'one reply held');
   // crash: process A is gone (its clock never moves again); B boots on the same store
   const b = makeWorld({ store: a.store, start: a.clock.now() + 30 * S, idBase: 1 });
   await b.director.start();
   const stored = b.store.claims.get(claim.id);
   assert.equal(stored?.state, 'cancelled');
   assert.equal(stored?.reason, 'restart');
-  assert.equal(b.store.counters.count('persona:exemple', HOUR, b.clock.now()), 1, 'the posted part keeps its unit');
+  assert.equal(b.store.counters.count('persona:exemple', HOUR, b.clock.now()), 1, 'the reply that posted keeps its unit');
   await b.advance(5 * MIN);
   assert.equal(b.sent.length, 0);
   assert.equal(b.director.claims.activeFor('exemple'), null);

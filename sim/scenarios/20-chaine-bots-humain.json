@@ -1,0 +1,28 @@
+{
+  "id": "20",
+  "title": "Bot↔bot : une réponse prévue à un message de bot passe sur le message humain dès qu'un humain écrit (le dernier message humain gagne)",
+  "spec": "G14 point 2 (§9.3 règle 3b « human-spoke » ; revue G14 : ré-ancrage à S0), test réel du 2026-10-18",
+  "seed": "scn-20",
+  "world": {
+    "personas": ["exemple", "autre"],
+    "config": { "turnTaking": { "botChain": { "rho": 1, "gamma": 1, "pingPongFactor": 1 } } },
+    "composer": { "kind": "stub", "mention": "next" },
+    "stats": { "autre": { "latency.addressed": { "q": [60000, 90000] } } }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "lea", "text": "@Camille (bot) lance le débat", "mentions": ["bot:exemple"], "as": "start" }],
+      "until": { "path": "activeClaim.autre", "present": true },
+      "within": "2m"
+    },
+    { "capture": { "a": "activeClaim.autre.id" } },
+    { "advance": "5s" },
+    { "say": "lea", "text": "bon on change de sujet, qui a faim", "as": "human" },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "path": "claim.a.state", "eq": "sent" },
+    { "path": "claim.a.anchorId", "eq": "@human", "note": "le dernier message humain gagne : aucune réponse au bot sur l'ancien sujet" },
+    { "count": { "of": "composer.calls", "where": { "claimId": "$captured.a" } }, "eq": 1 }
+  ]
+}

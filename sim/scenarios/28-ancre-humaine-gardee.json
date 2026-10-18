@@ -1,0 +1,33 @@
+{
+  "id": "28",
+  "title": "Bot interpellé par un humain : il répond à CE message, même si un autre bot l'interpelle entre-temps",
+  "spec": "G14 point 3 (§9.3 règle 2 : jamais déplacée d'un message humain vers un message de bot), test réel du 2026-10-18",
+  "seed": "scn-28",
+  "world": {
+    "personas": ["exemple", "autre"],
+    "config": { "turnTaking": { "botChain": { "rho": 1, "gamma": 1, "pingPongFactor": 1 } } },
+    "composer": { "kind": "stub", "mention": "next" },
+    "stats": {
+      "exemple": { "latency.addressed": { "q": [3000, 6000] } },
+      "autre": { "latency.addressed": { "q": [60000, 90000] } }
+    }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Alex (bot) soirée chez toi samedi ?", "mentions": ["bot:autre"], "as": "ping" }],
+      "until": { "path": "activeClaim.autre", "present": true }
+    },
+    { "capture": { "a": "activeClaim.autre.id" } },
+    {
+      "repeat": [{ "say": "lea", "text": "@Camille (bot) lance un sujet", "mentions": ["bot:exemple"], "as": "other" }],
+      "until": { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "gte": 1 },
+      "within": "30s"
+    },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "count": { "of": "sent", "where": { "personaId": "exemple", "mentionUserIds": ["100000000000000122"] } }, "gte": 1, "note": "le bot exemple a interpellé autre" },
+    { "path": "claim.a.anchorId", "eq": "@ping", "note": "la réponse d'autre reste ancrée sur le message humain" },
+    { "path": "claim.a.state", "eq": "sent" }
+  ]
+}

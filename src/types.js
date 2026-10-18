@@ -114,6 +114,7 @@
  * @property {ReactClass} reactClass
  * @property {(personaId: PersonaId) => CtxType} ctxTypeFor
  * @property {number} words
+ * @property {'gif'|'emote'|null} [ask]  G14: a human message of the burst asks for a GIF / an emote (core/scene.js askOf)
  */
 
 /**
@@ -133,6 +134,8 @@
  *   adds one / drops them to match (post/forms.js; absent: no measured rate, the reply keeps what it has)
  * @property {boolean} [question]  G9: a question (a « ? »), drawn at the person's share of text replies with one in this
  *   ctxType; the cue asks for one when drawn (persona/promptBuilder.js), nothing is enforced (absent: no measured rate)
+ * @property {'gif'|'emote'} [ask]  G14: the claim answers a request for a GIF / an emote meant for this bot (the
+ *   Director, from Scene.ask): the planner drew that form, and a reply that promises a GIF sends one (persona/composer.js)
  */
 
 // ───────────────────────────── §3 claims and composition ─────────────────────────────

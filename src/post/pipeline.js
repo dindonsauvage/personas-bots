@@ -104,7 +104,7 @@ const { anticopy } = require('./anticopy');
 const { scoreBreakdown, assistanteseHits, withNeDropped } = require('./score');
 const { echoExcess, echoBudget, echoAllowance, echoedWords } = require('./echo');
 const { resolveGifs, recentGifKeys } = require('./gifs');
-const { resolveEmojis } = require('./emojis');
+const { resolveEmojis, STANDARD_SHORTCODES } = require('./emojis');
 const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
 const {
@@ -117,6 +117,8 @@ const { motifQuota } = require('./motifs');
 const { loreQuota } = require('./lore');
 const { insertTic, openerDiversity, openerWordQuota, openerQuota, firstWordOf } = require('./tics');
 const { isGifSlot, countWords, bucketOf, bucketIndex, formOfLines, formOfPlan, fold } = require('./text');
+const { characterBreak, mentionsBots } = require('./character');
+const { repairEmotes, knownEmotes } = require('./emoteRepair');
 
 /** The plan with the A11.1 `emoteOnly` draw (planner.js; to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
 
@@ -296,6 +298,16 @@ function runCandidate(raw, ctx, index = 0) {
     if (g.strayReaction) return react(g.strayReaction);
     return invalid('empty');
   }
+  // G14 (live test 2026-10-18: a bare « :NAME » went out, a custom emote without its closing colon): a custom emote
+  // token that is not a complete known emote is repaired when it maps to exactly one, else dropped (post/emoteRepair.js),
+  // before the form and emoji rules count it
+  const er = repairEmotes(lines, emoteRepairCtx(ctx));
+  if (er.repaired) flags.add('emote-repair');
+  if (er.dropped) flags.add('emote-drop');
+  if (er.repaired || er.dropped) {
+    lines = er.lines;
+    if (lines.length === 0) return invalid('empty');
+  }
 
   // G11 (G10 REPORT §3: one persona's real replies are often an emote alone, the bot's never; G10 DEV replay: 3 sent for the
   // 7 plans that drew one — the model wrote words, too long for the plan's one XS message): a plan that drew an emote alone
@@ -400,6 +412,14 @@ function runCandidate(raw, ctx, index = 0) {
   if (/** @type {PlanA11} */ (ctx.plan).emoteOnly === false && formOfLines(lines) === 'emote') return rejected('emote-only', lines);
   // A11.2 / REPORT2 §4c: never "je suis un bot / une IA" out of the blue; only when bots came up in the last 5 turns
   if (metaBot(lines, ctx)) return rejected('meta-bot', lines);
+  // G14 (live test 2026-10-18: a persona apologized for the bots' technical and moral limits): never out of the person —
+  // no speaking as a bot / an AI, no excuse of limits, no rules explained, whatever the topic; a claim of being a bot
+  // while bots are the topic (post/character.js). A denial and the gaming slang pass
+  const brk = characterBreak(lines.filter((l) => !isGifSlot(l)), { botTopic: botTopicOf(ctx) });
+  if (brk) {
+    flags.add(`character:${brk}`);
+    return rejected('character', lines);
+  }
 
   // 5. repetition
   const names = namesOf([ctx.firstName, ...(ctx.labels ?? [])]);
@@ -742,10 +762,30 @@ const META_BOT_RE = new RegExp(
   + `|moi,?\\s+(?:le|un|une)(?![\\p{L}])(?:[\\s'’]+[\\p{L}'’]+){0,2}?)[\\s'’]*${META_NOUN}`,
   'iu',
 );
-/** Bots or AI being the topic of a turn. */
-const BOT_TOPIC_RE = /(?<![\p{L}])(?:bots?|ia|robots?|chatgpt|gpt|intelligence\s+artificielle)(?![\p{L}])/iu;
+/**
+ * G14: the emote repair's context (post/emoteRepair.js): the persona's emotes step 10 resolves (its repertoire and recent
+ * ones the guild can send) and the standard shortcodes (never repaired).
+ * @param {PostContext} ctx
+ * @returns {import('./emoteRepair').EmoteRepairContext}
+ */
+function emoteRepairCtx(ctx) {
+  return {
+    known: knownEmotes([...ctx.stats.emoji.repertoire, ...(ctx.realRates?.emojis ?? [])], ctx.guildEmojis),
+    standard: { ...STANDARD_SHORTCODES, ...(ctx.inlineEmojiMap ?? {}) },
+  };
+}
+
 /** The meta-bot rule looks at this many recent turns (REPORT2 §4c). */
 const META_BOT_TURNS = 5;
+
+/**
+ * Bots or AI are the topic: a turn of the others' last META_BOT_TURNS mentions them (post/character.js mentionsBots;
+ * G14: the « (bot) » label of a mention of a bot account is no mention of bots).
+ * @param {PostContext} ctx
+ */
+function botTopicOf(ctx) {
+  return (ctx.channelTexts ?? ctx.recentTexts ?? []).slice(-META_BOT_TURNS).some((t) => mentionsBots(t));
+}
 
 /**
  * A11.2 / REPORT2 §4c: the candidate says the persona is a bot / an AI while nobody spoke of bots in the last
@@ -757,7 +797,7 @@ const META_BOT_TURNS = 5;
  */
 function metaBot(lines, ctx) {
   if (!META_BOT_RE.test(lines.filter((l) => !isGifSlot(l)).join('\n'))) return false;
-  return !(ctx.channelTexts ?? ctx.recentTexts ?? []).slice(-META_BOT_TURNS).some((t) => BOT_TOPIC_RE.test(t));
+  return !botTopicOf(ctx);
 }
 
 /**
@@ -908,6 +948,8 @@ const CUES = /** @type {const} */ ([
   [['copy', 'copy-shot'], 'avec tes propres mots'],
   [['emote-only'], 'avec des mots, pas juste un emote'],
   [['meta-bot'], 'sans parler de bot ni d’IA'],
+  // G14: a reply out of character (post/character.js)
+  [['character'], 'comme le vrai le ferait, sans te présenter en bot ni parler de tes limites'],
   [['tic-quota'], 'sans tes formules habituelles'],
   [['invented-date'], 'sans date ni heure précise'],
   [['laugh-only'], 'avec des mots, pas juste un rire'],
@@ -1008,6 +1050,8 @@ async function finalize(best, ctx) {
   lines = resolveGifs(lines, ctx.gifs, { exclude: gifExcludeOf(ctx) });
   step('gifs', lines);
   // 10. emojis
+  // G14: no malformed emote token left (post/emoteRepair.js; the candidate's were repaired after step 2)
+  lines = repairEmotes(lines, emoteRepairCtx(ctx)).lines;
   // G9: the recent repertoire's emojis resolve too (the post pipeline draws them)
   lines = resolveEmojis(lines, ctx.guildEmojis, [...ctx.stats.emoji.repertoire, ...(ctx.realRates?.emojis ?? [])], { inlineEmojiMap: ctx.inlineEmojiMap });
   step('emojis', lines);

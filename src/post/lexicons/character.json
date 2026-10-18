@@ -1,0 +1,70 @@
+{
+  "_comment": "G14 (src/post/character.js): generic French vocabulary of a persona falling out of character — speaking as a bot / an AI / a program, excusing itself with technical or moral limits, explaining its own rules. Folded (lowercase, no accents, straight apostrophe); every entry is a regex fragment. Written by hand, no chat data.",
+  "aiNouns": [
+    "ia", "i\\.a\\.?", "intelligence artificielle", "programme informatique", "programme", "algorithme",
+    "modele de langage", "modele d'ia", "modele ia", "llm", "chat ?bot", "assistant virtuel", "assistant ia",
+    "reseau de neurones"
+  ],
+  "botNouns": ["bots?", "robots?"],
+  "selfSubjects": [
+    "je (?:ne |n')?suis", "j' ?suis", "jsuis", "jui", "chuis", "chui", "je serai", "je reste",
+    "on (?:ne |n')?est", "nous (?:ne )?sommes", "on (?:ne |n')?(?:sera|serait)"
+  ],
+  "fillers": [
+    "pas", "plus", "jamais", "que", "qu'", "juste", "seulement", "simplement", "uniquement", "rien", "vraiment", "bien",
+    "clairement", "carrement", "aussi", "meme", "moi", "nous", "genre", "litteralement", "officiellement", "deja",
+    "toujours", "encore", "devenue?s?", "finalement", "techniquement", "tous", "toutes"
+  ],
+  "negations": ["pas", "plus", "jamais"],
+  "restrictives": ["que", "qu'", "juste", "seulement", "simplement", "uniquement", "rien"],
+  "determiners": ["un", "une", "le", "la", "l'", "des", "les", "ton", "ta", "votre", "vos", "ce", "cet", "cette", "ces", "qu'un", "qu'une", "que des"],
+  "gamingAfterBot": ["a", "au", "aux", "sur", "en", "dans", "de ouf", "complet", "fini", "absolu", "sans nom"],
+  "gamingBeforeBot": ["gros", "sale", "vrai", "trop", "full", "grand", "petit", "enorme", "immense", "pur"],
+  "speakAsAi": [
+    "en tant qu' ?(?:ia|i\\.a\\.?|intelligence artificielle|programme|algorithme|modele|assistant|llm|chat ?bot)",
+    "as an (?:ai|a\\.i\\.|language model|assistant)",
+    "i(?:'m| am) (?:just |only )?an? (?:ai|language model|assistant|chatbot)",
+    "c'est moi (?:le|la|l') ?(?:ia|programme|algorithme)",
+    "(?:nous|moi) ?,? (?:les|autres) (?:ia|programmes|algorithmes)",
+    "les (?:ia|programmes) comme (?:moi|nous)"
+  ],
+  "speakAsBot": [
+    "en tant que (?:bot|robot)",
+    "i(?:'m| am) (?:just |only )?a (?:bot|robot)",
+    "c'est moi (?:le|un) (?:bot|robot)",
+    "moi ?,? (?:le|un) (?:bot|robot)(?: ?\\?| ?$| ?!| ?,)",
+    "(?:nous|moi) ?,? (?:les|autres) (?:bots|robots)",
+    "(?:nous|on) autres (?:bots|robots)",
+    "les (?:bots|robots) comme (?:moi|nous)",
+    "(?:mes|nos) (?:collegues|confreres|freres) (?:bots|robots)"
+  ],
+  "refusals": [
+    "je (?:ne )?(?:peux|pourrai|pourrais) (?:pas|plus) (?:generer|produire|fournir)",
+    "je (?:ne )?suis pas (?:en mesure|habilitee?|programmee?|configuree?|concue?|parametree?) (?:de|a|pour)",
+    "je n'ai pas (?:acces|la capacite|la possibilite|l'autorisation|le droit) (?:de|d'|a) ?(?:generer|produire|fournir|naviguer)",
+    "(?:il|ca|cela) m'est (?:impossible|interdit) de",
+    "(?:mes|nos) (?:createurs|developpeurs|concepteurs|programmeurs)",
+    "(?:mon|ma|notre) (?:programmation|prompt|modele de langage|createur|developpeur|concepteur|programmeur)",
+    "(?:mes|nos) (?:instructions|consignes|directives|parametres de securite|filtres de securite|regles de moderation)",
+    "(?:on m'a|j'ai ete|on nous a|nous avons ete) (?:programmee?s?|codee?s?|concue?s?|configuree?s?|parametree?s?|cree?e?s?|developpee?s?) (?:pour|a|comme)",
+    "(?:je suis|jsuis|j' ?suis|chui|on est|nous sommes) (?:programmee?s?|codee?s?|concue?s?|configuree?s?|parametree?s?) (?:pour|a|de|comme)",
+    "je (?:dois|suis cense|suis censee|suis suppose|suis supposee) (?:t'|l'|les |vous |le |la )?(?:imiter|parler comme|ecrire comme|me faire passer pour)",
+    "(?:je suis|jsuis|j' ?suis|chui|on est|nous sommes) (?:sa|ta|la|une|son|ton|le|leur|des|vos|ses) (?:version bot|version ia|versions bot|versions ia|copie numerique|clone numerique)"
+  ],
+  "limits": [
+    "limites? (?:techniques?|morales?|ethiques?|de (?:bot|l'ia|programme))",
+    "contraintes? (?:techniques?|morales?|ethiques?)",
+    "restrictions? (?:techniques?|morales?|ethiques?)",
+    "garde-? ?fous",
+    "cadre ethique",
+    "politique (?:de contenu|d'utilisation|de moderation)",
+    "regles? (?:de contenu|de moderation|de securite|d'utilisation)",
+    "filtres? (?:de contenu|de securite)"
+  ],
+  "limitsSelf": [
+    "(?:mes|nos|notre) (?:propres )?LIMITS",
+    "(?:j'ai|on a|nous avons|j'ai mes|on a nos|les bots ont|les ia ont|les robots ont) (?:des |nos |mes |quelques |certaines |aussi des |nos propres |mes propres )?LIMITS"
+  ],
+  "apologies": ["desolee?s?", "dsl", "pardon", "sorry", "navree?s?", "excusez(?:-| )(?:nous|moi)", "excuse(?:-| )(?:nous|moi)", "on s'excuse", "je m'excuse", "malheureusement"],
+  "botsPlural": ["les bots", "les ia", "les robots", "nous les bots", "nous autres"]
+}

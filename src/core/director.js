@@ -19,8 +19,9 @@
  *   resolveMode).
  * - C6 hard cap at the send (A9.1, §9.3 rule 0b): S0, S1 and S2 cancel (the remaining parts of) a claim once the
  *   channel has maxBotMsgsWithoutHuman bot messages since the last human turn, whatever planned it.
- * - §8.6 caps hold on POSTED messages too (rule 0d at S2): the units are reserved at planning time, so a part is
- *   dropped when the rolling hour of posts (store outputs) of its persona, channel or server is already full.
+ * - §8.6 caps hold on POSTED replies too (rule 0d at S2): the units are reserved at planning time, so a reply is
+ *   dropped before its first part when the rolling hour of posted replies (store outputs, `score.part` 0) of its
+ *   persona, channel or server is already full (G14: the caps count replies, not their messages).
  * - Activity scales (A10.5, A11.7): the global `personaScales` entry of each persona is merged over its scales
  *   (withPersonaScales; speak → turnTaking.decide, initiative → initiativeTick, reactions → decideReactions).
  * - Retrieval gets the kind of the claim's channel (A8.6, core/channelKinds.js, config `channelKinds`).
@@ -33,6 +34,19 @@
  *   rolling 24 h store counters (persona, server, channel cooldown). A channel the engine has not watched since its
  *   start (no history merged, no live message) is never older-quiet than the start itself.
  *
+ * - G14 (live test of 2026-10-18: replies sent minutes after the humans had changed the subject, bots answering each
+ *   other about a game the humans had left, a pinged bot moved onto another bot's message, the user's own bot answering
+ *   in 3 h, the hourly caps full after 13 min): staleness rule 3b (movedOn: a reply whose conversation moved on is
+ *   dropped before composing — its persona draws again on the newer turns — or composed again once on the latest human
+ *   message, never sent stale); rule 2 never moves a claim that answers a human onto a bot's message; a bot burst that
+ *   answered something older than the latest human message gets no bot reply (ChannelState.staleBotBurst); the channel
+ *   is `hot` (latencies of the bots in the conversation capped at 45 s, turnTaking.HOT_MAX_LATENCY_MS) and `active`
+ *   (an explicitly addressed bot that is around — its twin HERE included — gets the answer floor, and no late answer);
+ *   a request for a GIF / an emote meant for a bot draws that form in its plan (Scene.ask → askFor → planner `ask`);
+ *   config turnTaking.twin.cancelOnTwinAnswer (rule 3, default true); the §8.6 hourly caps count replies (claims.js).
+ *   G14 review: near its caps a bot paces itself (capPace, config turnTaking.caps.paceFrom, default 1 = off) instead of
+ *   burning the hour's replies in minutes and falling silent; a promised GIF is never cut at the reply's part bound.
+ *
  * Everything time-related goes through the injected clock, every draw through `rng.fork(...)`; the composer, the
  * transport, the LLM gateway and the store are injected, so the simulator and the CI scenarios run this same code on a
  * VirtualClock. Logs carry ids, labels, numbers and reasons only, never message text.
@@ -40,11 +54,12 @@
 const { TranscriptStore } = require('./transcript');
 const { Presence } = require('./presence');
 const { Claims } = require('./claims');
-const { decide, loadModel, fallbackPlan, isBotBurst, lastSpeechTurn, ADDRESSED_W, EXPLICIT_BOT_W } = require('./turnTaking');
+const { decide, loadModel, fallbackPlan, isBotBurst, lastSpeechTurn, hotCapped, ADDRESSED_W, EXPLICIT_BOT_W } = require('./turnTaking');
 const timing = require('./timing');
 const { decideReactions } = require('./reactions');
-const { buildScene, isSpeech, isTrivialTurn } = require('./scene');
-const { analyze } = require('./addressing');
+const { buildScene, ctxTypeOf, isSpeech, isTrivialTurn } = require('./scene');
+const { analyze, explicitOtherTargetFor } = require('./addressing');
+const { changesSubject, anchorContext, namesOf } = require('./topic');
 const { createChannelPolicy } = require('./channelPolicy');
 const { foldText } = require('./normalize');
 const { frDuration } = require('./render');
@@ -132,6 +147,22 @@ const LOOP_MS = 60_000;
 const MAX_OWN_IDS = 2000;
 /** A8.4: persona LLM calls per claim, all compositions and regenerations included. */
 const MAX_PERSONA_CALLS = 2;
+/**
+ * G14 hot channel (turnTaking ChannelState.hot): at least HOT_MIN_TURNS speech turns, one of them human, within
+ * HOT_WINDOW_MS ("several messages a minute").
+ */
+const HOT_WINDOW_MS = 120_000;
+const HOT_MIN_TURNS = 4;
+/**
+ * G14 active channel (ChannelState.active): at least ACTIVE_MIN_TURNS speech turns, one of them human, within
+ * ACTIVE_WINDOW_MS — a conversation, not a lone ping in a quiet channel.
+ */
+const ACTIVE_WINDOW_MS = 5 * MIN_MS;
+const ACTIVE_MIN_TURNS = 3;
+/** G14 staleness rule 3b: this many newer human messages (not trivial) mean the conversation moved on. */
+const MOVED_ON_HUMANS = 2;
+/** G14: the most messages a reply posts (§3 Part count) — the hourly caps count replies, not their messages. */
+const MAX_PARTS = 4;
 /** The neutral scene of an opener's plan (§16: no burst to read; nothing real-world, so no noCommit). */
 const OPENER_SCENE = /** @type {import('../types').Scene} */ (Object.freeze({
   question: false, group: false, laughOnly: false, mediaOnly: false, linkOnly: false, realWorld: false, distressCue: false,
@@ -235,6 +266,9 @@ const OPENER_SCENE = /** @type {import('../types').Scene} */ (Object.freeze({
  * @property {AbortController} abort
  * @property {string} anchorText  the anchor's text when planned (rule 1); RAM only
  * @property {number} addrW  bot address weight at decision time
+ * @property {number} anchorW  G14 review: the address weight of the CURRENT anchor (at decision time for the first one, at
+ *   re-anchoring for the next ones): rule 3b exempts an addressed bot answering THAT message, not a claim that was
+ *   addressed once and then moved onto a message that does not address it (addrW keeps the highest weight, rules 2–4)
  * @property {boolean} crossed  a crossed message (does not wait for its channel)
  * @property {number} candidateScore
  * @property {import('../types').ReactClass|undefined} reactClass  of the burst that planned it
@@ -379,9 +413,13 @@ class Director {
     this.channelInfos = new Map();
     /** @type {Map<string, ClaimRuntime>} */
     this.runtimes = new Map();
-    /** @type {Map<string, { claimId: string, part: number }>} nonce → claim part */
+    /**
+     * nonce → claim part; anchorSeq: the seq of the message the claim answered when the part was sent (G14: a bot burst
+     * that answered something older than the humans' latest message is not answered by another bot)
+     * @type {Map<string, { claimId: string, part: number, anchorSeq: number|null }>}
+     */
     this.nonces = new Map();
-    /** @type {Map<string, { claimId: string, part: number }>} sent message id → claim part */
+    /** @type {Map<string, { claimId: string, part: number, anchorSeq: number|null }>} sent message id → claim part */
     this.sentBy = new Map();
     /** @type {Map<string, { handle: TimerHandle, channelId: string, messageId: string, personaId: PersonaId, emoji: string }>} */
     this.reactionTimers = new Map();
@@ -843,7 +881,7 @@ class Director {
       rng: this.rng.fork('tick', channelId, last.id, reason),
       cfg: this.cfg.turnTaking,
       timing: this.cfg.timing,
-      channel: this.channelState(channelId, now),
+      channel: this.channelState(channelId, now, burst),
       gate: (p) => (redecide && p !== only ? 'decided' : this.gateFor(p, channelId, now)),
       budgetLevel: this.budgetLevel(),
       breakerOpen: this.breakerOpen(),
@@ -852,7 +890,9 @@ class Director {
       mode: (p) => this.modeFor(p, channelId, now),
       plan: (req) => this.planFor(req.persona.id, {
         ctxType: req.ctxType, scene: req.scene, twin: req.twin, mode: req.mode, anchor: req.anchorId ? tr.get(req.anchorId) ?? null : null,
+        ask: this.askFor(req.scene, req.addressing, req.persona, burst.turns),
       }, req.rng),
+      pace: (p) => this.capPace(p, channelId, now),
     });
     const traceId = this.tracer.newId('t');
     /** @type {DecisionTrace} */
@@ -957,9 +997,10 @@ class Director {
 
   /**
    * @param {string} channelId @param {number} now
+   * @param {Burst|null} [burst]  the burst being decided (G14 staleBotBurst)
    * @returns {ChannelState}
    */
-  channelState(channelId, now) {
+  channelState(channelId, now, burst = null) {
     const tr = this.transcripts.get(channelId);
     const ch = this.ch(channelId);
     const tt = this.cfg.turnTaking;
@@ -968,8 +1009,19 @@ class Director {
     let bots = 0;
     let total = 0;
     let humans = false;
+    // G14: hot (several messages a minute) and active (a conversation going on), each with a human among the turns
+    const recent = { hot: 0, hotHuman: false, active: 0, activeHuman: false };
     for (const t of speech) {
-      if (t.ts < now - windowMs || t.ts > now) continue;
+      if (t.ts > now) continue;
+      if (now - t.ts <= HOT_WINDOW_MS) {
+        recent.hot++;
+        recent.hotHuman ||= humanLike(t);
+      }
+      if (now - t.ts <= ACTIVE_WINDOW_MS) {
+        recent.active++;
+        recent.activeHuman ||= humanLike(t);
+      }
+      if (t.ts < now - windowMs) continue;
       total++;
       if (isOwnBotTurn(t)) bots++;
       else if (humanLike(t)) humans = true;
@@ -991,7 +1043,38 @@ class Director {
       botShare: total ? bots / total : 0,
       humansPresent: humans,
       pingPong: r3.length === 3 && r3.every((r) => r.bot) && r3[0].key === r3[2].key,
+      hot: recent.hot >= HOT_MIN_TURNS && recent.hotHuman,
+      active: recent.active >= ACTIVE_MIN_TURNS && recent.activeHuman,
+      staleBotBurst: burst !== null && isBotBurst(burst) && this.botBurstStale(tr, burst),
     };
+  }
+
+  /**
+   * G14: a bot burst one of whose messages answered a message older than the channel's latest human message (not
+   * trivial) written before the burst — the bot replied to what the humans had already left. Messages whose claim is
+   * unknown (another process, a restart) or had no anchor (an opener) are not stale.
+   * @param {ChannelTranscript} tr @param {Burst} burst
+   */
+  botBurstStale(tr, burst) {
+    const speech = burst.turns.filter(isSpeech);
+    if (!speech.length) return false;
+    const first = Math.min(...speech.map((t) => t.seq));
+    /** @type {Turn|null} */
+    let human = null;
+    const turns = tr.turns();
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i];
+      if (t.seq < first && isSpeech(t) && humanLike(t) && !isTrivialTurn(t)) {
+        human = t;
+        break;
+      }
+    }
+    if (!human) return false;
+    const humanSeq = human.seq;
+    return speech.some((t) => {
+      const info = (t.nonce ? this.nonces.get(t.nonce) : undefined) ?? this.sentBy.get(t.id);
+      return info?.anchorSeq !== null && info?.anchorSeq !== undefined && info.anchorSeq < humanSeq;
+    });
   }
 
   /** @param {PersonaId} p @param {string} channelId @param {number} now @returns {Mode} */
@@ -1005,7 +1088,9 @@ class Director {
    * The plan of a claim: persona/planner.js samplePlan when injected, else turnTaking.fallbackPlan.
    * @param {PersonaId} personaId
    * @param {{ ctxType: import('../types').CtxType, scene: import('../types').Scene, twin: TwinState, mode: Mode, anchor: Turn|null,
-   *   lateMs?: number, quietMs?: number }} o  quietMs: an opener's quiet time of the channel ({durée} of its reason)
+   *   lateMs?: number, quietMs?: number, ask?: 'gif'|'emote'|null }} o  quietMs: an opener's quiet time of the channel
+   *   ({durée} of its reason); ask (G14): the burst asks this bot for a GIF / an emote (askFor) — the planner draws that
+   *   form (a GIF only when the persona's bank can send one) and the plan keeps `ask`
    * @param {Rng} rng
    * @returns {Plan}
    */
@@ -1015,14 +1100,37 @@ class Director {
     const durationText = o.lateMs !== undefined ? frDuration(o.lateMs)
       : o.quietMs !== undefined && Number.isFinite(o.quietMs) && o.quietMs > 0 ? frDuration(o.quietMs) : undefined;
     const whoIsTwin = Boolean(o.anchor && o.anchor.author.kind === 'human' && info.personId && o.anchor.author.personId === info.personId);
+    // a runtime without a `gifs` field (a test double) is not known to lack GIFs; a PersonaRuntime's null bank is
+    const bank = /** @type {{ gifs?: { gifs?: { alive: boolean }[] }|null }} */ (info.runtime).gifs;
+    const canGif = bank === undefined || Boolean(bank?.gifs?.some((g) => g.alive));
     const input = {
       ctxType: o.ctxType, scene: o.scene, twin: o.twin, mode: o.mode, scales: info.cfg.scales, anchorLabel, durationText, whoIsTwin,
       firstName: info.personId ? this.people.displayName(info.personId) : undefined,
       modeCtx: { personaId, twin: o.twin, ctxType: o.ctxType, scene: o.scene },
       ...(o.lateMs !== undefined ? { lateMs: o.lateMs } : {}),
+      ...(o.ask ? { ask: o.ask, canGif } : {}),
     };
     const plan = this.samplePlan ? this.samplePlan(info.stats, { ...input, personaId }, rng) : fallbackPlan(info.stats, input, rng);
     return { ...plan, twin: o.twin };
+  }
+
+  /**
+   * G14: the GIF / emote request of a burst (Scene.ask) when it is meant for this persona: it addresses the bot
+   * (w ≥ 0.7), or the group, or nobody else explicitly ("envoyez vos meilleurs gifs"). Null otherwise.
+   * @param {import('../types').Scene} scene @param {Addressing} A @param {{ id: PersonaId, personId: PersonId|null }} p
+   * @param {readonly Turn[]|null} [turns]  the burst's turns: each human message that asks is judged on its own addressing
+   * @returns {'gif'|'emote'|null}
+   */
+  askFor(scene, A, p, turns = null) {
+    const ask = scene.ask ?? null;
+    if (!ask) return null;
+    /** @param {import('../types').Scene} s @param {Addressing} a */
+    const meant = (s, a) => (a.bots[p.id]?.w ?? 0) >= ADDRESSED_W || s.group || !explicitOtherTargetFor(a, { personaId: p.id, personId: p.personId });
+    // G14 review (replay of the live test: « anyone got a GIF » landed in one burst with a bot's ping to another bot, and
+    // that ping made the request "someone else's"): the message that asks decides whom it is meant for
+    const asking = (turns ?? []).filter((t) => isSpeech(t) && humanLike(t)).map((t) => this.sceneOfTurn(t)).filter((x) => x.scene.ask);
+    if (asking.length) return asking.some((x) => meant(x.scene, x.addressing)) ? ask : null;
+    return meant(scene, A) ? ask : null;
   }
 
   /**
@@ -1062,7 +1170,7 @@ class Director {
     /** @type {ClaimRuntime} */
     const rt = {
       claim, ended: false, wake: null, abort: new AbortController(), anchorText: anchor?.text ?? '', addrW: meta.addrW,
-      crossed: meta.crossed, candidateScore: 0, reactClass: meta.reactClass, stopReason: null, llmCalls: 0,
+      anchorW: meta.addrW, crossed: meta.crossed, candidateScore: 0, reactClass: meta.reactClass, stopReason: null, llmCalls: 0,
       initiative: meta.initiative ?? null,
     };
     this.runtimes.set(claim.id, rt);
@@ -1112,7 +1220,8 @@ class Director {
       void this.tick(c.channelId, 'fresh', s0.turns ?? null, c.personaId);
       return;
     }
-    if (s0.action === 'reanchor' && s0.turn) this.reanchor(rt, s0.turn, true);
+    // rule 2 (a turn addressing p) resamples an `addressed` latency; rule 3b (the conversation moved on) keeps the claim's
+    if (s0.action === 'reanchor' && s0.turn) this.reanchor(rt, s0.turn, s0.reason === 'readdressed');
     if (s0.forceReply) c.forceReply = true;
 
     const result = await this.composeWithChecks(rt);
@@ -1253,11 +1362,16 @@ class Director {
     const c = rt.claim;
     const info = /** @type {PersonaInfo} */ (this.personas.get(c.personaId));
     const t = this.cfg.timing;
-    // caps are hard: never more parts than the units the claim reserved (plan.parts + 1 at most, §8.6)
+    // G14: the hourly caps count replies (one unit per claim, §8.6): the messages of a reply are bounded by its plan —
+    // plan.parts + 1 (§14 shape's tolerance), one more for the GIF a reply promised (persona/composer.js), at most 4
+    const promised = /** @type {{ meta?: { gifPromise?: boolean } }} */ (result).meta?.gifPromise === true;
+    const bound = Math.min(MAX_PARTS, c.plan.parts + 1 + (promised ? 1 : 0));
+    const texts = (result.parts ?? []).filter((p) => p && typeof p.text === 'string' && p.text.trim());
+    // G14 review: the promised GIF is the reply's last message — a reply already at its bound keeps the GIF and drops
+    // its last words instead (cut at the bound, the promise would be broken again)
+    const kept = promised && texts.length > bound ? [...texts.slice(0, bound - 1), texts[texts.length - 1]] : texts.slice(0, bound);
     /** @type {Part[]} */
-    const parts = (result.parts ?? [])
-      .filter((p) => p && typeof p.text === 'string' && p.text.trim())
-      .slice(0, Math.min(4, this.claims.units(c.id)))
+    const parts = kept
       .map((p) => ({ text: p.text, mentionIds: [...(p.mentionIds ?? [])], replyTo: p.replyTo ?? null, typingMs: 0, gapMs: 0 }));
     if (!parts.length) {
       this.endClaim(rt, 'failed', 'vide');
@@ -1270,7 +1384,6 @@ class Director {
     });
     c.parts = parts;
     rt.candidateScore = Number.isFinite(result.candidateScore) ? result.candidateScore : 0;
-    this.claims.release(c.id, { keep: parts.length });
     this.claims.transition(c.id, 'typing');
 
     /** @type {number|null} */
@@ -1282,12 +1395,12 @@ class Director {
         ? timing.firstPartTimes({ sendAt: c.sendAt, tG: now, typingMs: p.typingMs })
         : { sendAt: Math.max(now, (lastSent ?? now) + p.gapMs), typingStart: Math.max(now, (lastSent ?? now) + p.gapMs - p.typingMs) };
       if (!(await this.typeUntil(rt, times.typingStart, times.sendAt))) return;
-      let s2 = this.staleness(rt, 'S2');
+      let s2 = this.staleness(rt, 'S2', k);
       const typed = this.presence.lastHumanTypingTs(c.channelId);
       if (s2.action === 'send' && k >= 1 && typed !== null && this.clock.now() - typed <= S2_TYPING_RECENT_MS) {
         const until = this.clock.now() + S2_TYPING_WAIT_MS;
         if (!(await this.typeUntil(rt, this.clock.now(), until))) return;
-        s2 = this.staleness(rt, 'S2');
+        s2 = this.staleness(rt, 'S2', k);
       }
       if (s2.action !== 'send') {
         this.stopClaim(rt, s2.reason ?? 'stale');
@@ -1345,7 +1458,8 @@ class Director {
     const c = rt.claim;
     const p = c.parts[k];
     const nonce = `${c.id}.${k}`;
-    boundedSet(this.nonces, nonce, { claimId: c.id, part: k }, MAX_OWN_IDS);
+    const anchorSeq = c.anchorId ? this.transcripts.get(c.channelId).get(c.anchorId)?.seq ?? null : null;
+    boundedSet(this.nonces, nonce, { claimId: c.id, part: k, anchorSeq }, MAX_OWN_IDS);
     const info = /** @type {PersonaInfo} */ (this.personas.get(c.personaId));
     /** @type {{ id: string, ts: number }} */
     let res;
@@ -1366,11 +1480,12 @@ class Director {
         return null;
       }
     }
-    boundedSet(this.sentBy, res.id, { claimId: c.id, part: k }, MAX_OWN_IDS);
+    boundedSet(this.sentBy, res.id, { claimId: c.id, part: k, anchorSeq }, MAX_OWN_IDS);
     this.claims.markSent(c.id, res.id);
     try {
+      // G14: `part` (0 = the reply's first message): the posted-cap rule 0d counts replies (staleness, postedCapHit)
       this.store.outputs.insert({
-        id: res.id, personaId: c.personaId, channelId: c.channelId, ts: res.ts, text: p.text, score: { candidate: rt.candidateScore },
+        id: res.id, personaId: c.personaId, channelId: c.channelId, ts: res.ts, text: p.text, score: { candidate: rt.candidateScore, part: k },
       });
     } catch (e) {
       this.log.warn('sortie non enregistrée', { claim: c.id, error: e instanceof Error ? e.name : 'erreur' });
@@ -1482,28 +1597,76 @@ class Director {
     const c = rt.claim;
     c.anchorId = turn.id;
     rt.anchorText = turn.text;
-    rt.addrW = Math.max(rt.addrW, this.addrWeight(turn, c.personaId));
+    rt.anchorW = this.addrWeight(turn, c.personaId);
+    rt.addrW = Math.max(rt.addrW, rt.anchorW);
+    // G14: the plan's context follows the new anchor (a turn addressing p: question_to_me / addressed), so that the
+    // cue's reason and its {X} are the new message's (persona/composer.js liveReason)
+    const { scene, addressing } = this.sceneOfTurn(turn);
+    const ctxType = ctxTypeOf(scene, addressing, { personaId: c.personaId });
+    if (c.plan.ctxType !== ctxType && c.kind === 'reply') c.plan = { ...c.plan, ctxType };
+    // G14 review (replay of the live test: a claim moved onto « send your GIFs » kept the plan of its old message and
+    // answered in words): a new anchor that asks this bot for a GIF / an emote gives the plan that form, as at planning
+    const ask = c.kind === 'reply' && !c.plan.ask ? this.askFor(scene, addressing, { id: c.personaId, personId: this.personas.get(c.personaId)?.personId ?? null }) : null;
+    if (ask) c.plan = this.withAsk(c.personaId, c.plan, ask);
     if (resample && c.cond !== 'addressed') {
       const info = /** @type {PersonaInfo} */ (this.personas.get(c.personaId));
-      const L = timing.latency(info.stats, 'addressed', this.rng.fork('relatency', c.id), {
-        scale: info.cfg.scales.latency, timingMult: timingMult(this.modeFor(c.personaId, c.channelId, this.clock.now())),
+      const now = this.clock.now();
+      // G14: within HOT_MAX_LATENCY_MS in a hot channel, like any addressed reply there
+      const L = hotCapped(Math.round(timing.latency(info.stats, 'addressed', this.rng.fork('relatency', c.id), {
+        scale: info.cfg.scales.latency, timingMult: timingMult(this.modeFor(c.personaId, c.channelId, now)),
         timing: this.cfg.timing, horizonSec: this.cfg.turnTaking.horizonSec,
-      });
-      c.sendAt = Math.min(c.sendAt, turn.ts + Math.round(L));
+      })), 'addressed', this.channelState(c.channelId, now).hot === true);
+      c.sendAt = Math.min(c.sendAt, turn.ts + L);
       c.cond = 'addressed';
     }
     this.claims.save(c);
   }
 
   /**
+   * §7.3 scene and addressing of a single turn (a one-turn burst): its ctxType for a persona, its GIF / emote request.
+   * @param {Turn} turn
+   * @returns {{ scene: import('../types').Scene, addressing: Addressing }}
+   */
+  sceneOfTurn(turn) {
+    const tr = this.transcripts.get(turn.channelId);
+    const scene = buildScene({ channelId: turn.channelId, authorId: turn.author.id, turns: [turn], startTs: turn.ts, endTs: turn.ts }, tr);
+    return { scene, addressing: this.addressingOf(turn) };
+  }
+
+  /**
+   * G14 review: a planned reply given the form a GIF / emote request asks for (persona/planner.js samplePlan `ask`): a
+   * GIF when the persona's bank can send one, an emote alone (one XS message) for an emote; the other draws are kept.
+   * @param {PersonaId} personaId @param {Plan} plan @param {'gif'|'emote'} ask
+   * @returns {Plan}
+   */
+  withAsk(personaId, plan, ask) {
+    const info = this.personas.get(personaId);
+    const bank = /** @type {{ gifs?: { gifs?: { alive: boolean }[] }|null }} */ (info?.runtime ?? {}).gifs;
+    const canGif = bank === undefined || Boolean(bank?.gifs?.some((g) => g.alive));
+    // the drawn forms that cannot go with it are turned off (only those the plan carries: an absent one stays absent)
+    const off = (/** @type {string} */ k) => (k in plan ? { [k]: false } : {});
+    if (ask === 'gif' && canGif) return /** @type {Plan} */ ({ ...plan, ask, gifOk: true, ...off('emoteOnly'), ...off('question') });
+    if (ask === 'emote') {
+      return /** @type {Plan} */ ({ ...plan, ask, gifOk: false, emoteOnly: true, bucket: 'XS', parts: 1, ...off('question'),
+        estChars: info?.stats?.length?.medianCharsByBucket?.XS ?? plan.estChars });
+    }
+    return { ...plan, ask };
+  }
+
+  /**
    * §9.3 staleness rules, evaluated in order, the first match wins.
    * S0 at genStartAt (relative to createdSeq), S1 after compose and S2 before each part (relative to composeSeq).
    * Δ = new non-trivial speech turns since the reference, the claim's own parts excluded.
+   * G14 (live test 2026-10-18, see movedOn): rule 2 never moves a claim that answers a human onto a bot's message, and
+   * rule 3b never sends a reply whose conversation moved on — moved onto the latest human message at S0 (G14 review;
+   * without one: dropped, the persona draws again on the newer turns), composed again once on it at S1, dropped at S2;
+   * a bot's message that re-addresses p after which a human spoke goes through rule 3b too (G14 review).
    * @param {ClaimRuntime} rt
    * @param {'S0'|'S1'|'S2'} stage
+   * @param {number} [k]  S2: index of the part about to be posted
    * @returns {StaleVerdict}
    */
-  staleness(rt, stage) {
+  staleness(rt, stage, k = 0) {
     const c = rt.claim;
     const now = this.clock.now();
     const tr = this.transcripts.get(c.channelId);
@@ -1530,11 +1693,12 @@ class Director {
     //     previous episode's count, which its sending resets (noteInitiativeSent); its next parts are counted again.
     const freshOpener = c.kind === 'initiative' && c.sentIds.length === 0;
     if (!freshOpener && this.ch(c.channelId).botMsgs >= this.cfg.turnTaking.botChain.maxBotMsgsWithoutHuman) return cancel('chain-cap');
-    // 0d. §8.6 caps on the messages actually POSTED (A9.5 gate): the units are reserved when the claim is planned, but
+    // 0d. §8.6 caps on the replies actually POSTED (A9.5 gate): the units are reserved when the claim is planned, but
     //     its parts post up to H + typing later, so a rolling hour of posts could otherwise hold more than the cap
-    //     (seen in closed runs: 13 posts of one persona within an hour). A part is dropped when the persona, the
-    //     channel or the server already posted the cap within the last hour.
-    if (stage === 'S2' && this.postedCapHit(c.personaId, c.channelId, now)) return cancel('posted-cap');
+    //     (seen in closed runs: 13 posts of one persona within an hour). G14: the hourly caps count replies, not
+    //     their messages — a reply is dropped before its first part when the persona, the channel or the server
+    //     already posted the cap of replies within the last hour; its later parts belong to a reply already counted.
+    if (stage === 'S2' && k === 0 && this.postedCapHit(c.personaId, c.channelId, now)) return cancel('posted-cap');
     // 0c. an opener (§16) is made for a quiet channel (its cue says so, its hint ignores what came after): once anyone
     //     else spoke there since it was planned, it is dropped before its first part. A turn that addressed p and was
     //     already decided while p was busy with the opener gets p a fresh tick on it (rule 2's path); a turn still
@@ -1550,18 +1714,41 @@ class Director {
     // 1. anchor deleted or significantly edited
     if (anchor?.deleted) return cancel('anchor-deleted');
     if (anchor && rt.anchorText && jaccard3(rt.anchorText, anchor.text) < ANCHOR_EDIT_JACCARD) return cancel('anchor-edited');
-    // 2. a new turn addresses p explicitly
+    // 2. a new turn addresses p explicitly. G14 (live: a bot pinged by a human about a party was moved onto another
+    //    bot's reply to its old message, and answered about the old game): a claim that answers a human is never moved
+    //    onto a bot's message — the human's message wins; only a human's (or a teacher-forced) turn re-addresses it
+    const humanAnchor = anchor !== null && humanLike(anchor);
     const readdress = delta.find((t) => !(t.author.kind === 'persona' && t.author.personaId === c.personaId)
-      && this.addrWeight(t, c.personaId) >= ADDRESSED_W);
-    if (readdress) {
+      && (!humanAnchor || humanLike(t)) && this.addrWeight(t, c.personaId) >= ADDRESSED_W);
+    // G14 review (replay of the live test: a claim moved at S0 onto a bot's ping that a human's message had already
+    // followed answered that bot after the human, on the topic the human had left): a bot's message that re-addresses
+    // p but that a human's message followed is itself stale — rule 3b judges it (`over`, after the twin rule 3)
+    const over = readdress && !humanLike(readdress) ? this.movedOn(rt, ref, readdress) : null;
+    if (readdress && !over) {
       const turns = delta.slice(delta.indexOf(readdress));
       if (stage === 'S0') return { action: 'reanchor', turn: readdress, reason: 'readdressed' };
       if (stage === 'S1' && canRegen) return { action: 'regen', turn: readdress, reason: 'readdressed' };
       return { action: 'tick', reason: 'readdressed', turns };
     }
-    // 3. the twin posted and p was not explicitly bot-addressed
+    // 3. the twin posted and p was not explicitly bot-addressed (G14: config twin.cancelOnTwinAnswer, default true; a
+    //    test server where the human IS the twin turns it off)
     const twin = this.personas.get(c.personaId)?.personId ?? null;
-    if (twin && rt.addrW < EXPLICIT_BOT_W && all.some((t) => t.author.kind === 'human' && t.author.personId === twin)) return cancel('twin-answered');
+    if (this.cfg.turnTaking.twin.cancelOnTwinAnswer && twin && rt.addrW < EXPLICIT_BOT_W
+      && all.some((t) => t.author.kind === 'human' && t.author.personId === twin)) return cancel('twin-answered');
+    // 3b. G14: the conversation moved on (movedOn). Before composing (S0, no LLM call spent) the claim moves onto the
+    //     latest human message (G14 review: the persona had drawn its turn — it now answers what the humans say; a new
+    //     draw on those turns, A's first version, lost a third of the replies in the replay of the live test), or,
+    //     with no such message, is dropped and the persona draws again on the newer turns; once composed (S1) it is
+    //     composed again once on the fresh context, answering the latest human message, within the claim's budget of
+    //     persona calls (A8.4); otherwise (S1 without budget, S2) it is dropped — no new draw, so that a hot channel
+    //     cannot loop compositions; the next human message ticks with the persona free again
+    const moved = over ?? this.movedOn(rt, ref, anchor);
+    if (moved) {
+      if (stage === 'S0' && moved.latest) return { action: 'reanchor', turn: moved.latest, reason: moved.reason };
+      if (stage === 'S0') return moved.turns.length ? { action: 'tick', reason: moved.reason, turns: moved.turns } : cancel(moved.reason);
+      if (stage === 'S1' && canRegen && moved.latest) return { action: 'regen', turn: moved.latest, reason: moved.reason };
+      return cancel(moved.reason);
+    }
     // 4. someone else answered the same anchor
     if (c.cond !== 'addressed' && anchor && this.answeredByOther(delta, anchor, c.personaId)) {
       if (stage === 'S2') return { action: 'send' };
@@ -1584,21 +1771,91 @@ class Director {
   }
 
   /**
-   * Which §8.6 cap one more post now would break, counting the messages actually posted (store `outputs`, dry runs
-   * included) in the rolling hour (now − 1 h, now]: 'persona', 'channel', 'server', or null. A store error counts as
-   * no hit (the planning-time reservations still hold).
+   * G14 staleness rule 3b (live test 2026-10-18: replies sent minutes after the humans had moved to another subject,
+   * and bots answering each other about a game the humans had left). After the claim's anchor and after what the stage
+   * saw (`refSeq`: S0 the planning, S1/S2 the composition), the conversation moved on when:
+   * - the anchor is a bot's message and a human wrote (not trivially): the human's latest message wins (`human-spoke`);
+   * - else — unless the anchor is a human message addressing p (w ≥ 0.7): an addressed bot answers THAT message —
+   *   MOVED_ON_HUMANS human messages arrived (`moved-on`), or one of them changes the subject of the anchor
+   *   (core/topic.js changesSubject: `topic`).
+   * Late answers and openers keep their own rules (§8.5, rule 0c). `turns`: the newer ones already decided (the persona
+   * was busy with this claim when they ticked), for its new draw at S0 (a fresh tick, §9.3 rule 2's path; turns still
+   * settling get their own tick, where it is free again); `latest`: the newest of those human messages that is not
+   * explicitly meant for someone else (S1 re-anchors on it; null: S1 drops the claim).
+   * @param {ClaimRuntime} rt @param {number} refSeq @param {Turn|null} anchor
+   * @returns {{ reason: string, turns: Turn[], latest: Turn|null }|null}
+   */
+  movedOn(rt, refSeq, anchor) {
+    const c = rt.claim;
+    if (c.kind !== 'reply' || !anchor || anchor.deleted) return null;
+    const tr = this.transcripts.get(c.channelId);
+    const from = Math.max(anchor.seq, refSeq);
+    const newer = tr.since(from).filter((t) => t.seq > from && isSpeech(t) && humanLike(t) && !isTrivialTurn(t));
+    if (!newer.length) return null;
+    /** @type {string|null} */
+    let reason = null;
+    if (isOwnBotTurn(anchor)) reason = 'human-spoke';
+    // the address as it was decided (rt.anchorW: a name reaches the bot only while its twin is AWAY, which his own
+    // message just changed) or as it reads now; G14 review: the CURRENT anchor's (rt.addrW keeps the highest weight
+    // the claim ever had: a claim moved by rule 3b onto a message that does not address p is not exempt)
+    else if (humanLike(anchor) && (rt.anchorW >= ADDRESSED_W || this.addrWeight(anchor, c.personaId) >= ADDRESSED_W)) return null;
+    else if (newer.length >= MOVED_ON_HUMANS) reason = 'moved-on';
+    else {
+      const turns = tr.turns();
+      const ref = anchorContext(anchor, turns);
+      // a reply to the anchor, or to the persona's own message (rule 2 took those that address it), goes on with it
+      const thread = new Set([anchor.id, ...turns.filter((t) => isOwnBotTurn(t) && t.author.personaId === c.personaId).map((t) => t.id)]);
+      const o = { names: namesOf(this.people), thread, lookup: (/** @type {string} */ id) => tr.get(id) };
+      if (newer.some((t) => changesSubject(t, ref, o))) reason = 'topic';
+    }
+    if (!reason) return null;
+    const pending = new Set(tr.undecided().map((t) => t.id));
+    const first = newer[0].seq;
+    // the newest human message the persona may answer: not one explicitly meant for someone else
+    const who = { personaId: c.personaId, personId: this.personas.get(c.personaId)?.personId ?? null };
+    const latest = [...newer].reverse().find((t) => this.addrWeight(t, c.personaId) >= ADDRESSED_W
+      || !explicitOtherTargetFor(this.addressingOf(t), who)) ?? null;
+    return { reason, turns: tr.since(first - 1).filter((t) => t.seq >= first && isSpeech(t) && !pending.has(t.id)), latest };
+  }
+
+  /**
+   * G14 review (live test 2026-10-18: the channel's hourly cap was burnt in 13 minutes of lively chat, then every tick
+   * was gated `caps` — total silence for the rest of the hour, pings included): the cap pacing factor of a persona in a
+   * channel, 1 until the fullest of its §8.6 counters (persona, channel, server) holds `caps.paceFrom` of its limit, then
+   * falling linearly to 0 at the limit. turnTaking.decide scales the hazard with it before the "answer when pinged"
+   * floor, so a bot near its caps stops chiming in unprompted but still answers a ping, and the hour's replies spread
+   * over the hour. paceFrom 1 (the default) is no pacing.
+   * @param {PersonaId} p @param {string} channelId @param {number} now
+   * @returns {number}
+   */
+  capPace(p, channelId, now) {
+    const from = this.cfg.turnTaking.caps.paceFrom ?? 1;
+    if (!(from < 1)) return 1;
+    const u = this.claims.capUsage(p, channelId, now);
+    if (u <= from) return 1;
+    return Math.max(0, (1 - u) / (1 - from));
+  }
+
+  /**
+   * Which §8.6 cap one more reply now would break, counting the replies actually posted (store `outputs`, dry runs
+   * included; G14: the first message of each reply, `score.part` 0 — a row without it, written before, counts as one)
+   * in the rolling hour (now − 1 h, now]: 'persona', 'channel', 'server', or null. A store error counts as no hit (the
+   * planning-time reservations still hold).
    * @param {PersonaId} p @param {string} channelId @param {number} now
    * @returns {'persona'|'channel'|'server'|null}
    */
   postedCapHit(p, channelId, now) {
     const caps = this.cfg.turnTaking.caps;
     const sinceTs = now - HOUR_MS + 1;
-    const limit = Math.max(caps.personaPerHour, caps.channelPerHour, caps.serverPerHour) + 1;
+    // up to MAX_PARTS rows per reply
+    const limit = (Math.max(caps.personaPerHour, caps.channelPerHour, caps.serverPerHour) + 1) * MAX_PARTS;
+    /** @param {{ score?: any }} r */
+    const firstPart = (r) => !Number.isInteger(r.score?.part) || r.score.part === 0;
     try {
       let channel = 0;
       let server = 0;
       for (const q of this.personas.keys()) {
-        const rows = this.store.outputs.recent(q, { sinceTs, limit });
+        const rows = this.store.outputs.recent(q, { sinceTs, limit }).filter(firstPart);
         if (q === p && rows.length >= caps.personaPerHour) return 'persona';
         server += rows.length;
         for (const r of rows) if (r.channelId === channelId) channel++;
@@ -1656,6 +1913,8 @@ class Director {
    */
   onTwinPosted(t) {
     if (t.author.kind !== 'human' || !t.author.personId) return;
+    // G14: config twin.cancelOnTwinAnswer (default true); off, the twin's message keeps his bot's claims (test server)
+    if (!this.cfg.turnTaking.twin.cancelOnTwinAnswer) return;
     for (const rt of [...this.runtimes.values()]) {
       const c = rt.claim;
       if (c.channelId !== t.channelId || rt.addrW >= EXPLICIT_BOT_W) continue;
@@ -2041,7 +2300,8 @@ class Director {
     if (!info || !anchor || anchor.deleted || this.channelSilenced(d.channelId, now)) return;
     if (this.gateFor(d.personaId, d.channelId, now) || this.breakerOpen() || this.budgetLevel() >= 3) return;
     const spoke = this.presence.lastIn(`p:${d.personaId}`, d.channelId);
-    const twinSpoke = info.personId ? this.presence.lastIn(`h:${info.personId}`, d.channelId) : null;
+    // G14: the twin answering cancels the late answer only under twin.cancelOnTwinAnswer (default true)
+    const twinSpoke = info.personId && this.cfg.turnTaking.twin.cancelOnTwinAnswer ? this.presence.lastIn(`h:${info.personId}`, d.channelId) : null;
     if ((spoke !== null && spoke > l.createdAt) || (twinSpoke !== null && twinSpoke > l.createdAt)) return;
     if (tr.version - d.createdSeq > LATE_MAX_TURNS) return;
     const mode = this.modeFor(d.personaId, d.channelId, now);

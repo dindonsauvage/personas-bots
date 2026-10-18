@@ -1,0 +1,20 @@
+{
+  "id": "23",
+  "title": "« Envoyez vos meilleurs GIF » : les bots qui répondent tirent la forme GIF",
+  "spec": "G14 point 3 (scene.ask, planner ask), test réel du 2026-10-18",
+  "seed": "scn-23",
+  "world": {
+    "personas": ["exemple", "autre"],
+    "model": { "weights": {}, "b": 5 }
+  },
+  "steps": [
+    { "say": "lea", "text": "envoyez moi vos meilleurs gifs", "as": "ask" },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "path": "tickClaims.ask.length", "gte": 1 },
+    { "path": "tickClaims.ask[0].plan.gifOk", "eq": true },
+    { "path": "tickClaims.ask[0].plan.ask", "eq": "gif" },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask", "plan.gifOk": false } }, "eq": 0 }
+  ]
+}

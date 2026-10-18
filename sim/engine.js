@@ -153,6 +153,7 @@ function simSecrets(global, dataDir, env = process.env) {
  * @property {boolean} [echo]  sim transport feeds sends back (default true; shadow: false)
  * @property {string} [guildId]
  * @property {number} [idSeed]  first sequence number of the transport's message ids
+ * @property {Map<string, { id: string, animated: boolean }>} [guildEmojis]  the sim transport's custom emotes (default none)
  * @property {(people: People) => void} [setupPeople]  extra People setup (names of corpus authors…)
  * @property {any} [memory]
  */
@@ -201,7 +202,9 @@ async function createEngine(o) {
       });
     };
   }
-  const transport = createSimTransport({ clock, log: log.child({ scope: 'sim' }), echo: o.echo ?? true, guildId: o.guildId, idSeed: o.idSeed });
+  const transport = createSimTransport({
+    clock, log: log.child({ scope: 'sim' }), echo: o.echo ?? true, guildId: o.guildId, idSeed: o.idSeed, guildEmojis: o.guildEmojis,
+  });
   const personas = await o.personas(people);
   const director = new Director({
     config: { global: o.global, personas: o.personaCfgs }, clock, rng: makeRng(o.seed), log: log.child({ scope: 'director' }), store,

@@ -240,6 +240,32 @@ test('closed metrics: a claim planned below the bot-message cap whose parts carr
   assert.equal(E.aggregateClosed([m]).gatesOriginal.capViolations, true, 'the plan-time check sees nothing');
 });
 
+test('closed metrics (G14 review): the hourly cap violations count replies (claims), not their messages', () => {
+  const run = { mode: 'closed', startTs: T, maxChain: 4, maxBotMsgsWithoutHuman: 100, caps: { personaPerHour: 4, channelPerHour: 30, serverPerHour: 60 } };
+  /** @param {number} replies @param {boolean} withIds */
+  const world = (replies, withIds) => {
+    /** @type {any[]} */
+    const turns = [];
+    /** @type {any[]} */
+    const claims = [];
+    for (let i = 0; i < replies; i++) {
+      const h = T + i * 300_000;
+      turns.push({ id: `h${i}`, ch: 'c', ts: h, a: 'h:lea', sp: 1, rt: null });
+      const ids = [`b${i}-0`, `b${i}-1`];
+      const sent = [h + 20_000, h + 24_000];
+      ids.forEach((id, j) => turns.push({ id, ch: 'c', ts: sent[j], a: 'p:exemple', sp: 1, rt: null }));
+      claims.push({ id: `c${i}`, p: 'exemple', ch: 'c', kind: 'reply', cond: 'cold', L: 1, createdAt: h, sendAt: sent[0], state: 'sent', reason: null, parts: 2, trace: 'none', anchor: null, sent, ...(withIds ? { ids } : {}) });
+    }
+    return E.closedMetrics(run, turns, [], claims);
+  };
+  // 4 replies of 2 messages in an hour: 8 messages, 4 replies — the cap of 4 holds (with or without message ids)
+  assert.equal(world(4, true).violations.personaPerHour, 0);
+  assert.equal(world(4, false).violations.personaPerHour, 0);
+  // a 5th reply in the hour breaks it
+  assert.equal(world(5, true).violations.personaPerHour, 1);
+  assert.equal(world(5, false).violations.personaPerHour, 1);
+});
+
 test('closed metrics (A9.5): bot messages vs the real persona humans of the same conversation, same hours', () => {
   const run = { mode: 'closed', startTs: T, endTs: T + 3 * 3_600_000, hours: 3, maxChain: 4, maxBotMsgsWithoutHuman: 6 };
   const turns = [

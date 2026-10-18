@@ -1,0 +1,26 @@
+{
+  "id": "24",
+  "title": "Un bot à qui on demande un GIF et qui promet « j'en ai un » l'envoie (un de ses GIF habituels)",
+  "spec": "G14 point 3 (persona/composer.js keepGifPromise), test réel du 2026-10-18",
+  "seed": "scn-24",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 30000] }, "latency.late.rate": 0 } },
+    "llm": { "replies": [["tkt j'en ai un de ouf", "tkt j'en ai un de ouf", "tkt j'en ai un de ouf"]] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) envoie ton meilleur gif", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "gte": 2 },
+      "within": "2m"
+    },
+    { "advance": "2m" }
+  ],
+  "assert": [
+    { "path": "tickClaims.ping[0].plan.ask", "eq": "gif" },
+    { "count": { "of": "sent", "where": { "content": { "match": "^https://tenor\\.com/view/" } } }, "eq": 1, "note": "le GIF promis part" },
+    { "path": "sent[0].content", "notMatch": "tenor\\.com", "note": "les mots d'abord" },
+    { "path": "sent[-1].content", "match": "^https://tenor\\.com/view/" }
+  ]
+}

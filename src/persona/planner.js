@@ -107,6 +107,10 @@ function bucketProbs(stats, ctxType) {
  * @property {number|null} [durationMs]  opener: quiet time; late: time since the ping
  * @property {string} [durationText]  the same, already in French ("2 h"); wins over durationMs
  * @property {number} [lateMs]  late claims: delay since the ping (kept in the plan)
+ * @property {'gif'|'emote'|null} [ask]  G14: the burst asks this bot for a GIF / an emote (the Director's askFor; the
+ *   eval never sets it): that form is drawn — a GIF when `canGif` is not false, an emote alone otherwise for 'emote' —
+ *   instead of the rate draw, and the plan keeps `ask`
+ * @property {boolean} [canGif]  G14: the persona's GIF bank can send one (default true)
  */
 
 /**
@@ -129,6 +133,9 @@ function samplePlan(stats, o, rng) {
   const gifRate = forms.gif ?? Math.min(1, (stats?.rates?.gif ?? 0) * (ctxType === 'media' ? 2 : 1));
   const twin = o.twin ?? 'AWAY';
   const durationMs = o.durationMs ?? (ctxType === 'late' ? o.lateMs ?? null : null);
+  // G14: a GIF / emote asked of this bot is that form (the rate draws below still run: their forks do not move)
+  const askGif = o.ask === 'gif' && o.canGif !== false;
+  const askEmote = o.ask === 'emote';
 
   /** @type {Plan} */
   let plan = {
@@ -136,7 +143,7 @@ function samplePlan(stats, o, rng) {
     bucket,
     parts,
     laugh: rng.fork('laugh').u() < laughRate,
-    gifOk: rng.fork('gif').u() < gifRate,
+    gifOk: rng.fork('gif').u() < gifRate || askGif,
     reasonText: reasonText(ctxType, {
       who: o.who ?? o.anchorLabel ?? null, whoIsTwin: o.whoIsTwin, firstName: o.firstName, durationMs, durationText: o.durationText,
     }),
@@ -148,9 +155,10 @@ function samplePlan(stats, o, rng) {
   // A11.1: an emote alone at the person's real rate (own fork: the other draws do not move). Never with a GIF: the
   // draw runs on the replies that are not a GIF, at rate / (1 − gifRate), so its overall rate stays the real one
   const emoteRate = forms.emoteOnly ?? emoteOnlyRate(stats);
-  if (emoteRate !== null) {
+  if (emoteRate !== null || askEmote) {
     const u = rng.fork('emoteOnly').u();
-    /** @type {PlanA11} */ (plan).emoteOnly = !plan.gifOk && u < emoteRate / Math.max(1e-9, 1 - Math.min(gifRate, 0.99));
+    /** @type {PlanA11} */ (plan).emoteOnly = !plan.gifOk
+      && (askEmote || (emoteRate !== null && u < emoteRate / Math.max(1e-9, 1 - Math.min(gifRate, 0.99))));
     // an emote alone is one very short message (typing time, reserved parts)
     if (/** @type {PlanA11} */ (plan).emoteOnly) {
       plan = { ...plan, bucket: 'XS', parts: 1, estChars: stats?.length?.medianCharsByBucket?.XS ?? DEFAULT_EST_CHARS.XS };
@@ -168,6 +176,7 @@ function samplePlan(stats, o, rng) {
     const u = rng.fork('question').u();
     plan.question = !/** @type {PlanA11} */ (plan).emoteOnly && !plan.gifOk && u < forms.question;
   }
+  if (o.ask) plan.ask = o.ask;
   if (o.mode?.plannerAdjust) plan = normalizePlan(o.mode.plannerAdjust({ ...plan }, o.modeCtx ?? {}), plan, stats);
   return plan;
 }

@@ -1,0 +1,29 @@
+{
+  "id": "30",
+  "title": "Le modèle écrit un emote perso sans ses deux-points fermants (une lettre en moins) : il part réparé en vrai emote, jamais mal formé",
+  "spec": "G14 point 5 (post/emoteRepair.js), rejeu paraphrasé du test réel du 2026-10-18",
+  "seed": "scn-30",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "guildEmojis": { "pepe_triste": "424242424242424242" },
+    "stats": {
+      "*": { "latency.addressed": { "q": [3000, 20000] }, "latency.late.rate": 0 },
+      "exemple": { "emoji.rate": 0.5, "emoji.p95PerMsg": 2 }
+    },
+    "llm": { "replies": [["ah ouais c'est triste :pepe_trist"], ["ah ouais c'est triste :pepe_trist"]] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) t'as vu le score de ce soir ?", "mentions": ["bot:exemple"], "as": "ping" }],
+      "until": { "path": "sent.length", "gte": 1 },
+      "within": "2m"
+    },
+    { "advance": "1m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "gte": 1 },
+    { "count": { "of": "sent", "where": { "content": { "match": "(?:^|[^<\\w]):[A-Za-z_]{3,}(?![\\w:])" } } }, "eq": 0, "note": "aucun jeton « :nom » sans fermeture" },
+    { "count": { "of": "sent", "where": { "content": { "match": "pepe_trist(?!e)" } } }, "eq": 0 }
+  ]
+}

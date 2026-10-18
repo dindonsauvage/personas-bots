@@ -9,6 +9,14 @@
  * when pinged" floor → the chain cap c_k = ρ·γ^(k−1) on bot bursts → one independent draw per candidate (competing
  * hazards) → the fastest latency wins; a second speaker only as a rare crossed message (§8.4).
  *
+ * G14 (live test of 2026-10-18): a bot burst that answered something older than the humans' latest message plans
+ * nothing (`human-moved-on`); in an `active` channel an explicitly addressed bot that is around gets the "answer when
+ * pinged" floor even while its twin is HERE, and no late answer is scheduled for it; in a `hot` channel the latency of
+ * a bot in the conversation (addressed or engaged) is capped at HOT_MAX_LATENCY_MS; a GIF / emote request meant for a
+ * bot (the Director's planFor input `ask`) draws that form in fallbackPlan as in persona/planner.js.
+ * G14 review: the Director's cap pacing factor (TickContext `pace`, config caps.paceFrom) scales the hazard before the
+ * "answer when pinged" floor.
+ *
  * The model file (data/models/turntaking.json) is fitted by pipeline step 10 (WP9). Until it exists, `loadModel(null)`
  * returns FALLBACK_MODEL, a hand-set prior documented below; it is replaced as soon as the file is there. The file's
  * per-person recalibration (A9.3, fitted on the last weeks of train) is applied here, to every hazard the Director
@@ -58,6 +66,14 @@ const EXPLICIT_BOT_W = 0.9;
 const ADDRESSED_W = 0.7;
 /** §8.4 crossed message: second speaker only if it would start before the winner's message lands + 3 s. */
 const OVERLAP_SLACK_MS = 3000;
+/**
+ * G14 (live test 2026-10-18: replies planned 2–3 min after the message they answered, sent once the conversation had
+ * moved on): in a hot channel (ChannelState.hot, several messages a minute) a bot that is in the conversation —
+ * addressed, or engaged (its bot posted ≤ engagedMin ago) — answers within this delay: its latency is still drawn from
+ * its own `addressed` / `engaged` quantiles, then capped. A cold bot keeps its cold latency (the staleness rules of
+ * the Director drop its reply if the conversation moved on meanwhile).
+ */
+const HOT_MAX_LATENCY_MS = 45_000;
 
 // ───────────────────────────── model ─────────────────────────────
 
@@ -282,6 +298,8 @@ function drawIndex(probs, u) {
  * @property {string} [anchorLabel]  {X} of the reason text
  * @property {string} [durationText]  {D} of the reason text (late, opener)
  * @property {number} [lateMs]
+ * @property {'gif'|'emote'|null} [ask]  G14: a request for a GIF / an emote meant for this bot (Director.askFor)
+ * @property {boolean} [canGif]  G14: the persona's bank can send a GIF (default true)
  */
 
 /**
@@ -312,6 +330,8 @@ function fallbackPlan(stats, o, rng) {
     estChars: stats?.length?.medianCharsByBucket?.[bucket] ?? [8, 28, 70, 160, 320][BUCKETS.indexOf(bucket)],
   };
   if (o.lateMs !== undefined) plan.lateMs = o.lateMs;
+  // G14: asked for a GIF (and the bank can send one): the GIF form, whatever the rate draw
+  if (o.ask) plan = { ...plan, ask: o.ask, ...(o.ask === 'gif' && o.canGif !== false ? { gifOk: true } : {}) };
   if (o.mode?.plannerAdjust) plan = o.mode.plannerAdjust(plan, { ...o, stats });
   return plan;
 }
@@ -341,6 +361,13 @@ function fallbackPlan(stats, o, rng) {
  * @property {number} botShare  share of bot messages among the speech turns of the last botShare.windowMin
  * @property {boolean} humansPresent  a human posted here within botShare.windowMin
  * @property {boolean} pingPong  the last turns alternate between exactly two persona bots
+ * @property {boolean} [hot]  G14: several messages a minute here (Director.channelState): a bot in the conversation
+ *   answers within HOT_MAX_LATENCY_MS
+ * @property {boolean} [active]  G14: a conversation is going on here (Director.channelState): an explicitly addressed
+ *   bot that is around answers now or not at all — no late answer hours later — and its twin being HERE does not lift
+ *   the "people answer when pinged" floor
+ * @property {boolean} [staleBotBurst]  G14: the bot burst answered a message older than the latest human message of the
+ *   channel: no bot answers it (the human's latest message wins, a bot↔bot chain must not bring back what they left)
  */
 
 /**
@@ -384,6 +411,8 @@ function fallbackPlan(stats, o, rng) {
  * @property {ActivityView} activity
  * @property {(personaId: PersonaId) => Mode} mode
  * @property {(req: PlanRequest) => Plan} [plan]  default: fallbackPlan
+ * @property {(personaId: PersonaId) => number} [pace]  G14 review: the cap pacing factor (0..1] of a persona here
+ *   (Director.capPace, config caps.paceFrom); it scales the hazard before the "answer when pinged" floor (default 1)
  * @property {Scene} [scene]
  * @property {Addressing} [addressing]
  * @property {LexiconsInput} [lexicons]
@@ -431,6 +460,14 @@ function fallbackPlan(stats, o, rng) {
 
 /** @param {number} v */
 const r4 = (v) => Math.round(v * 1e4) / 1e4;
+
+/**
+ * G14: a latency capped at HOT_MAX_LATENCY_MS in a hot channel for a bot in the conversation (addressed or engaged).
+ * @param {number} L @param {ClaimCond} cond @param {boolean} hot
+ */
+function hotCapped(L, cond, hot) {
+  return hot && cond !== 'cold' ? Math.min(L, HOT_MAX_LATENCY_MS) : L;
+}
 
 /** @param {Burst} burst @returns {Turn|null} */
 function lastSpeechTurn(burst) {
@@ -490,11 +527,15 @@ function decide(t) {
   /** @param {string} reason @returns {Decision} */
   const stopScene = (reason) => ({ ...stop(reason), trace: { ...trace, reason }, scene, addressing: A });
 
+  if (channel.hot) trace.hot = true;
+  if (channel.active) trace.active = true;
   const bc = cfg.botChain;
   if (botBurst) {
     if (channel.k >= bc.maxChain || channel.botMsgsSinceHuman >= bc.maxBotMsgsWithoutHuman) return stopScene('chain-cap');
     const idle = channel.lastHumanTs === null || now - channel.lastHumanTs > bc.humanIdleStopMin * MIN_MS;
     if (idle && !channel.initiativeActive) return stopScene('human-idle');
+    // G14: a bot message that answered something older than the humans' latest message is not answered by another bot
+    if (channel.staleBotBurst) return stopScene('human-moved-on');
   }
 
   /** @type {Record<string, CandTrace>} */
@@ -534,12 +575,19 @@ function decide(t) {
     if (botBurst && channel.pingPong) h *= bc.pingPongFactor;
     const modeCtx = { channelId: burst.channelId, now, scene, addressing: A, twin, botBurst, k: channel.k };
     h *= hazardMult(mode.adjustHazard?.(p.id, h, x, modeCtx)) * p.scales.speak * cfg.chattiness * (t.budgetLevel === 1 ? 0.5 : 1);
-    if (w >= EXPLICIT_BOT_W && twin !== 'HERE' && (t.presence.engaged(p.id) || t.presence.status(p.id) === 'online')) {
+    // G14 review (live: the hourly caps were burnt in 13 minutes, then total silence): near its caps a bot paces itself
+    // (config caps.paceFrom; 1 by default: no pacing); the floor below still answers a ping
+    const pace = t.pace ? Math.min(1, Math.max(0, t.pace(p.id))) : 1;
+    h *= pace;
+    // "people answer when pinged" (§8.4); G14 (live: the user's own bot, pinged by him in a lively channel, drew 0.35
+    // and scheduled a late answer in 3 h): in an active channel the floor also holds while the twin is HERE — the bot
+    // itself was pinged (mention, reply, bot alias), by someone who is talking right there
+    if (w >= EXPLICIT_BOT_W && (twin !== 'HERE' ? (t.presence.engaged(p.id) || t.presence.status(p.id) === 'online') : channel.active === true)) {
       h = Math.max(h, p.stats?.answerWhenAddressedEngaged ?? 0);
     }
     h = Math.min(Math.max(h, 0), H_MAX);
     scored.push({ p, h, x, w, twin, mode });
-    cands[p.id] = { gate: null, x: Array.from(x, r4), h0: r4(h0), twin, h: r4(h) };
+    cands[p.id] = { gate: null, x: Array.from(x, r4), h0: r4(h0), twin, h: r4(h), ...(pace < 1 ? { pace: r4(pace) } : {}) };
   }
 
   if (botBurst && scored.length) {
@@ -570,6 +618,13 @@ function decide(t) {
   if (cfg.lateAnswer.enabled && !botBurst) {
     const late = [...scored.filter((c) => !fired.includes(c) && c.w >= EXPLICIT_BOT_W).map((c) => c.p), ...busyAddressed];
     for (const p of late) {
+      // G14: no late answer (hours later) while a conversation goes on here and the bot is around — it answered now
+      // (the floor above, or its live claim re-anchored on the ping, §9.3 rule 2) or it lets it go; the late path stays
+      // for a bot pinged in a quiet channel, or that is not around
+      if (channel.active && (t.presence.engaged(p.id) || t.presence.status(p.id) === 'online' || t.presence.twinState(p.id) === 'HERE')) {
+        /** @type {CandTrace} */ (cands[p.id]).lateSkip = true;
+        continue;
+      }
       const r = t.rng.fork('late', lastId, p.id);
       if (!(r.u() < (p.stats?.latency?.late?.rate ?? 0))) continue;
       const { dueAt, delayMs } = timing.lateAnswerDue(p.stats, now, r, { maxAgeH: cfg.lateAnswer.maxAgeH });
@@ -585,9 +640,9 @@ function decide(t) {
 
   const timed = fired.map((c) => {
     const cond = /** @type {ClaimCond} */ (c.w >= ADDRESSED_W ? 'addressed' : t.presence.engaged(c.p.id) ? 'engaged' : 'cold');
-    const L = Math.round(timing.latency(c.p.stats, cond, t.rng.fork('latency', lastId, c.p.id), {
+    const L = hotCapped(Math.round(timing.latency(c.p.stats, cond, t.rng.fork('latency', lastId, c.p.id), {
       scale: c.p.scales.latency, timingMult: timingMult(c.mode), timing: t.timing, horizonSec: cfg.horizonSec,
-    }));
+    })), cond, channel.hot === true);
     const ct = /** @type {CandTrace} */ (cands[c.p.id]);
     ct.cond = cond;
     ct.L = L;
@@ -644,9 +699,11 @@ module.exports = {
   fallbackPlan,
   isBotBurst,
   lastSpeechTurn,
+  hotCapped,
   FALLBACK_MODEL,
   REASONS,
   H_MAX,
   EXPLICIT_BOT_W,
   ADDRESSED_W,
+  HOT_MAX_LATENCY_MS,
 };

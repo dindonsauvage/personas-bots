@@ -58,6 +58,30 @@ const DEFAULT_PRIORITY = 2;
 const MAX_RETRY_AFTER_MS = 30_000;
 const SERVER_RETRIES = 2;
 const BACKOFF_BASE_MS = 1000;
+/** G14: how long an embedding is answered from memory (the same window read by bots answering one burst). */
+const EMBED_MEMO_MS = 10 * 60_000;
+/** G14: embeddings remembered at most. */
+const EMBED_MEMO_MAX = 256;
+
+/**
+ * A promise that also rejects (`aborted`) when the signal fires; the promise itself goes on.
+ * @template T @param {Promise<T>} p @param {AbortSignal|undefined} signal @returns {Promise<T>}
+ */
+function raceSignal(p, signal) {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(new LlmError('aborted', 'appel annulé'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new LlmError('aborted', 'appel annulé'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then((v) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(v);
+    }, (e) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(e);
+    });
+  });
+}
 
 /** @param {number|undefined} p @param {string} purpose */
 function priorityOf(p, purpose) {
@@ -141,6 +165,10 @@ class LlmClient {
     this._tierWarned = new Set();
     /** @type {Set<string>} */
     this._unpricedWarned = new Set();
+    /** G14: embeddings answered within EMBED_MEMO_MS (no record/replay cache only), by request key @type {Map<string, { vectors: number[][], ts: number, model: string }>} */
+    this._embedMemo = new Map();
+    /** G14: embedding calls in flight, by request key @type {Map<string, Promise<number[][]>>} */
+    this._embedInflight = new Map();
   }
 
   // ───────────────────────────── public API (§4) ─────────────────────────────
@@ -177,9 +205,56 @@ class LlmClient {
     if (texts.length === 0) return [];
     const inputs = [...texts];
     const route = o.route ?? 'embed';
-    const r = await this._execute('embed', { ...o, route, purpose: o.purpose ?? 'embed' }, { inputs },
-      (p, model, ctl) => p.embed({ model, inputs, ...ctl }));
-    return r.resp.vectors.map((v) => Float32Array.from(v));
+    const run = (/** @type {AbortSignal|undefined} */ signal) => this._execute('embed', { ...o, signal, route, purpose: o.purpose ?? 'embed' }, { inputs },
+      (p, model, ctl) => p.embed({ model, inputs, ...ctl }))
+      .then((r) => r.resp.vectors);
+    // G14 (live test 2026-10-18: 5 of the 37 query embeddings were the same text as one a few seconds before — bots
+    // answering one burst read the same window): without the record/replay cache (live: llm.cache "off"), the same
+    // request within EMBED_MEMO_MS is answered from memory, and one in flight is shared (no second call)
+    if (this._cache !== null) return (await run(o.signal)).map((v) => Float32Array.from(v));
+    const key = requestKey('embed', this.modelFor(route, o.model ?? null), { inputs });
+    const now = this._clock.now();
+    const hit = this._embedMemo.get(key);
+    if (hit && now - hit.ts <= EMBED_MEMO_MS) {
+      // a usage row like a cache hit (no call, no cost): the live usage log shows what the memory saved
+      this._record({
+        ts: now, kind: 'embed', purpose: o.purpose ?? 'embed', route, provider: this._route(route).provider, model: hit.model,
+        priority: priorityOf(o.priority, o.purpose ?? 'embed'), inTok: 0, outTok: 0, cachedTok: 0, usd: 0, ms: 0, status: 'cache',
+        cacheHit: true, fallback: false, attempts: 0, promptHash: key.slice(0, 16),
+      });
+      return hit.vectors.map((v) => Float32Array.from(v));
+    }
+    const waiting = this._embedInflight.get(key);
+    if (waiting) {
+      try {
+        return (await raceSignal(waiting, o.signal)).map((v) => Float32Array.from(v));
+      } catch (e) {
+        // the shared call failed (its own priority, a transient error): this caller makes its own, as before G14
+        if (asLlmError(e).kind === 'aborted' && o.signal?.aborted) throw e;
+        return (await run(o.signal)).map((v) => Float32Array.from(v));
+      }
+    }
+    const model = this.modelFor(route, o.model ?? null);
+    // the shared call carries no claim's signal: one caller cancelled must not fail the others (each races its own)
+    const shared = run(undefined).then((vectors) => {
+      this._memoSet(key, { vectors, ts: this._clock.now(), model });
+      return vectors;
+    }).finally(() => this._embedInflight.delete(key));
+    this._embedInflight.set(key, shared);
+    return (await raceSignal(shared, o.signal)).map((v) => Float32Array.from(v));
+  }
+
+  /**
+   * G14: remembers an embedding (EMBED_MEMO_MAX entries, the oldest out first; expired ones go too).
+   * @param {string} key @param {{ vectors: number[][], ts: number, model: string }} v
+   */
+  _memoSet(key, v) {
+    this._embedMemo.delete(key);
+    this._embedMemo.set(key, v);
+    for (const [k, e] of this._embedMemo) {
+      if (this._embedMemo.size <= EMBED_MEMO_MAX && v.ts - e.ts <= EMBED_MEMO_MS) break;
+      this._embedMemo.delete(k);
+    }
   }
 
   /**

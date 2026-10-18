@@ -40,7 +40,8 @@ const { checkLocal, checkModeration } = require('../safety/safety');
 const { LEXICONS } = require('../core/lexicons');
 const { isRenderable } = require('../core/render');
 const { nullLogger } = require('../obs/log');
-const { buildMessages, peopleInWindow, windowFoldedOf, reasonText } = require('./promptBuilder');
+const { buildMessages, peopleInWindow, windowFoldedOf, reasonText, gifFavourites } = require('./promptBuilder');
+const { promisesGif } = require('./gifPromise');
 const { keyText } = require('./retrieval');
 const { formOfPlan, countWords } = require('../post/text');
 const { lengthLimit, BUCKET_UPPER } = require('../post/shape');
@@ -303,6 +304,8 @@ function recentlyWritten(atQuota, ownOutputs) {
  *   cut out (noCommitCut; its post meta is the last of `post`, `forcedCut: true`)
  * @property {boolean} [fallbackFirst]  G8 repair 2: the sent reply is the first answer, judged again by the last call's
  *   rules once the regeneration left no survivor (its post meta is the last of `post`, `fallback: true`)
+ * @property {boolean} [gifPromise]  G14: the reply promised a GIF and one of the person's favourites was added after it
+ *   (keepGifPromise; the Director allows that one extra message)
  * @property {{ session: number, lower: number, model: boolean }} [casing]  G8 B: the session casing's history (counts)
  * @property {{ laugh: boolean|null, emoji: boolean|null, emoteOnly?: boolean|null, question?: boolean|null, parts?: number, bucket?: import('../types').Bucket, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
  *   draws the post pipeline enforced (after the balance) and which of them the balance changed
@@ -611,7 +614,11 @@ async function compose(claim, deps) {
     return { ...r, meta };
   };
   try {
-    return done(await composeInner(claim, normalizeDeps(deps), meta));
+    const nd = normalizeDeps(deps);
+    /** @type {{ post: PostContext|null }} */
+    const hold = { post: null };
+    const r = await composeInner(claim, nd, meta, hold);
+    return done(r.kind === 'speak' && hold.post ? await keepGifPromise(claim, nd, r, hold.post, meta) : r);
   } catch (e) {
     if (e instanceof LlmError) return done({ kind: 'silence', reason: e.kind === 'aborted' ? 'aborted' : `llm:${e.kind}` });
     log.warn('composition en échec', { persona: claim.personaId, claim: claim.id, error: e instanceof Error ? e.name : 'erreur' });
@@ -620,12 +627,55 @@ async function compose(claim, deps) {
 }
 
 /**
+ * G14 (live test 2026-10-18: asked for GIFs, a bot wrote that it had a great one and never sent it): a reply that
+ * promises a GIF (persona/gifPromise.js; a claim answering a request for one, plan.ask 'gif', or a reply naming the GIF)
+ * and holds none gets one of the person's favourite GIFs (promptBuilder.js gifFavourites, from a draw of the claim's
+ * rng) as one more message after its own, run through the whole post pipeline like a GIF candidate (the floor, the
+ * moderation, the GIF repeat rules: a refused favourite gives way to the next). Nothing found, or the moderation
+ * unavailable: the reply goes as it is. No LLM call. `meta.gifPromise` tells the Director the extra message is allowed.
  * @param {Claim} claim
  * @param {Deps} deps
+ * @param {Extract<ComposeResult, { kind: 'speak' }>} r
+ * @param {PostContext} post  the claim's post context (composeInner)
  * @param {ComposeMeta} meta
  * @returns {Promise<ComposeResult>}
  */
-async function composeInner(claim, deps, meta) {
+async function keepGifPromise(claim, deps, r, post, meta) {
+  try {
+    const bank = deps.persona.gifs;
+    const alive = (bank?.gifs ?? []).filter((g) => g.alive);
+    if (!bank || !alive.length) return r;
+    const urls = new Set(alive.map((g) => g.url));
+    if (r.parts.some((p) => urls.has(p.text.trim()))) return r;
+    if (!promisesGif(r.parts.map((p) => p.text).join('\n'), claim.plan.ask === 'gif')) return r;
+    const favourites = gifFavourites(bank);
+    if (!favourites.length) return r;
+    const start = Math.floor(deps.rng.fork('gif-promise', claim.id).u() * favourites.length);
+    /** @type {PlanForm} */
+    const plan = { ...post.plan, gifOk: true, emoteOnly: false, bucket: 'XS', parts: 1, laugh: false, emoji: false };
+    delete plan.question;
+    for (let i = 0; i < favourites.length; i++) {
+      const d = favourites[(start + i) % favourites.length];
+      const g = await postProcess([`[gif: ${d}]`], { ...post, isRegen: true, plan, lengthBucket: 'XS' });
+      if (g.kind === 'silence' && g.reason === 'moderation-unavailable') return r;
+      if (g.kind !== 'speak' || !g.parts.length) continue;
+      meta.gifPromise = true;
+      return { ...r, parts: [...r.parts, ...g.parts] };
+    }
+    return r;
+  } catch {
+    return r;
+  }
+}
+
+/**
+ * @param {Claim} claim
+ * @param {Deps} deps
+ * @param {ComposeMeta} meta
+ * @param {{ post: PostContext|null }} [hold]  G14: receives the claim's post context (keepGifPromise)
+ * @returns {Promise<ComposeResult>}
+ */
+async function composeInner(claim, deps, meta, hold = { post: null }) {
   const { persona, people, config, llm, transcript } = deps;
   const mode = deps.mode ?? null;
   const modeCtx = deps.modeCtx ?? {};
@@ -820,6 +870,7 @@ async function composeInner(claim, deps, meta) {
   // G8 review: the messages the claim reserved (plan.parts + 1 of the claim's plan): a plan the multi-message balance
   // raised by one keeps within them (the Director drops what exceeds its reservation)
   const post = { ...postContext(claim, deps, ctx, shots), plan: basePlan, maxParts: Math.min(4, claim.plan.parts + 1) };
+  hold.post = post;
   // G8 (item 2 of the G8 order, DEV A/B): the first call keeps the "évite : …" hint — without it, 17 first-call formula
   // rejects in 70 DEV cases against 8 with it on the same cases (and 12, 11 on two other seeds)
   const first = prompt(quotaCue);

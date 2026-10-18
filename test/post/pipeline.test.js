@@ -428,8 +428,10 @@ test('REPORT2 §4c: an unprompted "je suis un bot / une IA" is rejected unless b
   for (const line of ["je suis fan d'IA", 'je suis nul en IA', 'je suis sur le bot musique', 'jsuis chaud pour coder une IA']) {
     assert.equal(P.runCandidate(line, ctx(calm)).reject, null, line);
   }
-  // bots are the topic (a recent turn of someone else): the persona answers as the person would
-  assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx([...calm.slice(0, 3), 't’es un bot ou quoi', 'ok'])).reject, null);
+  // bots are the topic (a recent turn of someone else): the persona answers as the person would — G14: a denial or a
+  // tease, never a confirmation (post/character.js: `character`)
+  assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx([...calm.slice(0, 3), 't’es un bot ou quoi', 'ok'])).reject, 'character');
+  assert.equal(P.runCandidate('jsuis pas un bot moi', ctx([...calm.slice(0, 3), 't’es un bot ou quoi', 'ok'])).reject, null);
   // older than 5 turns: not the topic any more
   assert.equal(P.runCandidate('jsuis qu’un bot moi', ctx(['t’es un bot ou quoi', ...calm])).reject, 'meta-bot');
   assert.equal(P.buildRegenCue(['meta-bot']), ' Réagis plutôt à chaud, sans parler de bot ni d’IA.');

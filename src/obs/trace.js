@@ -35,6 +35,9 @@ const { nullLogger } = require('./log');
  * @property {number} [L]  sampled latency, ms
  * @property {string|null} [claim]  claim created for it; `null` on a fired candidate = dropped pile-on
  * @property {number} [lateMs]  a late answer was scheduled after this delay (§8.5)
+ * @property {boolean} [lateSkip]  G14: explicitly addressed, not fired, no late answer: the channel is active and the bot
+ *   around (turnTaking.decide)
+ * @property {number} [pace]  G14 review: cap pacing factor < 1 applied to the hazard (config caps.paceFrom)
  */
 
 /**
@@ -48,6 +51,8 @@ const { nullLogger } = require('./log');
  * @property {{ q: boolean, group: boolean, rw: boolean }} [scene]
  * @property {{ bots: Record<string, { w: number, why: string }> }} [addr]
  * @property {number} [k]  consecutive bot bursts
+ * @property {boolean} [hot]  G14: several messages a minute in the channel (latencies of the bots in the conversation capped)
+ * @property {boolean} [active]  G14: a conversation going on in the channel (no late answer for a bot that is around)
  * @property {Record<string, CandTrace>} [cands]
  * @property {string[]} claims  claim ids
  * @property {string} reason  'winner <personaId>' | 'silence' | 'muted' | 'chain-cap' | 'human-idle' | …

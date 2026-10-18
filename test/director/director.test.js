@@ -93,8 +93,8 @@ test('a multi-part claim: typing before each part, nonces, one bot tick after th
   const stored = w.store.claims.get(claimId);
   assert.deepEqual(stored?.sentIds, w.sent.map((s) => s.id));
   assert.equal(w.store.outputs.recent('exemple').length, 2);
-  // only one cap unit per sent part is kept
-  assert.equal(w.store.counters.count('persona:exemple', 3_600_000, w.clock.now()), 2);
+  // G14: the hourly caps count replies — the two parts are one reply, one unit
+  assert.equal(w.store.counters.count('persona:exemple', 3_600_000, w.clock.now()), 1);
 });
 
 test('edits: an embed-only update changes nothing, a significant edit of the anchor cancels the claim', async () => {
@@ -295,9 +295,9 @@ test('S2: a new turn addressing the persona between two parts drops the rest and
   assert.equal(ticks[1].data.cands.autre.gate, 'decided');
   assert.equal(ticks[1].data.cands.tiers.gate, 'decided');
   assert.equal(w.director.transcripts.get(CH).undecided().length, 0);
-  // only one cap unit kept for the dropped part
+  // G14: one cap unit per reply that posted (the caps count replies, not their messages)
   const kept = w.store.counters.count('persona:exemple', 3_600_000, w.clock.now());
-  assert.equal(kept, w.sent.filter((s) => s.personaId === 'exemple').length);
+  assert.equal(kept, w.claims().filter((c) => c.personaId === 'exemple' && c.sentIds.length > 0).length);
 });
 
 test('an injected planner (persona/planner.js samplePlan) gets the anchor label, twin state and scales', async () => {

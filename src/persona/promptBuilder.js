@@ -20,6 +20,10 @@ const { foldText } = require('../core/normalize');
 const { countWords, bucketOf, formOfLines, formOfPlan, emojiTokens } = require('../post/text');
 const { selectBible, RECENT_TURNS, TOPIC_TURNS } = require('./bible');
 const { EMOJI_MIN_P } = require('../post/idiolect');
+const { talksAboutBots } = require('../post/character');
+
+/** G14: the others' last turns the CADRE's bot line looks at (the post pipeline's meta-bot / character window). */
+const BOT_TALK_TURNS = 5;
 
 /** @typedef {import('../types').Plan} Plan */
 /** @typedef {import('../types').Bucket} Bucket */
@@ -312,6 +316,27 @@ function pronounForms(pronoun) {
  */
 
 /**
+ * G14: the CADRE's line while people talk about bots (AMENDMENTS A11.2: react as the person would, never confirm, never
+ * explain; post/character.js rejects what still falls out of character).
+ * @param {string} n  the persona's first name
+ */
+const BOT_TALK_LINE = (n) => `On parle de bots en ce moment : tu réagis comme ${n} le ferait (tu chambres, tu ignores ou tu joues le jeu), sans jamais confirmer que t'es un bot, sans t'excuser de tes limites et sans expliquer comment tu marches.`;
+
+/**
+ * G14: whether the others' last BOT_TALK_TURNS turns of the window talk about bots / AI as such (post/character.js
+ * talksAboutBots: bots in the plural, someone's bot, a Discord bot, an AI — not the gaming insult « t'es un bot » alone).
+ * The persona's own turns are left out (its own line must not keep the topic alive).
+ * @param {readonly Turn[]} turns  chronological
+ * @param {string} selfPersonaId
+ */
+function botTalkIn(turns, selfPersonaId) {
+  return turns
+    .filter((t) => !t.deleted && !t.isCommand && !(t.author.kind === 'persona' && t.author.personaId === selfPersonaId))
+    .slice(-BOT_TALK_TURNS)
+    .some((t) => talksAboutBots(t.text ?? ''));
+}
+
+/**
  * {{botLabel}} of the CADRE: the bot account's name (first persona botAlias), else "Prénom (bot)".
  * @param {PersonaView} persona
  */
@@ -329,6 +354,7 @@ function botLabelOf(persona) {
  * @property {MemoryBlock|null} memory
  * @property {People} people
  * @property {string|null} modeSection
+ * @property {boolean} [botTalk]  G14: the others' last turns talk about bots / AI (botTalkIn): the CADRE's bot line
  */
 
 /**
@@ -353,6 +379,9 @@ function systemSections(p) {
     // model plays what the prompt names — a « c'est quoi » example primed that opener for every persona, and it was one
     // bot's pet phrase in the G9 diags)
     `Tu n'es pas un assistant : tu n'aides pas, tu ne résumes pas, tu ne fais pas la morale, pas de questions polies d'animateur pour relancer. Une vraie question de pote, oui (une précision, une question incrédule ou taquine). Tu réponds comme ${n}, ou tu te tais.`,
+    // G14 (live test 2026-10-18: told that "the bots don't follow", a persona apologized for the bots' technical and moral
+    // limits): only while the others talk about bots / AI (botTalkIn), so that every other prompt stays as it was
+    ...(p.botTalk ? [BOT_TALK_LINE(n)] : []),
   ].join('\n');
 
   const B = b.noyau ? `# QUI TU ES\n${b.noyau}` : null;
@@ -670,6 +699,7 @@ function buildMessages(input) {
     memory: input.memory ?? null,
     people,
     modeSection: input.mode?.promptSection?.(modeCtx) ?? null,
+    botTalk: botTalkIn(liveTurns, persona.id),
   }).filter((s) => s.text !== null);
   const systemText = () => sections.map((s) => s.text).join('\n\n');
 
@@ -753,6 +783,9 @@ module.exports = {
   windowFoldedOf,
   recentFoldedOf,
   systemSections,
+  botTalkIn,
+  BOT_TALK_LINE,
+  BOT_TALK_TURNS,
   monthYear,
   relativeAge,
   BUCKET_TEXT,

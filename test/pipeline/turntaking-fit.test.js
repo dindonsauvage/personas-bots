@@ -120,9 +120,11 @@ async function settleParity(config, hardCap) {
     [dir.U.lea]: { q80IntraGapMs: 9000, pBurst2: 0.1 },
     [dir.U.camille]: { q80IntraGapMs: 20_000, pBurst2: 0.2 },
   };
+  // G14: nor the "answer when pinged" floor, which now also holds while the twin is HERE in an active channel
   const w = dir.makeWorld({
     config,
     model: dir.makeModel({}, -50),
+    allStats: (s) => { s.answerWhenAddressedEngaged = 0; },
     globalStats: { version: 1, settleByUserId, convGapMinByChannel: {}, serverMeans: {}, inlineEmojiMap: {} },
   });
   const rng = makeRng('settle-parity');

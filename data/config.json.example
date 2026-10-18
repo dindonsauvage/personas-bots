@@ -206,7 +206,8 @@
     "caps": {
       "personaPerHour": 20,
       "channelPerHour": 45,
-      "serverPerHour": 90
+      "serverPerHour": 90,
+      "paceFrom": 1
     },
     "twin": {
       "hereMin": 20,
@@ -214,7 +215,8 @@
       "here": 0.03,
       "elsewhere": 0.4,
       "realWorldAway": 0.05,
-      "explicitBotAddressHere": 0.8
+      "explicitBotAddressHere": 0.8,
+      "cancelOnTwinAnswer": true
     },
     "attention": {
       "otherChannelMin": 5,

@@ -11,7 +11,8 @@
  *                "model": { "weights": {feature: w}, "b": n } | null (fallback prior) | absent (addr-only model),
  *                "composer": { "kind": "stub", "parts": [...], "delayMs": n, "llm": bool, "mention": "next" } | { "kind": "real" },
  *                "llm": { "script": [StubReply…], "replies": [[…], …], "moderationRules": [{ "pattern", "flags", "category", "score" }],
- *                         "spentToday": n } },
+ *                         "spentToday": n },
+ *                "guildEmojis": { "<name>": "<id>" } (the guild's custom emotes; default none) },
  *     "steps": [ step… ], "assert": [ assertion… ] }
  * Steps: say, advance, until, repeat, delete, edit, embedUpdate, react, typing, capture, check, restart, property.
  * Assertions: { "path": "tick.m1.cands.exemple.h", "lte": 0.03 } (ops eq ne gt gte lt lte in includes excludes match
@@ -279,6 +280,7 @@ async function makeWorld(scn, o = {}) {
     global, personaCfgs, peopleFile: F.makePeopleFile(), start, seed: scn.seed ?? scn.id, llm: 'stub', stub: stubOptions(w.llm),
     spentToday: w.llm?.spentToday ?? 0, compose, samplePlan: /** @type {any} */ (samplePlan), model, globalStats: null,
     store: o.store, log, echo: true, guildId: F.GUILD, idSeed: (o.idBase ?? 0) * 100_000,
+    guildEmojis: new Map(Object.entries(w.guildEmojis ?? {}).map(([name, id]) => [name, { id: String(id), animated: false }])),
     personas: async (people) => {
       /** @type {any[]} */
       const out = [];

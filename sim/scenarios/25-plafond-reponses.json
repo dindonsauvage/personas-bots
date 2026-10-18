@@ -1,0 +1,30 @@
+{
+  "id": "25",
+  "title": "Les plafonds horaires comptent les réponses : deux réponses de deux messages remplissent un plafond de 2",
+  "spec": "G14 point 5 (§8.6, claims.js)",
+  "seed": "scn-25",
+  "world": {
+    "personas": ["exemple"],
+    "config": { "turnTaking": { "caps": { "personaPerHour": 2, "channelPerHour": 30, "serverPerHour": 60 } } },
+    "composer": { "kind": "stub", "parts": ["première partie", "et la deuxième"] }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) question une ?", "mentions": ["bot:exemple"], "as": "p1" }],
+      "until": { "path": "sent.length", "gte": 2 }
+    },
+    { "advance": "2m" },
+    {
+      "repeat": [{ "say": "alex", "text": "@Camille (bot) question deux ?", "mentions": ["bot:exemple"], "as": "p2" }],
+      "until": { "path": "sent.length", "gte": 4 }
+    },
+    { "advance": "2m" },
+    { "say": "alex", "text": "@Camille (bot) et une troisième ?", "mentions": ["bot:exemple"], "as": "p3" },
+    { "advance": "2m" }
+  ],
+  "assert": [
+    { "path": "sent.length", "eq": 4, "note": "quatre messages" },
+    { "path": "counters.persona:exemple", "eq": 2, "note": "deux réponses" },
+    { "path": "tick.p3.cands.exemple.gate", "eq": "caps" }
+  ]
+}

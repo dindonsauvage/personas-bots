@@ -13,9 +13,11 @@ const { runScenarioFile, scenarioFiles, formatResult } = require('../../sim/scen
 
 const files = scenarioFiles(path.join(__dirname, '..', '..', 'sim', 'scenarios', '*.json'));
 
-test('the 18 CI scenarios of §22.1 are committed, numbered 01–18, with unique ids', () => {
+// G14: the 18 of §22.1 (01–18), then the later ones (19–26: conversation dynamics of the 2026-10-18 live test)
+test('the 18 CI scenarios of §22.1 are committed, numbered 01–18, then the later ones, consecutive with unique ids', () => {
   const ids = files.map((f) => JSON.parse(fs.readFileSync(f, 'utf8')).id);
-  assert.deepEqual(ids, Array.from({ length: 18 }, (_, i) => String(i + 1).padStart(2, '0')));
+  assert.ok(ids.length >= 18);
+  assert.deepEqual(ids, Array.from({ length: ids.length }, (_, i) => String(i + 1).padStart(2, '0')));
 });
 
 for (const file of files) {

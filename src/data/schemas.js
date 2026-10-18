@@ -625,6 +625,12 @@ const GlobalConfigSchema = z.strictObject({
       personaPerHour: NonNegInt.default(12),
       channelPerHour: NonNegInt.default(30),
       serverPerHour: NonNegInt.default(60),
+      /**
+       * G14 review: share of an hourly cap (the fullest of persona, channel, server) from which the bots pace
+       * themselves — their hazard falls linearly to 0 at the cap, the "answer when pinged" floor kept — so that a hot
+       * hour does not burn its replies in a quarter of an hour and then fall silent. 1 = no pacing (the default).
+       */
+      paceFrom: Prob.default(1),
     }),
     twin: section({
       hereMin: PosInt.default(20),
@@ -635,6 +641,11 @@ const GlobalConfigSchema = z.strictObject({
       explicitBotAddressHere: Prob.default(0.8),
       /** false: the prompt does not tell the bot that its real person is here and reading (§10.3 twin line) */
       announceHere: z.boolean().default(true),
+      /**
+       * G14: §9.3 rule 3 — the twin's message cancels his bot's pending claims (and late answers) unless the bot itself
+       * was explicitly addressed. false keeps them: a test server where the human talking IS the twin.
+       */
+      cancelOnTwinAnswer: z.boolean().default(true),
     }),
     // A9.1: factor 1 (the data contradicts the ×0.3: P posts more, not less, after posting in another channel)
     attention: section({ otherChannelMin: PosInt.default(5), factor: Prob.default(1) }),

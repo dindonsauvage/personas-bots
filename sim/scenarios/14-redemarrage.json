@@ -1,6 +1,6 @@
 {
   "id": "14",
-  "title": "Redémarrage en pleine claim : la claim est abandonnée (une partie envoyée garde son unité)",
+  "title": "Redémarrage en pleine claim : la claim est abandonnée (la réponse entamée garde son unité)",
   "spec": "§22.1 #14, C16, §8.6",
   "seed": "scn-14",
   "world": { "composer": { "kind": "stub", "parts": ["première partie", "et la deuxième partie un peu plus longue"] } },
@@ -12,13 +12,13 @@
     { "capture": { "c": "activeClaim.exemple.id" } },
     { "check": [
       { "path": "activeClaim.exemple.parts.length", "eq": 2 },
-      { "path": "counters.persona:exemple", "eq": 2, "note": "deux parties réservées" }
+      { "path": "counters.persona:exemple", "eq": 1, "note": "G14 : les plafonds comptent les réponses, une unité pour la réponse de deux parties" }
     ] },
     { "restart": { "afterMs": "30s" } },
     { "check": [
       { "path": "claim.c.state", "eq": "cancelled" },
       { "path": "claim.c.reason", "eq": "restart" },
-      { "path": "counters.persona:exemple", "eq": 1, "note": "la partie envoyée garde son unité" }
+      { "path": "counters.persona:exemple", "eq": 1, "note": "la réponse entamée garde son unité" }
     ] },
     { "advance": "5m" }
   ],

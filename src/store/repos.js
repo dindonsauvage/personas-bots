@@ -1033,8 +1033,9 @@ class Store {
 
   /**
    * Boot rule C16 with its caps bookkeeping, in one transaction: cancels every unsent claim and gives back the units
-   * its parts did not use. Sent parts keep their unit (one per `sentIds` entry): a claim interrupted mid-burst must
-   * not reopen room for messages that were really posted. Returns the cancelled claims.
+   * its parts did not use. Sent parts keep their unit (one per `sentIds` entry, at most what the claim reserved — G14:
+   * one unit per claim, so a reply that posted keeps its one unit): a claim interrupted mid-burst must not reopen room
+   * for messages that were really posted. Returns the cancelled claims.
    * @param {string} [reason]
    * @returns {StoredClaim[]}
    */

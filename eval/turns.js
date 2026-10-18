@@ -1051,8 +1051,8 @@ function depthIndex(ticks, claims) {
  * - `violations`: what the engine must never do: plan a claim on a bot burst at k ≥ maxChain or after
  *   maxBotMsgsWithoutHuman bot messages (§8.4, checked at plan time like the Director: `chain`, `botMsgs`), post more
  *   than maxBotMsgsWithoutHuman bot messages without a human turn whatever planned them (C6 hard cap, outcome level:
- *   `botMsgsSent`, e.g. a claim planned below the cap whose parts carry the episode over it), more messages per rolling
- *   hour than the persona or channel cap (§8.6).
+ *   `botMsgsSent`, e.g. a claim planned below the cap whose parts carry the episode over it), more replies per rolling
+ *   hour than the persona or channel cap (§8.6; G14: the caps count replies — one per claim — not their messages).
  * - `volume` (A9.5, with a reference): the bot messages of the run vs the real persona humans' messages of the same
  *   conversation over the same hours (after the prefix), per persona too, with the non-persona humans' count.
  * - `byPersona`: the run's bot messages per persona (A11.7 shares); `reactionsByPersona` (null for runs that did not
@@ -1115,9 +1115,25 @@ function closedMetrics(run, turns, ticks, claims, reference = null, reactions = 
     }
   }
   close();
-  // rolling-hour caps on the bot messages
+  // rolling-hour caps on the bot replies (G14: core/claims.js — the §8.6 hourly caps count replies, one per claim, not
+  // their messages): a later part of a claim (its message id, or its persona and send time for records without ids) is
+  // not counted; a bot message tied to no claim counts as one reply
   const caps = run.caps ?? { personaPerHour: 12, channelPerHour: 30, serverPerHour: 60 };
-  const botTs = speech.filter((t) => isBot(t.a));
+  /** @type {Set<string>} */
+  const laterIds = new Set();
+  /** @type {Set<string>} */
+  const laterTs = new Set();
+  /** @type {Set<string>} */
+  const firstTs = new Set();
+  for (const c of claims) {
+    (c.ids ?? []).forEach((/** @type {string} */ id, /** @type {number} */ i) => { if (i > 0) laterIds.add(id); });
+    (c.sent ?? []).forEach((/** @type {number|null} */ ts, /** @type {number} */ i) => {
+      if (ts !== null) (i > 0 ? laterTs : firstTs).add(`${c.p}|${ts}`);
+    });
+  }
+  /** @param {TurnRec} t */
+  const laterPart = (t) => laterIds.has(t.id) || (laterTs.has(`${t.a.slice(2)}|${t.ts}`) && !firstTs.has(`${t.a.slice(2)}|${t.ts}`));
+  const botTs = speech.filter((t) => isBot(t.a) && !laterPart(t));
   let personaHour = 0;
   let channelHour = 0;
   for (let i = 0; i < botTs.length; i++) {

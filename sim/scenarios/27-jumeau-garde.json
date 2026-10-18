@@ -1,0 +1,25 @@
+{
+  "id": "27",
+  "title": "Serveur de test, twin.cancelOnTwinAnswer à false : le jumeau écrit, son bot garde sa réponse prévue",
+  "spec": "G14 point 4 (§9.3 règle 3, config turnTaking.twin.cancelOnTwinAnswer ; défaut true : scénario 07)",
+  "seed": "scn-27",
+  "world": {
+    "config": { "turnTaking": { "twin": { "cancelOnTwinAnswer": false } } },
+    "model": { "weights": { "addr": 20 }, "b": -7 },
+    "composer": { "kind": "stub", "delayMs": 3000 }
+  },
+  "steps": [
+    {
+      "repeat": [{ "say": "lea", "text": "camille, ton avis sur le trailer ?", "as": "m" }],
+      "until": { "path": "activeClaim.exemple", "present": true }
+    },
+    { "capture": { "c": "activeClaim.exemple.id" } },
+    { "say": "camille", "text": "il est pas fou franchement", "as": "twin" },
+    { "advance": "5m" }
+  ],
+  "assert": [
+    { "path": "claim.c.state", "eq": "sent" },
+    { "path": "claim.c.reason", "ne": "twin-answered" },
+    { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "gte": 1 }
+  ]
+}

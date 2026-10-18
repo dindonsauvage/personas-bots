@@ -5,11 +5,15 @@
  *   planned →(genStartAt, S0 ok)→ composing →(ok, S1 ok)→ typing →(S2 ok)→ sending → sent
  *      ↘ cancelled(reason)               ↘ failed(llm|parse|safety|…)  → silence, caps released
  *
- * Caps (§8.6: 12 messages/h per persona, 30/h per channel, 60/h on the server) are reserved in `create`, one unit per
- * planned part, all-or-nothing through the store's rolling counters, and given back when a claim ends without using
- * them; a sent part keeps its unit. The claim is saved right after the reservation (with it) and after every change,
- * so a restart can release what a crashed process held (store.cancelUnsentClaims, boot rule C16). Saved claims carry
- * no text (the store keeps part lengths only).
+ * Caps (§8.6: 12/h per persona, 30/h per channel, 60/h on the server) are reserved in `create` through the store's
+ * rolling counters and given back when a claim ends without posting. G14 (live test 2026-10-18: the channel cap,
+ * counted in message parts and reserved at plan.parts + 1 per claim, was full after 13 minutes, then total silence):
+ * the hourly caps count REPLIES — one unit per claim, kept once its first part is posted. §8.6 reserves the caps "in
+ * Claims.create", where only the claim exists (its parts are a cue the post step may change); a reply of several
+ * messages is one turn of the conversation and one composition (cost); the per-message bound stays the C6 hard cap
+ * (botChain.maxBotMsgsWithoutHuman, posted messages, A9.1). The claim is saved right after the reservation (with it)
+ * and after every change, so a restart can release what a crashed process held (store.cancelUnsentClaims, boot rule
+ * C16). Saved claims carry no text (the store keeps part lengths only).
  */
 const { nullLogger } = require('../obs/log');
 
@@ -30,8 +34,6 @@ const TERMINAL = new Set(['sent', 'cancelled', 'failed']);
 const ACTIVE = new Set(['composing', 'typing', 'sending']);
 /** Nonces are `<claimId>.<partIdx>` and Discord caps a nonce at 25 characters. */
 const MAX_NONCE = 25;
-/** §3 Part count of a plan: 1–4. */
-const MAX_PARTS = 4;
 
 /** @type {Record<ClaimState, readonly ClaimState[]>} */
 const TRANSITIONS = {
@@ -63,6 +65,7 @@ const TRANSITIONS = {
  * @property {number} personaPerHour
  * @property {number} channelPerHour
  * @property {number} serverPerHour
+ * @property {number} [paceFrom]  G14 review: cap pacing (core/director.js capPace)
  */
 
 /** @param {ClaimState} s */
@@ -106,24 +109,38 @@ class Claims {
   }
 
   /**
-   * SPEC §4 Claims.create(draft) → Claim | null (null if the caps are full). Reserves one unit per planned part plus one
-   * (§14 shape tolerates plan.parts ± 1; the unused units are given back once the parts are known), or fewer when the
-   * caps are tight (the plan is then cut to what fits), and saves the claim with its reservation.
+   * G14 review (cap pacing, config turnTaking.caps.paceFrom): the share of its hourly cap the fullest of the persona's,
+   * the channel's and the server's counters holds now (units reserved in the rolling hour / limit; a limit of 0 is full).
+   * A store error counts as empty (the caps gate itself still holds).
+   * @param {PersonaId} personaId @param {string} channelId @param {number} now
+   * @returns {number} 0..1 (more when a counter is over its limit)
+   */
+  capUsage(personaId, channelId, now) {
+    let u = 0;
+    try {
+      for (const s of this.capSpecs(personaId, channelId)) {
+        const used = this.store.counters.count(s.name, s.windowMs, now);
+        u = Math.max(u, s.limit > 0 ? used / s.limit : 1);
+      }
+    } catch (e) {
+      this.log.warn('plafonds illisibles', { error: e instanceof Error ? e.name : 'erreur' });
+      return 0;
+    }
+    return u;
+  }
+
+  /**
+   * SPEC §4 Claims.create(draft) → Claim | null (null if the caps are full). G14: reserves ONE unit (the caps count
+   * replies, see the module comment) and saves the claim with its reservation.
    * @param {ClaimInput} draft
    * @param {{ now: number, traceId: string, genStartAt: number }} o
    * @returns {Claim|null}
    */
   create(draft, { now, traceId, genStartAt }) {
     const specs = this.capSpecs(draft.personaId, draft.channelId);
-    let plan = draft.plan;
-    /** @type {Reservation|null} */
-    let reservation = null;
-    for (let amount = Math.min(MAX_PARTS, plan.parts + 1); amount >= 1; amount--) {
-      ({ reservation } = this.store.counters.reserve(specs, now, amount));
-      if (reservation) break;
-    }
+    const plan = draft.plan;
+    const { reservation } = this.store.counters.reserve(specs, now, 1);
     if (!reservation) return null;
-    if (reservation.amount < plan.parts) plan = { ...plan, parts: /** @type {1|2|3|4} */ (reservation.amount) };
     const id = this.newId();
     if (id.length + 2 > MAX_NONCE) throw new Error(`id de claim trop long pour un nonce Discord : ${id.length}`);
     /** @type {Claim} */
@@ -161,7 +178,7 @@ class Claims {
   }
 
   /**
-   * Cap units a live claim still holds: the most parts it may post (sent ones included).
+   * Cap units a live claim still holds (G14: 1 until it ends without posting).
    * @param {string} id
    */
   units(id) {
@@ -213,16 +230,16 @@ class Claims {
   }
 
   /**
-   * Gives back the reserved units no sent part used (also when the claim ends with fewer parts than planned).
+   * Gives back the reserved unit when no part was posted (G14: a reply that posted keeps its one unit).
    * @param {string} id
-   * @param {{ keep?: number }} [o]  units to keep (default: one per sent part)
+   * @param {{ keep?: number }} [o]  units to keep (default: 1 once a part was posted, else 0)
    * @returns {number} units released
    */
   release(id, o = {}) {
     const c = this.live.get(id);
     const r = this.reservations.get(id);
     if (!c || !r) return 0;
-    const keep = o.keep ?? c.sentIds.length;
+    const keep = o.keep ?? Math.min(1, c.sentIds.length);
     try {
       return this.store.counters.release(r, Math.max(0, r.remaining - keep));
     } catch (e) {
