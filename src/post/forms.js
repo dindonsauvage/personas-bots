@@ -354,6 +354,45 @@ function styleRates(replies, o = {}) {
   };
 }
 
+/**
+ * G12 (G11 REPORT §4: one persona's replies of several messages fooled the judges 0 times in 13; its share of such replies
+ * was its person's overall one while its plans, shorter under the length knob, had the balance push the missing messages into
+ * short replies — 5 plans of S over 2 messages in 30 DEV cases, where the person writes 2 messages in 13 % of their S
+ * replies): the share of replies of ≥ 2 messages the person's replies imply at the persona's plan length. At the person's
+ * own length it is their overall share (`multi`); under the length knob (`lengthShift` -1: M, L, XL → S, M, L, as
+ * composer.js shiftProbsDown) the replies with words (bucketed, share f of the replies' weight: Σ partsByBucket.w / w) take
+ * the shifted bucket distribution: multi − f × (Σ P(b) × m(b) − Σ P'(b) × m(b)), P the replies' recent bucket distribution
+ * (`bucketsAll`), P' it shifted down, m(b) = P(≥ 2 messages | b) from `partsByBucket` (the same replies, recency-weighted;
+ * a bucket without replies drops out, the others renormalized); the emote / GIF replies without words keep their share.
+ * The persona's knob `multiFromReplies` gives these rates measured on the person's REPLY units only (persona/persona.js).
+ * @param {Pick<StyleRates, 'bucketsAll'|'partsByBucket'|'multi'|'w'>} rates
+ * @param {0|-1} [lengthShift]
+ * @returns {number}
+ */
+function replyMultiTarget(rates, lengthShift = 0) {
+  if (lengthShift !== -1) return rates.multi;
+  const p = BUCKETS.map((_, i) => (Number.isFinite(rates.bucketsAll?.[i]) && rates.bucketsAll[i] > 0 ? rates.bucketsAll[i] : 0));
+  const q = [p[0], p[1] + p[2], p[3], p[4], 0];
+  /** Σ P(b) × m(b) / Σ P(b) over the buckets holding replies (null: none). @param {readonly number[]} probs */
+  const mean = (probs) => {
+    let s = 0;
+    let z = 0;
+    BUCKETS.forEach((b, i) => {
+      const cell = rates.partsByBucket?.[b];
+      if (!(probs[i] > 0) || !cell || !(cell.w > 0) || !Number.isFinite(cell.p?.[0])) return;
+      s += probs[i] * Math.min(1, Math.max(0, 1 - cell.p[0]));
+      z += probs[i];
+    });
+    return z > 0 ? s / z : null;
+  };
+  const own = mean(p);
+  const shifted = mean(q);
+  const wText = BUCKETS.reduce((s, b) => s + (rates.partsByBucket?.[b]?.w > 0 ? rates.partsByBucket[b].w : 0), 0);
+  if (own === null || shifted === null || !(rates.w > 0)) return rates.multi;
+  const f = Math.min(1, wText / rates.w);
+  return Math.min(1, Math.max(0, rates.multi - f * (own - shifted)));
+}
+
 /** G9: the smallest share an emoji keeps in the recent repertoire. */
 const EMOJI_REPERTOIRE_MIN = 0.005;
 
@@ -1413,7 +1452,7 @@ function continuationsFit(lines, max) {
 }
 
 module.exports = {
-  replyStyleOf, laughPosition, emojiPosition, styleRates, planStats, applyPlanForms, drawLaugh, insertLaugh, sendableEmojis,
+  replyStyleOf, laughPosition, emojiPosition, styleRates, replyMultiTarget, planStats, applyPlanForms, drawLaugh, insertLaugh, sendableEmojis,
   multiAllowed, multiBehind, formHistory, emoteHistory, balancedRate, coupledDraw, balancePlanForms, placeEmojis, aloneShare, effectiveHalfLife,
   EMOTE_BALANCE_RATIO,
   replyWords, balancedBucket, LENGTH_PRIOR, LENGTH_WINDOW, LENGTH_MAX_RATIO, DEFAULT_BUCKET_WORDS,

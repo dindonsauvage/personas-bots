@@ -12,6 +12,9 @@
  * only the person's habitual short reactions that commit nobody (`commitFree`: a laugh, an interjection, « jsp », « on
  * verra »… — never a yes, a no, an agreement, an availability), so that a real-life plan still gets the person's own
  * habitual reaction rather than a silence, and never a commitment (A10.4 f).
+ * G12: when every drawn habitual form is refused (the A11.1 cap holds each at the person's rate), a second draw among the
+ * person's other generic reactions written at least twice (`drawWiderShortForms`: commit-free forms only) rather than a
+ * silence — for a persona whose knob `personaScales.<id>.widerShortForms` is on (G12 review).
  */
 
 const { normalizeForCompare, countWords, isGifSlot, isEmoteOnly, emojiTokenRe, fold } = require('./text');
@@ -129,7 +132,6 @@ function commitFree(text) {
  */
 function drawShortForms(table, ctxType, u, k = SHORT_TRIES, filter = null) {
   if (!table?.forms.length) return [];
-  const n = ctxType ? table.byCtx[ctxType] ?? 0 : 0;
   // the person's habitual short replies (« ouais », « jsp », « mdr »): a form written a few times only is tied to its
   // moment (an invitation, a name), never a reaction to any message
   const forms = filter ? table.forms.filter((f) => filter(f.text)) : table.forms;
@@ -137,9 +139,51 @@ function drawShortForms(table, ctxType, u, k = SHORT_TRIES, filter = null) {
   // G11: under a filter, the habitual forms; fewer than `k` of them (a person of thin data: G10 DEV replay with every claim
   // noCommit, 2 personas silent 5 and 6 times in 30 with 1 and 2 such forms) — the forms written at least
   // SHORT_FILTER_MIN_COUNT times (a form written once is tied to its moment)
-  const pool = (filter
+  return drawFrom(table, ctxType, filter
     ? (habitual.length >= k ? habitual : forms.filter((f) => f.n >= SHORT_FILTER_MIN_COUNT))
-    : habitual.length ? habitual : forms).map((f) => ({
+    : habitual.length ? habitual : forms, u, k);
+}
+
+/**
+ * G12 (G11 REPORT §5: one persona silent 4 times on the TEST verification after its last resort; on the 3 such silences of
+ * the G11 DEV tournament, replayed, every one of its 4 habitual short forms was refused by the A11.1 short-reply cap — each
+ * already sent within its last 40 outputs at the person's rate; the cap has no exemption, A11.1, and the opener rules no
+ * longer judge these forms since G11): the composer's second draw, once every form of drawShortForms was refused (and,
+ * for an addressed claim, no reaction could be sent) — up to `k` distinct forms the person wrote at least
+ * SHORT_FILTER_MIN_COUNT times (never a form written once: tied to its moment), none of those already tried (`tried`),
+ * drawn at P(form | ctxType) as drawShortForms; each still goes through the whole pipeline (the A11.1 cap holds per form).
+ * G12 review (DEV replay: one of the 3 new replies was a vocative to a friend absent from the conversation; the pools of
+ * forms written 2 to 4 times hold mentions of people, names, a server address, « j'arrive »): only the GENERIC reactions
+ * (commitFree: a laugh, an interjection, surprise, a question word, « jsp »), whatever the claim — a form written a few
+ * times that is not one is tied to its moment, the very reason drawShortForms keeps the habitual ones. Under noCommit it
+ * is the same filter as drawShortForms'.
+ * The composer draws it only for a persona whose knob `personaScales.<id>.widerShortForms` is on.
+ * @param {ShortForms|null|undefined} table
+ * @param {string|null|undefined} ctxType
+ * @param {() => number} u  uniforms in [0, 1)
+ * @param {ReadonlySet<string>} tried  the texts drawShortForms gave (tried already)
+ * @param {number} [k]
+ * @returns {string[]}
+ */
+function drawWiderShortForms(table, ctxType, u, tried, k = SHORT_TRIES) {
+  if (!table?.forms.length) return [];
+  const forms = table.forms.filter((f) => f.n >= SHORT_FILTER_MIN_COUNT && !tried.has(f.text) && commitFree(f.text));
+  return drawFrom(table, ctxType, forms, u, k);
+}
+
+/**
+ * Up to `k` distinct texts of `forms` drawn without replacement at P(form | ctxType), each ctxType's shares shrunk toward the
+ * overall ones (SHORT_CTX_PRIOR pseudo-replies).
+ * @param {ShortForms} table
+ * @param {string|null|undefined} ctxType
+ * @param {ShortForms['forms']} forms
+ * @param {() => number} u
+ * @param {number} k
+ * @returns {string[]}
+ */
+function drawFrom(table, ctxType, forms, u, k) {
+  const n = ctxType ? table.byCtx[ctxType] ?? 0 : 0;
+  const pool = forms.map((f) => ({
     text: f.text,
     p: ((ctxType ? f.ctx[ctxType] ?? 0 : 0) + SHORT_CTX_PRIOR * (f.w / table.total)) / (n + SHORT_CTX_PRIOR),
   }));
@@ -161,6 +205,6 @@ function drawShortForms(table, ctxType, u, k = SHORT_TRIES, filter = null) {
 }
 
 module.exports = {
-  shortForms, drawShortForms, commitFree, SHORT_TRIES, SHORT_CTX_PRIOR, SHORT_FORMS_MAX, SHORT_MIN_COUNT, SHORT_FILTER_MIN_COUNT,
+  shortForms, drawShortForms, drawWiderShortForms, commitFree, SHORT_TRIES, SHORT_CTX_PRIOR, SHORT_FORMS_MAX, SHORT_MIN_COUNT, SHORT_FILTER_MIN_COUNT,
   COMMIT_FREE_WORDS, COMMIT_FREE_PHRASES,
 };

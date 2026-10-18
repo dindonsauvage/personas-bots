@@ -173,6 +173,31 @@ function lengthShiftDrift(global, dataDir, personaIds) {
 }
 
 /**
+ * G12 (the FIX11B trap again, for the knob `multiFromReplies`): the evaluated personas whose multi-message knob in the
+ * run's config (before any overlay) is not the live config's (only the `personaScales` key of `<data>/config.json` is
+ * read). [] without a readable live config. G12 review: `key`, any boolean knob (also `widerShortForms`).
+ * @param {GlobalConfig} global  the run's config, before the overlay
+ * @param {string} dataDir
+ * @param {readonly string[]} personaIds
+ * @param {'multiFromReplies'|'widerShortForms'} [key]
+ * @returns {{ personaId: string, run: boolean, live: boolean }[]}
+ */
+function multiKnobDrift(global, dataDir, personaIds, key = 'multiFromReplies') {
+  /** @type {Record<string, Record<string, unknown>>} */
+  let live;
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8').replace(/^﻿/, ''));
+    live = raw && typeof raw.personaScales === 'object' && raw.personaScales ? raw.personaScales : {};
+  } catch {
+    return [];
+  }
+  const run = /** @type {Record<string, Record<string, unknown>>} */ (global.personaScales ?? {});
+  return personaIds
+    .map((id) => ({ personaId: id, run: run[id]?.[key] === true, live: live[id]?.[key] === true }))
+    .filter((d) => d.run !== d.live);
+}
+
+/**
  * Keys `--set` may change: the generation knobs of the §22.2 ablations only. Never safety, paths, modes, budget or a
  * provider's URL (the floor holds in every run, and the API key goes to the configured host only).
  */
@@ -513,6 +538,8 @@ async function composeCase(kase, world, env, ownOutputs = [], ownReplyParts = nu
         // G9: the composer's last resort (the person's short reply; a reaction for an addressed claim), the motifs the hint
         // named (a count), the plan's question draw
         ...(m.fallbackShort ? { fallbackShort: true } : {}),
+        // G12 review: that short reply came from the last resort's second draw (persona knob widerShortForms)
+        ...(m.fallbackWider ? { fallbackWider: true } : {}),
         ...(m.fallbackReaction ? { fallbackReaction: true } : {}),
         // G10: a noCommit claim's last resort (an answer with its opener / formula over quota cut)
         ...(m.fallbackCut ? { fallbackCut: true } : {}),
@@ -600,6 +627,16 @@ async function generate(a, o = {}) {
   const drift = lengthShiftDrift(runConfig, dataDir, personas.map((p) => p.personaId));
   if (drift.length) {
     out(`ATTENTION : lengthShift de la config du run différent de data/config.json pour ${drift.map((d) => `${d.personaId} (run ${d.run}, live ${d.live})`).join(', ')} — pour mesurer l'état live, passez une --config qui porte les personaScales de data/config.json${overlay ? ' (l\'overlay s\'applique ensuite)' : ''}`);
+  }
+  // G12: the same for the multi-message knob (multiFromReplies)
+  const multiDrift = multiKnobDrift(runConfig, dataDir, personas.map((p) => p.personaId));
+  if (multiDrift.length) {
+    out(`ATTENTION : multiFromReplies de la config du run différent de data/config.json pour ${multiDrift.map((d) => `${d.personaId} (run ${d.run}, live ${d.live})`).join(', ')} — pour mesurer l'état live, passez une --config qui porte les personaScales de data/config.json${overlay ? ' (l\'overlay s\'applique ensuite)' : ''}`);
+  }
+  // G12 review: the same for the last resort's knob (widerShortForms)
+  const widerDrift = multiKnobDrift(runConfig, dataDir, personas.map((p) => p.personaId), 'widerShortForms');
+  if (widerDrift.length) {
+    out(`ATTENTION : widerShortForms de la config du run différent de data/config.json pour ${widerDrift.map((d) => `${d.personaId} (run ${d.run}, live ${d.live})`).join(', ')} — pour mesurer l'état live, passez une --config qui porte les personaScales de data/config.json${overlay ? ' (l\'overlay s\'applique ensuite)' : ''}`);
   }
   const log = createLogger({ level: a.logLevel, sink: (line) => process.stderr.write(`${line}\n`) });
   const dir = runDirOf(dataDir, /** @type {string} */ (a.name));
@@ -731,6 +768,12 @@ async function generate(a, o = {}) {
     // from the live config's (lengthShiftDrift)
     lengthShift: Object.fromEntries(personas.map((p) => [p.personaId, Number(global.personaScales?.[p.personaId]?.lengthShift ?? 0)])),
     lengthShiftDrift: drift,
+    // G12: the personas whose multi-message knob was on in the run (overlay included), and the drift from the live config
+    multiFromReplies: personas.map((p) => p.personaId).filter((id) => global.personaScales?.[id]?.multiFromReplies === true),
+    multiFromRepliesDrift: multiDrift,
+    // G12 review: the personas whose last-resort knob was on in the run (overlay included), and the drift
+    widerShortForms: personas.map((p) => p.personaId).filter((id) => global.personaScales?.[id]?.widerShortForms === true),
+    widerShortFormsDrift: widerDrift,
     index: 'eval',
     routes: { reply: global.llm.routes.reply, replyAddressed: global.llm.routes.replyAddressed },
     models,
@@ -761,7 +804,7 @@ async function main(argv) {
 
 module.exports = {
   parseArgs, generate, composeCase, ownOutputsBefore, ownReplyPartsBefore, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis,
-  turnsById, main, lengthShiftDrift,
+  turnsById, main, lengthShiftDrift, multiKnobDrift,
 };
 
 runCli(module, main);

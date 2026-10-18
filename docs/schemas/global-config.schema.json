@@ -1651,6 +1651,12 @@
                     "const": -1
                   }
                 ]
+              },
+              "multiFromReplies": {
+                "type": "boolean"
+              },
+              "widerShortForms": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false

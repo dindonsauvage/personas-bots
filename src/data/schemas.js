@@ -483,9 +483,13 @@ const LlmSchema = z.strictObject({
 
 /**
  * The activity scales a global `personaScales` entry may set (A11.7); absent keys keep the persona file's value. G10:
- * `lengthShift` too (the length knob, see PersonaConfigSchema.scales).
+ * `lengthShift` too (the length knob, see PersonaConfigSchema.scales). G12: `multiFromReplies` (a boolean, see
+ * MultiFromReplies) and `widerShortForms` (a boolean, see WiderShortForms).
  */
-const PERSONA_SCALE_KEYS = /** @type {const} */ (['speak', 'initiative', 'reactions', 'lengthShift']);
+const PERSONA_SCALE_KEYS = /** @type {const} */ (['speak', 'initiative', 'reactions', 'lengthShift', 'multiFromReplies', 'widerShortForms']);
+
+/** G12: the persona knobs that are booleans (the others are numbers). */
+const BOOLEAN_SCALE_KEYS = Object.freeze(new Set(['multiFromReplies', 'widerShortForms']));
 
 /**
  * G10 (G9 REPORT §2: the replies of ≥ 16 words fooled the judges at 0.009): a plan of M, L or XL drawn for the persona is
@@ -494,11 +498,33 @@ const PERSONA_SCALE_KEYS = /** @type {const} */ (['speak', 'initiative', 'reacti
  */
 const LengthShift = z.union([z.literal(0), z.literal(-1)]);
 
+/**
+ * G12 (G11 REPORT §4: one persona's replies of several messages fooled the judges 0 times in 13): true — the persona's
+ * share of replies of ≥ 2 messages (the multi-message balance's target, its quota and catch-up) and P(messages | length)
+ * are measured on the person's REPLY units only (the eval's reply slots, step 07 / step 12), never their openers, and the
+ * share is the one those replies imply at the persona's own plan length (shifted down under `lengthShift` -1, as the
+ * length knob shifts the plans): persona/persona.js, post/forms.js replyMultiTarget. Absent or false: as before (every
+ * unit, the person's overall share). A per-persona knob the DEV tournament sets; no persona's value is set by the code.
+ */
+const MultiFromReplies = z.boolean();
+
+/**
+ * G12 review (G11 REPORT §5: one persona's last resort silent on TEST, every habitual short form refused by the A11.1
+ * short-reply cap): true — when the composer's last resort found nothing to send (every habitual form refused, no
+ * reaction), a second draw among the person's other GENERIC short reactions written at least twice (post/fallback.js
+ * drawWiderShortForms: commit-free forms only — never a name, a mention, a link or an agreement tied to its moment).
+ * Absent or false: the G11 last resort, unchanged (a silence). Per persona, so that the personas verified with the G11
+ * code keep that behaviour; no persona's value is set by the code.
+ */
+const WiderShortForms = z.boolean();
+
 const PersonaScalesSchema = z.strictObject({
   speak: NonNeg.optional(),
   initiative: NonNeg.optional(),
   reactions: NonNeg.optional(),
   lengthShift: LengthShift.optional(),
+  multiFromReplies: MultiFromReplies.optional(),
+  widerShortForms: WiderShortForms.optional(),
 });
 
 const GlobalConfigSchema = z.strictObject({
@@ -762,6 +788,10 @@ const PersonaConfigSchema = z.strictObject({
     mentions: NonNeg.default(1),
     /** G10: the length knob (LengthShift): -1 asks a plan of M / L / XL one bucket shorter; 0 leaves it */
     lengthShift: LengthShift.default(0),
+    /** G12: the multi-message share measured on the person's reply units (MultiFromReplies); absent = false */
+    multiFromReplies: MultiFromReplies.optional(),
+    /** G12 review: the last resort's second draw of generic short reactions (WiderShortForms); absent = false */
+    widerShortForms: WiderShortForms.optional(),
   }),
   /** keyed by personId, multiplies the data affinity */
   affinityOverrides: z.record(PersonIdStr, z.number().positive()).default(() => ({})),
@@ -825,20 +855,24 @@ function parseOrThrow(schema, value, label) {
  * A persona config with the global `personaScales` entry of its id merged over its `scales` (A11.7): each key given
  * there replaces the persona's own value; nothing else changes. Idempotent (loadConfig and the Director both apply
  * it). Returns the same object when there is nothing to merge.
- * @template {{ id: string, scales: Record<string, number> }} P
- * @param {{ personaScales?: Record<string, { speak?: number, initiative?: number, reactions?: number, lengthShift?: number }> }} global
+ * @template {{ id: string, scales: Record<string, number|boolean|undefined> }} P
+ * @param {{ personaScales?: Record<string, { speak?: number, initiative?: number, reactions?: number, lengthShift?: number, multiFromReplies?: boolean, widerShortForms?: boolean }> }} global
  * @param {P} persona
  * @returns {P}
  */
 function withPersonaScales(global, persona) {
   const entry = global.personaScales && Object.hasOwn(global.personaScales, persona.id) ? global.personaScales[persona.id] : null;
   if (!entry) return persona;
-  /** @type {Record<string, number>} */
+  /** @type {Record<string, number|boolean>} */
   const over = {};
   for (const k of PERSONA_SCALE_KEYS) {
     const v = entry[k];
-    // G10: the length knob is 0 or -1 (LengthShift); the activity scales are ≥ 0
-    if (k === 'lengthShift' ? v === 0 || v === -1 : typeof v === 'number' && Number.isFinite(v) && v >= 0) over[k] = /** @type {number} */ (v);
+    // G10: the length knob is 0 or -1 (LengthShift); G12: multiFromReplies and widerShortForms booleans; the activity
+    // scales are ≥ 0
+    const ok = k === 'lengthShift' ? v === 0 || v === -1
+      : BOOLEAN_SCALE_KEYS.has(k) ? typeof v === 'boolean'
+        : typeof v === 'number' && Number.isFinite(v) && v >= 0;
+    if (ok) over[k] = /** @type {number|boolean} */ (v);
   }
   if (!Object.keys(over).length || Object.entries(over).every(([k, v]) => persona.scales[k] === v)) return persona;
   return { ...persona, scales: { ...persona.scales, ...over } };

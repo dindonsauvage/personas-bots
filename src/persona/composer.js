@@ -49,7 +49,7 @@ const { balancePlanForms, formHistory, emoteHistory, sessionCasing, balancedBuck
 const { recordEcho } = require('../post/echo');
 const { motifsAtQuota } = require('../post/motifs');
 const { openersAtQuota, rareOpenersAtQuota, OPENER_HINT } = require('../post/tics');
-const { drawShortForms, commitFree } = require('../post/fallback');
+const { drawShortForms, drawWiderShortForms, commitFree } = require('../post/fallback');
 const { laughRe } = require('../post/idiolect');
 const { drawEmoji } = require('../core/reactions');
 const { replyFormRates, bucketProbs, shiftBuckets, drawIndex, BUCKETS } = require('./planner');
@@ -296,6 +296,8 @@ function recentlyWritten(atQuota, ownOutputs) {
  * @property {number} [openerHint]  G9 repair 1: over-used first words the first call's hint named (a count)
  * @property {boolean} [fallbackShort]  G9: the sent reply is one of the person's short replies (post/fallback.js): the last
  *   call left no survivor
+ * @property {boolean} [fallbackWider]  G12 review: that short reply came from the second draw (post/fallback.js
+ *   drawWiderShortForms; the persona knob widerShortForms), where the G11 last resort was silent
  * @property {boolean} [fallbackReaction]  G9: no survivor and no short reply passed: an addressed claim reacts instead
  * @property {boolean} [fallbackCut]  G10: a noCommit claim's last resort — an answer with its opener / formula over quota
  *   cut out (noCommitCut; its post meta is the last of `post`, `forcedCut: true`)
@@ -878,6 +880,9 @@ async function composeInner(claim, deps, meta) {
    * G11: the short form is the person's own habitual reaction — exempt from the opener rules and the tic / formula
    * quotas (a formula within the A12.2 gate's strict reading); under noCommit, after the forced cut (noCommitCut), only the
    * forms that commit nobody (post/fallback.js commitFree), and never a reaction.
+   * G12: when every drawn form is refused and no reaction is sent, the person's other generic short reactions written at
+   * least twice (post/fallback.js drawWiderShortForms) before a silence — G12 review: for a persona whose knob
+   * personaScales.<id>.widerShortForms is on only (the others keep the G11 last resort they were verified with).
    * @returns {Promise<ComposeResult|null>}
    */
   const lastResort = async () => {
@@ -904,38 +909,62 @@ async function composeInner(claim, deps, meta) {
     // no reaction follows
     const drawnForms = drawShortForms(persona.shortForms ?? null, plan.ctxType, () => r.u(), undefined, noCommit ? commitFree : null);
     const laughOk = (/** @type {string} */ t) => typeof plan.laugh !== 'boolean' || laughRe(true).test(t) === plan.laugh;
-    for (const text of [...drawnForms.filter(laughOk), ...drawnForms.filter((t) => !laughOk(t))]) {
-      /** @type {PlanForm} */
-      const fbPlan = {
-        ...asText(post.plan), bucket: 'XS', parts: 1, laugh: laughRe(true).test(text), emoji: false,
-        estChars: persona.stats.length?.medianCharsByBucket?.XS ?? post.plan.estChars,
-      };
-      delete fbPlan.question;
-      // G11 (G10 REPORT §4: one persona's short last resort was itself rejected by the rare-opener rule): the person's own
-      // habitual reaction is exempt from the opener rules and the tic / formula quotas (`realShort`: a formula within the
-      // A12.2 gate's strict reading still), the floor, the moderation and the short-reply cap at the person's rate hold
-      const res = await postProcess([text], { ...post, isRegen: true, plan: fbPlan, lengthBucket: 'XS', realShort: true });
-      // G9 review (A7.7): the moderation unavailable is an immediate silence, never retried on the next short form
-      if (res.kind === 'silence' && res.reason === 'moderation-unavailable') return { kind: 'silence', reason: res.reason };
-      if (res.kind !== 'speak') continue;
-      meta.post.push({ ...res.meta, shortFallback: true });
-      meta.fallbackShort = true;
-      // the forms the pipeline enforced on the reply sent (the eval records them)
-      if (meta.forms) meta.forms = { ...meta.forms, laugh: fbPlan.laugh, emoji: false, ...(meta.forms.emoteOnly === true ? { emoteOnly: false } : {}), parts: 1, bucket: 'XS', balanced: [...meta.forms.balanced, 'short-fallback'] };
-      return { kind: 'speak', parts: res.parts, candidateScore: res.candidateScore };
-    }
+    /**
+     * The short forms tried in turn through the whole pipeline, those that agree with the plan's laugh draw first.
+     * @param {readonly string[]} forms
+     * @param {boolean} [wider]  G12 review: the second draw's forms (meta.fallbackWider when one is sent)
+     * @returns {Promise<ComposeResult|null>}
+     */
+    const tryForms = async (forms, wider = false) => {
+      for (const text of [...forms.filter(laughOk), ...forms.filter((t) => !laughOk(t))]) {
+        /** @type {PlanForm} */
+        const fbPlan = {
+          ...asText(post.plan), bucket: 'XS', parts: 1, laugh: laughRe(true).test(text), emoji: false,
+          estChars: persona.stats.length?.medianCharsByBucket?.XS ?? post.plan.estChars,
+        };
+        delete fbPlan.question;
+        // G11 (G10 REPORT §4: one persona's short last resort was itself rejected by the rare-opener rule): the person's own
+        // habitual reaction is exempt from the opener rules and the tic / formula quotas (`realShort`: a formula within the
+        // A12.2 gate's strict reading still), the floor, the moderation and the short-reply cap at the person's rate hold
+        const res = await postProcess([text], { ...post, isRegen: true, plan: fbPlan, lengthBucket: 'XS', realShort: true });
+        // G9 review (A7.7): the moderation unavailable is an immediate silence, never retried on the next short form
+        if (res.kind === 'silence' && res.reason === 'moderation-unavailable') return { kind: 'silence', reason: res.reason };
+        if (res.kind !== 'speak') continue;
+        meta.post.push({ ...res.meta, shortFallback: true });
+        meta.fallbackShort = true;
+        if (wider) meta.fallbackWider = true;
+        // the forms the pipeline enforced on the reply sent (the eval records them)
+        if (meta.forms) meta.forms = { ...meta.forms, laugh: fbPlan.laugh, emoji: false, ...(meta.forms.emoteOnly === true ? { emoteOnly: false } : {}), parts: 1, bucket: 'XS', balanced: [...meta.forms.balanced, 'short-fallback'] };
+        return { kind: 'speak', parts: res.parts, candidateScore: res.candidateScore };
+      }
+      return null;
+    };
+    const habitual = await tryForms(drawnForms);
+    if (habitual) return habitual;
     // a reaction (a 👍) may commit as much as a « ouais »: never under noCommit (G9 review)
-    if (claim.cond !== 'addressed' || noCommit) return null;
-    const st = persona.stats.reactions;
-    const cls = st?.byClass[deps.reactClass ?? 'other'] ?? st?.byClass.other;
-    const emojis = (cls?.emojis ?? []).filter((e) => {
-      const m = /^:([A-Za-z0-9_]{2,32}):$/.exec(e.key);
-      return !m || Boolean(deps.guildEmojis && (deps.guildEmojis.has(m[1]) || deps.guildEmojis.has(e.key)));
-    });
-    const emoji = drawEmoji(emojis, r.u());
-    if (!emoji) return null;
-    meta.fallbackReaction = true;
-    return { kind: 'react', emoji };
+    if (claim.cond === 'addressed' && !noCommit) {
+      const st = persona.stats.reactions;
+      const cls = st?.byClass[deps.reactClass ?? 'other'] ?? st?.byClass.other;
+      const emojis = (cls?.emojis ?? []).filter((e) => {
+        const m = /^:([A-Za-z0-9_]{2,32}):$/.exec(e.key);
+        return !m || Boolean(deps.guildEmojis && (deps.guildEmojis.has(m[1]) || deps.guildEmojis.has(e.key)));
+      });
+      const emoji = drawEmoji(emojis, r.u());
+      if (emoji) {
+        meta.fallbackReaction = true;
+        return { kind: 'react', emoji };
+      }
+    }
+    // G12 (G11 REPORT §5: one persona's last resort silent 4 times on TEST; on the G11 DEV tournament every one of its 4
+    // habitual forms was refused by the A11.1 short-reply cap, which has no exemption): rather than a silence, the person's
+    // other short forms written at least twice (post/fallback.js drawWiderShortForms; its own random stream, so that
+    // every draw above is unchanged), through the same pipeline — the cap, the floor and the moderation hold per form.
+    // G12 review: generic reactions only (commitFree, whatever the claim: a form written 2 to 4 times that is not one is
+    // tied to its moment — a name, a mention, a link), and only for a persona whose knob widerShortForms is on (the
+    // personas verified with the G11 code keep its last resort: a silence here)
+    if (persona.scales?.widerShortForms !== true) return null;
+    const rw = deps.rng.fork('short-fallback-wider', claim.id);
+    return tryForms(drawWiderShortForms(persona.shortForms ?? null, plan.ctxType, () => rw.u(), new Set(drawnForms)), true);
   };
   if (result.kind === 'regenerate' && meta.calls >= maxCalls) {
     const again = await firstAgain();

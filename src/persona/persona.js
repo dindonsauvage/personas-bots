@@ -18,7 +18,7 @@ const { renderStyleCard } = require('./styleCard');
 const { Retriever } = require('./retrieval');
 const { realRates } = require('../post/repetition');
 const { realEchoShare } = require('../post/echo');
-const { styleRates, planStats, continuationLimit, joinSepOf } = require('../post/forms');
+const { styleRates, replyMultiTarget, planStats, continuationLimit, joinSepOf } = require('../post/forms');
 const { gifRepeatRate } = require('../post/gifs');
 const { motifRate } = require('../post/motifs');
 const { bibleWords, bibleWordShare } = require('../post/lore');
@@ -206,14 +206,20 @@ function quotaLexiconOf(lexicon, tics, retriever, personId) {
  * units in time order: where the tics the pipeline may add sit).
  * @param {Retriever} retriever
  * G9 B: also `recentLines`, the messages of the last VARIANT_RECENT_DAYS days of units (ownVariants).
+ * G12: `o.multiFromReplies` (the persona's knob, config personaScales.<id>.multiFromReplies) — the style's multi-message
+ * share and P(messages | bucket) come from the REPLY units only (replyMultiStyle), at the persona's length (`o.lengthShift`).
+ * @param {{ multiFromReplies?: boolean, lengthShift?: 0|-1 }} [o]
  * @returns {{ rates: RealRates, style: StyleRates|null, lines: string[], recentLines: string[], short: import('../post/fallback').ShortForms|null }}
  */
-function measureRealRates(retriever) {
+function measureRealRates(retriever, o = {}) {
   const replies = retriever.units.map((u) => ({ lines: retriever.target(u), ctxType: u.ctxType, ts: u.ts || null, kind: u.kind, id: u.id }));
   const rates = realRates(replies);
   const lasts = retriever.lastTexts();
   const echo = realEchoShare(replies.filter((u) => u.kind === 'reply').map((u) => ({ lines: u.lines, last: lasts.get(u.id) })));
-  const style = styleRates(replies);
+  const allStyle = styleRates(replies);
+  const style = o.multiFromReplies && allStyle
+    ? replyMultiStyle(allStyle, styleRates(replies.filter((u) => u.kind === 'reply')), o.lengthShift ?? 0)
+    : allStyle;
   // G8: the share of the person's replies holding a phrase of the assistantese lexicon (the pipeline's quota); G8
   // review: with the « ne »-dropped forms the quota counts too (« hésite pas »: the person's own casual ones are part of
   // the real rate, else the quota held the persona below the person)
@@ -255,6 +261,21 @@ function measureRealRates(retriever) {
   const newest = ordered.length ? /** @type {number} */ (ordered[ordered.length - 1].ts) : 0;
   const recentLines = ordered.filter((u) => /** @type {number} */ (u.ts) >= newest - VARIANT_RECENT_DAYS * 86_400_000).flatMap((u) => u.lines);
   return { rates: out, style, lines: lastLines, recentLines, short: shortForms(replies) };
+}
+
+/**
+ * G12 (the persona's knob `multiFromReplies`, G11 REPORT §4): the style rates with the multi-message share and P(messages |
+ * bucket) of the person's REPLY units (the eval's reply slots: openers left out), the share taken at the persona's plan
+ * length (post/forms.js replyMultiTarget: the replies' buckets, shifted down under the length knob). Everything else
+ * (laughs, emojis, words, casing…) stays the measure over every unit. No reply unit: the rates as they are.
+ * @param {StyleRates} all  styleRates over every unit
+ * @param {StyleRates|null} rep  styleRates over the reply units
+ * @param {0|-1} lengthShift
+ * @returns {StyleRates}
+ */
+function replyMultiStyle(all, rep, lengthShift) {
+  if (!rep || !(rep.w > 0)) return all;
+  return { ...all, multi: replyMultiTarget(rep, lengthShift), partsByBucket: rep.partsByBucket };
 }
 
 /** G9 B: a family the person wrote at least this many times (step 06's raw counts) loses the forms they never wrote. */
@@ -417,7 +438,11 @@ class PersonaRuntime {
     this.firstName = o.firstName;
     this.pronoun = o.pronoun;
     const retriever = o.retriever ?? null;
-    const measured = retriever ? measureRealRates(retriever) : null;
+    // G12: the persona's knob personaScales.<id>.multiFromReplies (measureRealRates), at its length knob
+    const scales = /** @type {{ multiFromReplies?: boolean, lengthShift?: number }} */ (o.cfg.scales ?? {});
+    const measured = retriever
+      ? measureRealRates(retriever, scales.multiFromReplies === true ? { multiFromReplies: true, lengthShift: scales.lengthShift === -1 ? -1 : 0 } : {})
+      : null;
     // G9 B: the variant families as the person writes them (ownVariants)
     const owned = measured ? ownVariants(o.stats.variants, o.lexicon ?? null, measured.lines, measured.recentLines) : null;
     /**
@@ -641,4 +666,4 @@ class PersonaRuntime {
   }
 }
 
-module.exports = { PersonaRuntime, DEFAULT_PATHS, bibleTicRegex, quotaLexiconOf, emoteFreeTicRates, ownVariants, endMarkShares };
+module.exports = { PersonaRuntime, DEFAULT_PATHS, bibleTicRegex, quotaLexiconOf, emoteFreeTicRates, ownVariants, endMarkShares, replyMultiStyle };

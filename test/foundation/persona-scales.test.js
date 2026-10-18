@@ -73,6 +73,40 @@ test('G10 the length knob: personaScales.<id>.lengthShift is 0 or -1 (default 0)
   assert.throws(() => PersonaConfigSchema.parse({ version: 2, id: 'exemple', scales: { lengthShift: 2 } }));
 });
 
+test('G12 the multi-message knob: personaScales.<id>.multiFromReplies is a boolean, absent by default, and reaches the persona\'s scales', () => {
+  const g = GlobalConfigSchema.parse({ version: 2, personaScales: { exemple: { multiFromReplies: true, lengthShift: -1 } } });
+  assert.deepEqual(g.personaScales.exemple, { multiFromReplies: true, lengthShift: -1 });
+  for (const bad of [1, 0, 'true', null]) {
+    assert.throws(() => parseOrThrow(GlobalConfigSchema, { version: 2, personaScales: { exemple: { multiFromReplies: bad } } }, 'c'), /invalide/, String(bad));
+  }
+  const p = PersonaConfigSchema.parse({ version: 2, id: 'exemple' });
+  assert.equal(p.scales.multiFromReplies, undefined, 'absent: the persona file is as before (no key added)');
+  const q = withPersonaScales(g, p);
+  assert.equal(q.scales.multiFromReplies, true);
+  assert.equal(q.scales.lengthShift, -1);
+  assert.equal(withPersonaScales(g, q), q, 'idempotent');
+  assert.equal(withPersonaScales(GlobalConfigSchema.parse({ version: 2, personaScales: { exemple: { multiFromReplies: false } } }), q).scales.multiFromReplies, false);
+  // another persona of the same config is left alone
+  const other = PersonaConfigSchema.parse({ version: 2, id: 'autre' });
+  assert.equal(withPersonaScales(g, other), other);
+  assert.throws(() => PersonaConfigSchema.parse({ version: 2, id: 'exemple', scales: { multiFromReplies: 'oui' } }));
+});
+
+test('G12 review the last-resort knob: personaScales.<id>.widerShortForms is a boolean, absent by default, and reaches the persona\'s scales', () => {
+  const g = GlobalConfigSchema.parse({ version: 2, personaScales: { exemple: { widerShortForms: true, speak: 2 } } });
+  assert.deepEqual(g.personaScales.exemple, { widerShortForms: true, speak: 2 });
+  for (const bad of [1, 'true', null]) {
+    assert.throws(() => parseOrThrow(GlobalConfigSchema, { version: 2, personaScales: { exemple: { widerShortForms: bad } } }, 'c'), /invalide/, String(bad));
+  }
+  const p = PersonaConfigSchema.parse({ version: 2, id: 'exemple' });
+  assert.equal(p.scales.widerShortForms, undefined, 'absent: the G11 last resort');
+  const q = withPersonaScales(g, p);
+  assert.equal(q.scales.widerShortForms, true);
+  assert.equal(q.scales.speak, 2);
+  assert.equal(withPersonaScales(g, q), q, 'idempotent');
+  assert.equal(withPersonaScales(g, PersonaConfigSchema.parse({ version: 2, id: 'autre' })).scales.widerShortForms, undefined);
+});
+
 test('loadConfig (v2): personaScales are merged into the persona configs, an unknown persona id is warned about', () => {
   const dir = tmpDataDir({
     'config.json': { version: 2, personaScales: { exemple: { speak: 2.5, initiative: 3 }, fantome: { speak: 2 } } },
