@@ -87,7 +87,8 @@ test('G10 report canaryGate: read on the fresh cases when the run tells them apa
     style: { floorHits: 0 },
     removedFormulas: removed,
   });
-  const g = canaryGate({ a: blk(0.3, 0.15), b: blk(0.25, null), c: blk(0.3, 0.25, { strictGate: false, strictFailing: ['zut'] }) }, ['a', 'b', 'c']);
+  // G11: the fresh reading is now `--gate-on fresh` (the default reads every case: test/eval/g11-eval.test.js)
+  const g = canaryGate({ a: blk(0.3, 0.15), b: blk(0.25, null), c: blk(0.3, 0.25, { strictGate: false, strictFailing: ['zut'] }) }, ['a', 'b', 'c'], { gateOn: 'fresh' });
   assert.deepEqual([g.personas.a.reading, g.personas.a.pass, g.personas.a.passAll, g.personas.a.fresh.fool], ['fresh', false, true, 0.15]);
   assert.deepEqual([g.personas.b.reading, g.personas.b.pass], ['all', true]);
   assert.deepEqual([g.personas.c.pass, g.personas.c.removedStrict, g.personas.c.passWithRemoved, g.personas.c.removedFailing], [true, false, false, ['zut']]);

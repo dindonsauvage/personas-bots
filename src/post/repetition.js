@@ -154,6 +154,10 @@ function formulasAtQuota(ownOutputs, lexicon) {
  *   the openers' quota (post/tics.js openerQuota); absent → the G9 first-word quota on `firstWords`
  * @property {import('./forms').JoinSep|null} [joinSep]  G10: how the person joins two sentences in one message
  *   (post/forms.js joinSepOf of stats.joins): a long continuation joined to the message before it (joinLongContinuations)
+ * @property {import('./endmarks').FinalMarks|null} [finalMarks]  G11: the person's final marks (period, « ! », « … », none)
+ *   and their spellings (post/endmarks.js finalMarkTable): each message's final mark is drawn at those shares
+ * @property {readonly import('./emotealone').EmoteAlone[]} [emoteAlone]  G11: the person's emote-alone replies
+ *   (post/emotealone.js): the emote alone a reply in words becomes under a plan that drew one
  */
 
 /** Pseudo-replies at the overall rate added to each ctxType cell of RealRates.byCtx. */
@@ -184,7 +188,22 @@ const RATE_HALF_LIFE_MS = 540 * 86_400_000;
  * @property {boolean} [noLineDrop]  G8 repair 2: no formula line drop (dropFormulaLines; the second pass after one)
  * @property {boolean} [forceCut]  G10: the composer's noCommit last resort — a formula over quota that neither its
  *   sentence nor its message can take away is cut out of its line (forceCutFormulas) rather than rejecting the candidate
+ * @property {boolean} [realShort]  G11: the candidate is one of the person's own habitual short replies (the composer's
+ *   last resort, post/fallback.js): no mined-tic quota, and a formula is held to the A12.2 gate's strict reading
+ *   (realShortAllowance) instead of its quota — the repeat / echo rules and the short-reply cap hold
  */
+
+/**
+ * G11 (G10 REPORT §4: the short last resort was itself rejected): the uses of a formula a real short reply of the person may
+ * bring the history to — the A12.2 gate's strict reading, floor(2 × rate × n) (eval/formulas.js strictMax): the exemption
+ * from the quota never takes the run over the canary gate.
+ * @param {number} rate  real rate per message
+ * @param {number} n
+ */
+function realShortAllowance(rate, n) {
+  const r = Number.isFinite(rate) ? Math.max(0, rate) : 0;
+  return Math.floor(FIRST_USE_RATIO * r * n + 1e-9);
+}
 
 /**
  * The real rates of a person's replies (A11.1), each reply given as its lines (§6.2 text form), with its ctxType and
@@ -340,6 +359,8 @@ function repetitionCheck(lines, ctx) {
   let out = lines;
   const window = own.slice(-TIC_WINDOW);
   const history = quotaLines(own.slice(-FORMULA_WINDOW));
+  // G11: a real short reply of the person (the composer's last resort) is held to the A12.2 gate, not to the quota
+  const allowance = ctx.realShort ? realShortAllowance : formulaAllowance;
   // G8: an opener formula over quota that leaves cleanly is cut first (until none is left: a cut may reveal another)
   /** @type {string[]} */
   const openerCuts = [];
@@ -352,7 +373,7 @@ function repetitionCheck(lines, ctx) {
       if (!re || !texts.some((l) => ticHit(re, l))) continue;
       const hits = texts.filter((l) => ticHit(re, l)).length;
       const used = history.filter((o) => ticHit(re, o)).length;
-      if (used + hits <= formulaAllowance(tic.ratePerMsg, history.length + texts.length)) continue;
+      if (used + hits <= allowance(tic.ratePerMsg, history.length + texts.length)) continue;
       const stripped = stripOpener(out, re, ctx.names ?? null, { minRest: ctx.lastCall ? 1 : DISCOURSE_MIN_REST });
       if (!stripped) continue;
       out = stripped;
@@ -371,7 +392,7 @@ function repetitionCheck(lines, ctx) {
       const texts = out.filter((l) => !isGifSlot(l));
       const hits = texts.filter((l) => ticHit(re, l)).length;
       const used = history.filter((o) => ticHit(re, o)).length;
-      if (used + hits <= formulaAllowance(tic.ratePerMsg, history.length + texts.length)) continue;
+      if (used + hits <= allowance(tic.ratePerMsg, history.length + texts.length)) continue;
       const removed = tic.mode === 'remove' ? removePureTic(out, re) : null;
       if (removed) {
         out = removed;
@@ -384,6 +405,8 @@ function repetitionCheck(lines, ctx) {
       continue;
     }
     if (overQuota.length) continue;
+    // G11: a real short reply of the person is no over-played tic (the short-reply cap holds it to its own rate)
+    if (ctx.realShort) continue;
     const inWindow = window.filter((o) => ticHit(re, o)).length;
     // The candidate's own occurrence is always allowed when the window has none: with a rate of 1 % a window of
     // 40 could otherwise never hold a single one (1/41 > 1.5 %).
@@ -809,6 +832,7 @@ function withFirstCase(line, which) {
 
 module.exports = {
   repetitionCheck, removePureTic, stripOpener, openerCut, compileTic, testRe, ticHit, ticExec, untag, dropFormulaSentences, withFirstCase, realRates,
+  realShortAllowance,
   forceCutFormulas, holdsNegation, NEGATION_WORDS, holdsCommitGuard, COMMIT_GUARD_RE, opensOnSubject, SUBJECT_START_RE,
   emoteCapReached, formulasAtQuota, formulaAllowance, quotaLines, DISCOURSE_OPENERS, DISCOURSE_MIN_REST, SHORT_WINDOW,
   FORMULA_WINDOW, TIC_WINDOW, TIC_RATIO_MAX, FIRST_USE_RATIO,

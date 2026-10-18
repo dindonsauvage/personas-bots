@@ -717,6 +717,11 @@ const BALANCE_SLACK = 0.2;
  */
 const QUESTION_BALANCE_RATIO = 1.5;
 /**
+ * G11: the emote-alone draw's balance runs up to this many times the ctxType's share (no slack): an emote alone to a
+ * message the person seldom answers so (a question to them) stays rare.
+ */
+const EMOTE_BALANCE_RATIO = 2;
+/**
  * G9 repair 1: a laugh or an emoji (forms the pipeline adds when the plan draws them) a whole one behind the person's
  * share is drawn with at least this probability — the deficit is made up within a reply or two, not left to chance.
  */
@@ -729,6 +734,30 @@ const CATCH_UP_P = 0.5;
  * @property {number} emoji  of which with an emoji
  * @property {number} [question]  G9: of which with a question (a « ? »)
  */
+
+/**
+ * G11: the persona's earlier replies (the outputs grouped like formHistory) and how many of them are an emote alone (no
+ * GIF): the emote-alone balance (balancePlanForms `emoteOnly`).
+ * @param {readonly string[]|null|undefined} ownOutputs  oldest first (§6.2 text form)
+ * @param {readonly number[]|null|undefined} [ownReplyParts]
+ * @returns {{ replies: number, emote: number }}
+ */
+function emoteHistory(ownOutputs, ownReplyParts = null) {
+  const outs = ownOutputs ?? [];
+  const parts = ownReplyParts ?? [];
+  const h = { replies: 0, emote: 0 };
+  let end = outs.length;
+  let k = parts.length - 1;
+  while (end > 0) {
+    const size = k >= 0 ? Math.max(1, Math.min(end, Math.round(parts[k--]) || 1)) : 1;
+    const group = outs.slice(end - size, end).map((l) => String(l ?? '').trim()).filter(Boolean);
+    end -= size;
+    if (!group.length) continue;
+    h.replies++;
+    if (!group.some(isGifSlot) && isEmoteOnly(group)) h.emote++;
+  }
+  return h;
+}
 
 /**
  * The laugh / emoji counts of the persona's own earlier text replies: the outputs grouped into replies from the newest
@@ -819,22 +848,41 @@ function coupledDraw(drawn, p, target, u) {
  * (null: no measured share) or without a boolean draw in the plan is left as is, and so is the emoji of an emote alone.
  * G8 B: `multi` balances the plan's parts (≥ 2 or 1) over `replyParts` the same way; a plan moved to ≥ 2 draws its
  * count from partsRow's 2..4, one moved to 1 gets 1; an emote alone or a GIF plan is left as is.
+ * G11: `emoteOnly` balances the plan's emote-alone draw (A11.1) over the persona's earlier replies (`history`: emoteHistory)
+ * the same way — at most EMOTE_BALANCE_RATIO × the ctxType's share, never raised under a noCommit plan (an emote alone,
+ * a 👍, may commit as much as a « ouais »), never with a GIF; a plan moved to an emote alone is one XS message (`xsChars`)
+ * without an emoji or a question draw, one moved off it a text plan of one XS message (the planner's emote plan).
  * @template {FormPlan} P
  * @param {P} plan
  * @param {{ laugh?: FormRate|null, emoji?: FormRate|null, question?: FormRate|null, multi?: MultiRate|null,
+ *   emoteOnly?: (FormRate & { history: { replies: number, emote: number }, xsChars?: number|null })|null,
  *   replyParts?: readonly number[]|null, history: FormHistory, rng: Rng }} o  G9: `question` balanced like the others
- * @returns {{ plan: P, changed: ('laugh'|'emoji'|'question'|'multi')[] }}
+ * @returns {{ plan: P, changed: ('laugh'|'emoji'|'question'|'multi'|'emoteOnly')[] }}
  */
 function balancePlanForms(plan, o) {
-  /** @type {('laugh'|'emoji'|'question'|'multi')[]} */
+  /** @type {('laugh'|'emoji'|'question'|'multi'|'emoteOnly')[]} */
   const changed = [];
   /** @type {P} */
   let out = plan;
+  const eo = o.emoteOnly;
+  if (eo && typeof plan.emoteOnly === 'boolean' && plan.gifOk !== true) {
+    const p = balancedRate(eo.rate, eo.target, eo.history.replies, eo.history.emote, EMOTE_BALANCE_RATIO);
+    let next = coupledDraw(plan.emoteOnly, eo.rate, p, o.rng.fork('emoteOnly').u());
+    if (next && !plan.emoteOnly && plan.noCommit) next = false;
+    if (next !== plan.emoteOnly) {
+      out = next
+        ? { ...out, emoteOnly: true, bucket: 'XS', parts: 1, ...(typeof plan.emoji === 'boolean' ? { emoji: false } : {}), ...(typeof plan.question === 'boolean' ? { question: false } : {}), ...(Number.isFinite(eo.xsChars) ? { estChars: /** @type {number} */ (eo.xsChars) } : {}) }
+        : { ...out, emoteOnly: false };
+      changed.push('emoteOnly');
+    }
+  }
+  // the laugh / emoji / question / multi draws of the plan as it now stands (an emote alone has none of them)
+  if (out.emoteOnly === true && changed.includes('emoteOnly')) return { plan: out, changed };
   for (const key of /** @type {const} */ (['laugh', 'emoji', 'question'])) {
     const fr = o[key];
     const drawn = plan[key];
     if (!fr || typeof drawn !== 'boolean') continue;
-    if (key === 'emoji' && plan.emoteOnly === true) continue;
+    if (key === 'emoji' && out.emoteOnly === true) continue;
     // G9 repair 1 (G9 DEV check n° 1: one persona's plans asked a question 14 times in 25 for a real share of 0.14 — its
     // questions opened on a formula at quota, were regenerated or replaced by the last resort, the balance saw no « ? »
     // and asked again): the pipeline adds a laugh or an emoji the plan drew, never a question — the question's balance
@@ -851,7 +899,7 @@ function balancePlanForms(plan, o) {
     }
   }
   const m = o.multi;
-  if (m && o.replyParts && plan.emoteOnly !== true && plan.gifOk !== true) {
+  if (m && o.replyParts && out.emoteOnly !== true && plan.gifOk !== true) {
     const parts = o.replyParts.slice(-FORMULA_WINDOW);
     const drawn = plan.parts >= 2;
     const p = balancedRate(m.rate, m.target, parts.length, parts.filter((x) => x >= 2).length);
@@ -1162,6 +1210,24 @@ function multiAllowed(ownReplyParts, rate) {
 }
 
 /**
+ * G11 (G10 REPORT §3: one persona's replies of several messages at 0.14 for 0.37 real, 20 planned for 5 sent; G10 DEV
+ * replay of 254 cases: 52 replies of several messages sent for 78 at the persons' TRAIN shares — the model writes one line
+ * for a third of the plans of several messages, the pipeline drops a message of four in ten of the others (a formula's
+ * message, a long continuation joined, the length, an echo), the regeneration asks for one): whether the persona's replies of
+ * ≥ 2 messages are a whole reply behind the person's share over its known replies (rate × n − used ≥ 1). Then the pipeline
+ * keeps the messages the model wrote and splits one line at a natural boundary even under a plan of one message
+ * (post/pipeline.js `multi-catchup`) until the share is caught up. Unknown history or rate: false.
+ * @param {readonly number[]|null|undefined} ownReplyParts  messages of each earlier own reply, oldest first
+ * @param {number|null|undefined} rate  the person's share of replies of ≥ 2 messages (TRAIN, realRates.multi)
+ */
+function multiBehind(ownReplyParts, rate) {
+  if (!ownReplyParts?.length || typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return false;
+  const win = ownReplyParts.slice(-FORMULA_WINDOW);
+  const used = win.filter((p) => p >= 2).length;
+  return used + 1 <= Math.min(1, rate) * win.length + 1e-9;
+}
+
+/**
  * G8 repair 1: pseudo-replies at the person's multi-message rate the quota starts with (as post/echo.js ECHO_PRIOR): a
  * person at ≥ 25 % may send a reply of several messages from the first one, and over K replies the share stays within
  * 1.5 × the rate + 0.5 × MULTI_PRIOR × the rate / K.
@@ -1348,7 +1414,8 @@ function continuationsFit(lines, max) {
 
 module.exports = {
   replyStyleOf, laughPosition, emojiPosition, styleRates, planStats, applyPlanForms, drawLaugh, insertLaugh, sendableEmojis,
-  multiAllowed, formHistory, balancedRate, coupledDraw, balancePlanForms, placeEmojis, aloneShare, effectiveHalfLife,
+  multiAllowed, multiBehind, formHistory, emoteHistory, balancedRate, coupledDraw, balancePlanForms, placeEmojis, aloneShare, effectiveHalfLife,
+  EMOTE_BALANCE_RATIO,
   replyWords, balancedBucket, LENGTH_PRIOR, LENGTH_WINDOW, LENGTH_MAX_RATIO, DEFAULT_BUCKET_WORDS,
   lowerStartOf, casingKey, lowerProb, sessionCasing, casingCounts, casingTable, applySessionCasing,
   STYLE_HALF_LIFE_DAYS, STYLE_HALF_LIFE_MS, STYLE_MIN_WEIGHT, CTX_PRIOR, STATS_PRIOR, DEFAULT_LAUGH_AT, DEFAULT_EMOJI_AT,

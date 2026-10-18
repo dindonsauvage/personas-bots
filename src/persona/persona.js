@@ -23,6 +23,8 @@ const { gifRepeatRate } = require('../post/gifs');
 const { motifRate } = require('../post/motifs');
 const { bibleWords, bibleWordShare } = require('../post/lore');
 const { shortForms } = require('../post/fallback');
+const { finalMarkTable } = require('../post/endmarks');
+const { emoteAloneForms } = require('../post/emotealone');
 const { questionRates, measureVariants } = require('../post/idiolect');
 const { openerTop3, firstWordOf, insertableTics, firstWordShares, questionOpeners } = require('../post/tics');
 const { assistanteseHits, withNeDropped } = require('../post/score');
@@ -244,6 +246,10 @@ function measureRealRates(retriever) {
     comma: commaRate(lastLines),
     // G9 B: how the person's messages end (the style card's end-of-message line for a person who punctuates)
     endMarks: endMarkShares(lastLines),
+    // G11: the final mark of a message (period, « ! », « … », none) at the person's shares (post/endmarks.js)
+    finalMarks: finalMarkTable(lastLines),
+    // G11: the person's emote-alone replies, the emote a reply in words becomes under an emote-alone plan (post/emotealone.js)
+    emoteAlone: emoteAloneForms(ordered),
   };
   // G9 B: the messages of the person's last VARIANT_RECENT_DAYS days of units (ownVariants: the variants as written now)
   const newest = ordered.length ? /** @type {number} */ (ordered[ordered.length - 1].ts) : 0;

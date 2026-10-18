@@ -93,9 +93,11 @@ function shape(lines, plan, stats, flags, o = {}) {
  * opening interjection) — and the split is kept only when `accept` takes the new messages as they are (the pipeline:
  * step 5 again, untouched — no formula opening a new message over its quota, no tic left alone) and the last message does
  * not dangle. A line without such a boundary stays one message.
+ * G11 (`subjects`): last, before a clause that opens on its subject in a line without punctuation (subjectCuts: « t'as
+ * raison c'est horrible » → « t'as raison » / « c'est horrible »).
  * @param {readonly string[]} lines  the candidate (GIF slots are messages, never split)
  * @param {number} target  the messages the plan asks for (≤ what the claim reserved)
- * @param {{ accept?: (lines: string[]) => boolean, maisWords?: number, names?: ReadonlySet<string> }} [o]
+ * @param {{ accept?: (lines: string[]) => boolean, maisWords?: number, names?: ReadonlySet<string>, subjects?: boolean }} [o]
  * @returns {{ lines: string[], split: number }}
  */
 function fillParts(lines, target, o = {}) {
@@ -106,7 +108,7 @@ function fillParts(lines, target, o = {}) {
     const order = out.map((l, i) => ({ i, w: isGifSlot(l) ? -1 : countWords(l) })).filter((x) => x.w > 0).sort((a, b) => b.w - a.w || a.i - b.i);
     let done = false;
     for (const { i } of order) {
-      for (const pieces of splitsOf(out[i], o.maisWords ?? 10)) {
+      for (const pieces of splitsOf(out[i], o.maisWords ?? 10, { subjects: Boolean(o.subjects) })) {
         const next = [...out.slice(0, i), ...pieces, ...out.slice(i + 1)];
         const lastText = [...next].reverse().find((l) => !isGifSlot(l)) ?? '';
         if (endsDangling(lastText, { names: o.names })) continue;
@@ -127,9 +129,10 @@ function fillParts(lines, target, o = {}) {
  * G8 repair 2: the ways one line may become two messages, the most natural first: its sentences (two balanced groups),
  * then its best clause cut (clauseCut).
  * @param {string} line @param {number} maisWords  « mais » splits a line longer than this
+ * @param {{ subjects?: boolean }} [o]  G11: the subject cuts last (subjectCuts)
  * @returns {[string, string][]}
  */
-function splitsOf(line, maisWords) {
+function splitsOf(line, maisWords, o = {}) {
   /** @type {[string, string][]} */
   const out = [];
   const s = splitSentences(line, 2, { mais: countWords(line) > maisWords });
@@ -139,6 +142,9 @@ function splitsOf(line, maisWords) {
   // G9 (G8 REPORT §5.1: the second message is a short follow-up, not a punchline): then the line's last sentence, else
   // its last clause, as a short second message (the caller's `accept` holds it to the person's continuation length)
   for (const t of tailCuts(line)) if (!out.some(([a]) => a === t[0])) out.push(t);
+  // G11 (G10 DEV replay: the model answered a plan of several messages in one unpunctuated line in 45 % of the candidates,
+  // and fillParts split 5 % of them): before a clause opening on its subject
+  if (o.subjects) for (const t of subjectCuts(line)) if (!out.some(([a]) => a === t[0])) out.push(t);
   // each message has words (an emoji is placed by the emoji rule, never split off here), and the second does not hang
   // on the first (« Putain » / « de merde »), unless it opens on one of the connectors a message opens with
   return out.filter(([a, b]) => hasWords(a) && hasWords(b) && (!continuesPrevious(b) || CONNECTOR_START_RE.test(b)));
@@ -167,6 +173,66 @@ function tailCuts(line) {
   const conn = [...t.matchAll(CLAUSE_CONNECTOR_RE)].at(-1);
   if (conn) add(conn.index ?? 0, (conn.index ?? 0) + conn[0].length);
   return out;
+}
+
+/**
+ * G11: a clause opening on its subject inside a line (« c'est », « j'… », « t'… », « je », « tu », « t'as », « t'es », « on »,
+ * « y a », « faut », and their chat spellings) — not « il / elle » (a third person hangs on the referent before it,
+ * dangling.js CONTINUATION), not « ça » / « moi » / « toi » (a complement as often as a subject).
+ */
+const SUBJECT_START_RE = /\s+(?=(?:(?:c|j|t)['’]\p{L}|(?:c['’]?est|je|jsuis|chui|jpense|tu|tas|tes|on|ya|faut)(?![\p{L}\p{N}'’])|y\s?['’]?\s?a(?![\p{L}\p{N}])))/giu;
+/** G11: a first piece opening on a subordinating word stays with the clause after it (« si tu veux » / « je passe »). */
+const SUBORDINATE_START_RE = /^\s*(?:si|s['’]il|s['’]ils|quand|lorsque|lorsqu['’]|parce|pcq|psk|comme|puisque|puisqu['’]|m[eê]me\s+si|alors\s+que|pendant\s+que|d[eè]s\s+que|avant\s+que|pour\s+que|sans\s+que|bien\s+que|vu\s+que|tant\s+que)(?![\p{L}\p{N}])/iu;
+/**
+ * G11: the last words of a first piece that ask for the clause after it (a conjunction, a preposition, a determiner, a verb
+ * of saying or thinking: « je pense » / « on devrait » is one sentence), folded, apostrophe kept.
+ */
+const SUBJECT_CUT_LEFT_END = new Set([
+  'que', "qu'", 'qui', 'si', 'quand', 'ou', 'où', 'et', 'mais', 'donc', 'car', 'parce', 'comme', 'de', 'du', 'des', "d'", 'à', 'a',
+  'au', 'aux', 'le', 'la', 'les', 'un', 'une', 'mon', 'ton', 'son', 'pour', 'avec', 'sans', 'sur', 'dans', 'par', 'en', 'ne',
+  "n'", 'genre', 'pense', 'penses', 'pensais', 'crois', 'croyais', 'trouve', 'trouves', 'sais', 'savais', 'dis', 'dit',
+  'disais', 'vois', 'imagine', 'espere', 'espère', 'suppose', 'veux', 'voulais', 'jpense', 'jcrois', 'jsais', 'jdis',
+  'jtrouve', 'est', 'sont', 'était', 'etait', 'ai', 'as', 'avait', 'va', 'vais', 'vas', 'fait', 'faut', 'peut', 'peux', 'dois',
+  'doit', "d'ailleurs", 'ailleurs', 'enfin', 'bref', 'puis', 'alors', 'sinon', 'bon', 'ben', 'bah', 'coup', 'dcp', 'aussi',
+  'franchement', 'perso', 'après', 'apres', 'ensuite', 'même', 'meme', 'surtout', 'quoique', 'sauf', 'plutôt', 'plutot',
+]);
+/**
+ * G11 review (synthetic probes: « bon ben il » / « faut y aller », « du coup il » / « y a personne », « moi je » / « t'ai
+ * dit », « mais comment » / « tu fais ça », « franchement ça » / « c'est trop bien »): the words a first piece cannot end
+ * on either — a subject or object pronoun (the clause after it is its own verb), an interrogative word, a possessive or
+ * demonstrative determiner, and a tonic pronoun (before a subject it is one dislocated clause: « moi je… », « ça c'est… »).
+ */
+const SUBJECT_CUT_PRONOUNS = new Set([
+  'je', 'tu', 'il', 'elle', 'ils', 'elles', 'on', 'nous', 'vous', 'me', 'te', 'se', 'lui', 'leur', 'y', 'moi', 'toi', 'eux',
+  'ça', 'ca', 'cela', 'ceci', 'ce', 'cet', 'cette', 'ces', 'ma', 'ta', 'sa', 'mes', 'tes', 'ses', 'nos', 'vos', 'notre', 'votre',
+  'leurs', 'comment', 'pourquoi', 'combien', 'pk', 'pq', 'quel', 'quelle', 'quels', 'quelles', 'lequel', 'laquelle',
+  'lesquels', 'lesquelles',
+]);
+
+/**
+ * G11: the splits of a line before a clause that opens on its subject (SUBJECT_START_RE), each piece ≥ 2 words, the first
+ * not opening on a subordinating word (SUBORDINATE_START_RE) nor ending on a word that asks for the clause after it
+ * (SUBJECT_CUT_LEFT_END; G11 review: nor on a pronoun, an interrogative word or a determiner, SUBJECT_CUT_PRONOUNS) nor on a
+ * comma-free run of punctuation; the cut nearest the middle first. Lines of a punctuated
+ * person split at their marks first (splitsOf); this is the unpunctuated chat line « t'as raison c'est horrible ».
+ * @param {string} line
+ * @returns {[string, string][]}
+ */
+function subjectCuts(line) {
+  const t = line.trim();
+  if (countWords(t) < 4 || SUBORDINATE_START_RE.test(t)) return [];
+  /** @type {[string, string][]} */
+  const out = [];
+  for (const m of t.matchAll(SUBJECT_START_RE)) {
+    const i = m.index ?? 0;
+    const a = t.slice(0, i).trim();
+    const b = t.slice(i + m[0].length).trim();
+    if (countWords(a) < 2 || countWords(b) < 2 || /[,;:–—-]$/u.test(a)) continue;
+    const last = (a.split(/\s+/).pop() ?? '').toLowerCase().replace(/’/g, "'").replace(/[.!?…]+$/u, '');
+    if (SUBJECT_CUT_LEFT_END.has(last) || SUBJECT_CUT_PRONOUNS.has(last)) continue;
+    out.push([a, b]);
+  }
+  return out.sort((x, y) => Math.abs(countWords(x[0]) - countWords(x[1])) - Math.abs(countWords(y[0]) - countWords(y[1])));
 }
 
 /** @param {string} s */
@@ -465,5 +531,5 @@ function sentenceHead(line, maxWords) {
 
 module.exports = {
   shape, trimToLastSentence, fitParts, cutToBudget, splitSentences, splitClauses, clauseCut, joinText, enforceLength,
-  lengthLimit, sentenceHead, fillParts, splitsOf, tailCuts, BUCKET_UPPER, Q75, LENGTH_MARGIN,
+  lengthLimit, sentenceHead, fillParts, splitsOf, tailCuts, subjectCuts, BUCKET_UPPER, Q75, LENGTH_MARGIN,
 };

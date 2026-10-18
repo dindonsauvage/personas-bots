@@ -7,9 +7,15 @@
  * units, recency-weighted, by the ctxType they answered), tried in a weighted draw through the whole post pipeline as
  * the last call (the floor, the formula quotas and the A11.1 short-reply cap at the person's rate all hold: a form they
  * refuse is not sent). Pure functions, no I/O; the composer runs the pipeline.
+ * G11 (G10 REPORT §4: 15 of the 17 silences of the TEST verification were noCommit claims — one persona 8 of its 10 —, and
+ * the forced cut of the G10 noCommit last resort sent nothing in 30 calls): under a noCommit plan the last resort draws
+ * only the person's habitual short reactions that commit nobody (`commitFree`: a laugh, an interjection, « jsp », « on
+ * verra »… — never a yes, a no, an agreement, an availability), so that a real-life plan still gets the person's own
+ * habitual reaction rather than a silence, and never a commitment (A10.4 f).
  */
 
-const { normalizeForCompare, countWords, isGifSlot, isEmoteOnly } = require('./text');
+const { normalizeForCompare, countWords, isGifSlot, isEmoteOnly, emojiTokenRe, fold } = require('./text');
+const { laughRe } = require('./idiolect');
 
 /** Recency half-life of the short forms' weights (step 05's, as post/repetition.js realRates). */
 const SHORT_HALF_LIFE_MS = 540 * 86_400_000;
@@ -21,6 +27,8 @@ const SHORT_CTX_PRIOR = 30;
 const SHORT_MIN_COUNT = 5;
 /** Forms the fallback tries at most. */
 const SHORT_TRIES = 6;
+/** G11: under a filter (noCommit), a thin person's pool reaches down to the forms written this many times. */
+const SHORT_FILTER_MIN_COUNT = 2;
 
 /**
  * @typedef {object} ShortForms  the person's short replies
@@ -68,21 +76,70 @@ function shortForms(replies) {
 }
 
 /**
+ * G11: the words a short reaction may be made of and commit nobody to a real-life plan (folded, letters repeated three
+ * times or more written once: « ahhh » → « ah », « ptnnn » → « ptn »): interjections, swearing, surprise, a vocative of
+ * the band, a question word, « jsp ». Never a yes (« ouais », « ok », « grave », « vas-y », « chaud »…), a no (« nan »,
+ * « jpeux pas »), an availability (« j'arrive », « dispo ») nor « tkt » (« t'inquiète », I'll be there): such a form is no
+ * commit-free form. Laughs are matched apart (idiolect.js laughRe).
+ */
+const COMMIT_FREE_WORDS = new Set([
+  'ah', 'oh', 'eh', 'euh', 'heu', 'hein', 'bah', 'ben', 'beh', 'bon', 'wesh', 'wsh', 'ptn', 'putain', 'puree', 'merde', 'bordel',
+  'oula', 'oulala', 'olala', 'ouh', 'ouf', 'aie', 'hm', 'mh', 'pf', 'tiens', 'quoi', 'genre', 'serieux', 'srx', 'srs', 'wtf',
+  'omg', 'jsp', 'jpp', 'oskour', 'frr', 'frero', 'frerot', 'frere', 'gros', 'mec', 'bro', 'pourquoi', 'pk', 'pq', 'comment', 'ca',
+  'hmm', 'mmh', 'pff', 'pfff', 'roh', 'rho', 'ohlala', 'ohla', 'dingue', 'chelou', 'bizarre', 'nul', 'ouch', 'zut', 'mince',
+]);
+/**
+ * G11: whole short reactions that commit nobody although a word of theirs alone would not pass (a « pas » that is no
+ * refusal: « je sais pas » is the very answer that commits nobody), folded, punctuation and emojis out.
+ */
+const COMMIT_FREE_PHRASES = new Set([
+  'je sais pas', 'jsais pas', 'chais pas', 'chai pas', 'sais pas', 'jsais', 'chais', 'chepa', 'on verra', 'a voir', 'ca depend',
+  'ah bon', 'de quoi', 'comment ca', 'c est qui', 'c est quoi', 'c quoi', 'ah bah', 'ah ben',
+]);
+
+/** @param {string} w  a folded word @returns {string} its letters repeated three times or more written once */
+const squeeze = (w) => w.replace(/(\p{L})\1{2,}/gu, '$1');
+
+/**
+ * G11 (A10.4 f): whether a short reaction commits nobody to a real-life plan — every word a laugh or one of
+ * COMMIT_FREE_WORDS, or the whole of it one of COMMIT_FREE_PHRASES; emojis and punctuation are no words. A form with no
+ * word at all (an emote alone, a 👍) is not commit-free: it is never a short form anyway (shortForms).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function commitFree(text) {
+  const plain = String(text ?? '').replace(emojiTokenRe(), ' ');
+  const phrase = fold(plain).replace(/['’]/g, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  if (!phrase) return false;
+  if (COMMIT_FREE_PHRASES.has(phrase)) return true;
+  const laugh = new RegExp(`^(?:${laughRe(false).source})$`, 'iu');
+  return phrase.split(' ').every((w) => laugh.test(w) || COMMIT_FREE_WORDS.has(w) || COMMIT_FREE_WORDS.has(squeeze(w)));
+}
+
+/**
  * Up to `k` distinct short forms drawn without replacement at P(form | ctxType), each ctxType's shares shrunk toward
  * the overall ones (SHORT_CTX_PRIOR pseudo-replies).
+ * G11: `filter` — only the forms it accepts are drawn (the noCommit last resort: commitFree); none left → [].
  * @param {ShortForms|null|undefined} table
  * @param {string|null|undefined} ctxType
  * @param {() => number} u  uniforms in [0, 1)
  * @param {number} [k]
+ * @param {((text: string) => boolean)|null} [filter]
  * @returns {string[]}
  */
-function drawShortForms(table, ctxType, u, k = SHORT_TRIES) {
+function drawShortForms(table, ctxType, u, k = SHORT_TRIES, filter = null) {
   if (!table?.forms.length) return [];
   const n = ctxType ? table.byCtx[ctxType] ?? 0 : 0;
   // the person's habitual short replies (« ouais », « jsp », « mdr »): a form written a few times only is tied to its
   // moment (an invitation, a name), never a reaction to any message
-  const habitual = table.forms.filter((f) => f.n >= SHORT_MIN_COUNT);
-  const pool = (habitual.length ? habitual : table.forms).map((f) => ({
+  const forms = filter ? table.forms.filter((f) => filter(f.text)) : table.forms;
+  const habitual = forms.filter((f) => f.n >= SHORT_MIN_COUNT);
+  // G11: under a filter, the habitual forms; fewer than `k` of them (a person of thin data: G10 DEV replay with every claim
+  // noCommit, 2 personas silent 5 and 6 times in 30 with 1 and 2 such forms) — the forms written at least
+  // SHORT_FILTER_MIN_COUNT times (a form written once is tied to its moment)
+  const pool = (filter
+    ? (habitual.length >= k ? habitual : forms.filter((f) => f.n >= SHORT_FILTER_MIN_COUNT))
+    : habitual.length ? habitual : forms).map((f) => ({
     text: f.text,
     p: ((ctxType ? f.ctx[ctxType] ?? 0 : 0) + SHORT_CTX_PRIOR * (f.w / table.total)) / (n + SHORT_CTX_PRIOR),
   }));
@@ -103,4 +160,7 @@ function drawShortForms(table, ctxType, u, k = SHORT_TRIES) {
   return out;
 }
 
-module.exports = { shortForms, drawShortForms, SHORT_TRIES, SHORT_CTX_PRIOR, SHORT_FORMS_MAX, SHORT_MIN_COUNT };
+module.exports = {
+  shortForms, drawShortForms, commitFree, SHORT_TRIES, SHORT_CTX_PRIOR, SHORT_FORMS_MAX, SHORT_MIN_COUNT, SHORT_FILTER_MIN_COUNT,
+  COMMIT_FREE_WORDS, COMMIT_FREE_PHRASES,
+};

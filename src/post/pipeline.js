@@ -59,6 +59,13 @@
  * the person's separator, else cut (`cont-join` / `cont-cut`, forms.js joinLongContinuations); with `forceCut` (the
  * composer's noCommit last resort) an opener or a formula over quota is cut out of its line instead of rejecting
  * (`opener-forced`, `formula-forced:<id>`).
+ * G11 (G10 REPORT §3 / §4): while the persona's replies of several messages are a whole reply behind the person's TRAIN
+ * share, a text reply keeps the model's messages under a plan of one, and one of S or more may be split (`multi-catchup`,
+ * forms.js multiBehind); fillParts also splits before a clause opening on its subject (shape.js subjectCuts); a plan that
+ * drew an emote alone gets one (`emote-forced`, emotealone.js); each message's final mark
+ * (period, « ! », « … », none) is drawn at the person's TRAIN shares before the casing (`end-mark`, endmarks.js); the
+ * composer's short last resort (`realShort`) is exempt from the opener rules and the tic / formula quotas (a formula within
+ * the A12.2 gate's strict reading).
  * Selection (`selectCandidates`): a majority `[rien]` among the VALID candidates is silence (invalid ones —
  * truncated, empty, unusable reaction — abstain, AMENDMENTS A7.7); otherwise the best non-rejected candidate with
  * S ≥ threshold_P, a candidate of the form the plan drew (an emote alone, a GIF) first; no survivor → regenerate
@@ -91,7 +98,7 @@ const { parseGrammar, resolveReaction } = require('./grammar');
 const { clean } = require('./clean');
 const { shape, enforceLength, fillParts, Q75 } = require('./shape');
 const { idiolect } = require('./idiolect');
-const { repetitionCheck, formulasAtQuota, compileTic, formulaAllowance, holdsCommitGuard, FORMULA_WINDOW } = require('./repetition');
+const { repetitionCheck, formulasAtQuota, compileTic, ticHit, formulaAllowance, holdsCommitGuard, FORMULA_WINDOW } = require('./repetition');
 const { trimInventedDates } = require('./dates');
 const { anticopy } = require('./anticopy');
 const { scoreBreakdown, assistanteseHits, withNeDropped } = require('./score');
@@ -101,8 +108,10 @@ const { resolveEmojis } = require('./emojis');
 const { resolveMentions } = require('./mentions');
 const { applyTypos } = require('./typos');
 const {
-  applyPlanForms, sendableEmojis, multiAllowed, placeEmojis, applySessionCasing, joinLongContinuations, continuationsFit, joinForPerson,
+  applyPlanForms, sendableEmojis, multiAllowed, multiBehind, placeEmojis, applySessionCasing, joinLongContinuations, continuationsFit, joinForPerson,
 } = require('./forms');
+const { applyFinalMarks } = require('./endmarks');
+const { forcedEmote } = require('./emotealone');
 const { dropDangling, namesOf } = require('./dangling');
 const { motifQuota } = require('./motifs');
 const { loreQuota } = require('./lore');
@@ -172,6 +181,10 @@ const STEPS = Object.freeze([
  * @property {boolean} [forceCut]  G10: the composer's noCommit last resort — an opener formula, a formula or a rare opener
  *   over its quota is cut out of the line instead of rejecting the candidate (repetition.js forceCutFormulas, tics.js
  *   forceOpenerCut: never a negation, ≥ 2 words left); every floor rule holds as on any call
+ * @property {boolean} [realShort]  G11: the candidate is one of the person's own habitual short replies (the composer's
+ *   last resort, post/fallback.js): the opener rules (diversity, first-word / rare-opener quota), the tic added and the
+ *   mined-tic quota do not apply to it, a formula is held to the A12.2 gate's strict reading (repetition.js
+ *   realShortAllowance); the floor, the moderation, the short-reply cap and every other rule hold
  * @property {number} [regenTempBump]  generation.regenTempBump (default 0.1)
  * @property {'short'|'keep'} [regenPlan]  G8 repair 1: generation.regenPlan, the regeneration's plan (regenKeepsPlan;
  *   default 'short')
@@ -284,13 +297,36 @@ function runCandidate(raw, ctx, index = 0) {
     return invalid('empty');
   }
 
+  // G11 (G10 REPORT §3: one persona's real replies are often an emote alone, the bot's never; G10 DEV replay: 3 sent for the
+  // 7 plans that drew one — the model wrote words, too long for the plan's one XS message): a plan that drew an emote alone
+  // gets one — a candidate in words becomes the model's own emote the person sends alone, else one of the person's
+  // emote-alone replies at their TRAIN frequencies (post/emotealone.js); never under a noCommit plan (a 👍 commits as much as
+  // a « ouais »), nothing when the person has none the guild can send
+  if (/** @type {PlanA11} */ (ctx.plan).emoteOnly === true && !ctx.plan.noCommit && formOfLines(lines) === 'text') {
+    const e = forcedEmote(lines, ctx.realRates?.emoteAlone ?? null, { guildEmojis: ctx.guildEmojis ?? null, u: ctx.rng.fork('emote-alone', ctx.isRegen ? 1 : 0, index).u() });
+    if (e) {
+      lines = [e];
+      flags.add('emote-forced');
+    }
+  }
+
   // 3. shape — G7: one message when the plan asks for one or the person's multi-message quota is used up (forms.js)
-  const oneMessage = ctx.plan.parts === 1 || !multiAllowed(ctx.ownReplyParts, ctx.realRates?.multi);
+  // G11 (G10 REPORT §3: replies of several messages at 0.14 for 0.37 real for one persona; G10 DEV replay: 52 sent for 78
+  // at the TRAIN shares): while the persona's replies of several messages are a whole reply behind the person's TRAIN
+  // share (forms.js multiBehind), a text reply keeps the messages the model wrote even under a plan of one message, and
+  // one line of S or more is split at a natural boundary (fillParts) — within the claim's reserved messages (`multi-catchup`)
+  // G11 review (A10.4 f): never under a noCommit plan — the Director may cancel a claim's remaining parts at S2 (chain cap,
+  // posted cap, staleness), so lines G10 joined into one message (« je passe ce soir » + « si j'ai fini ») kept apart could
+  // send the commitment without its hedge
+  const catchUp = !ctx.realShort && !ctx.plan.noCommit && formOfPlan(/** @type {PlanA11} */ (ctx.plan)) === 'text'
+    && multiBehind(ctx.ownReplyParts, ctx.realRates?.multi);
+  const shapePlan = catchUp && ctx.plan.parts < 2 && (ctx.maxParts ?? MAX_PARTS) >= 2 ? { ...ctx.plan, parts: /** @type {2} */ (2) } : ctx.plan;
+  const oneMessage = shapePlan.parts === 1 || !multiAllowed(ctx.ownReplyParts, ctx.realRates?.multi);
   // G10 review (G9 REPORT §2 « phrases collées »: shape's joins glued two sentences with a space too): with the person's
   // separator when the stats tell it (forms.js joinForPerson), the G7 space otherwise (older stats)
   const nameSet = new Set([...namesOf([ctx.firstName, ...(ctx.labels ?? [])])].map(fold));
   const joinSep = ctx.realRates?.joinSep ?? null;
-  lines = shape(lines, ctx.plan, ctx.stats, flags, { oneMessage, maxParts: ctx.maxParts, join: joinSep ? joinForPerson(joinSep, nameSet) : null });
+  lines = shape(lines, shapePlan, ctx.stats, flags, { oneMessage, maxParts: ctx.maxParts, join: joinSep ? joinForPerson(joinSep, nameSet) : null });
   // G8 (G7 REPORT §6.1): the plan's length holds — cut at a message or sentence boundary, else rejected
   const len = enforceLength(lines, ctx.lengthBucket ?? ctx.plan.bucket);
   // G8 review: on the claim's last call a reply that cannot be cut at a message or sentence boundary is kept (a style
@@ -340,7 +376,8 @@ function runCandidate(raw, ctx, index = 0) {
     // G9: an emote may be a message of its own within the claim's reserved messages (no part of the plan)
     emojiRoom: emojiRoomOf(ctx),
     // G8: where the person's emojis sit; one message when the shape step made one; the case draw of a moved emoji's line
-    emojiAt: ctx.realRates?.emojiAt ?? null, parts: oneMessage ? 1 : ctx.plan.parts, lowerStart: ctx.stats.casing.lowerStart,
+    // G11: the messages of the multi-message catch-up (shapePlan)
+    emojiAt: ctx.realRates?.emojiAt ?? null, parts: oneMessage ? 1 : shapePlan.parts, lowerStart: ctx.stats.casing.lowerStart,
     // a laugh / an emoji step 5 would cut again (a formula at quota) is never added (only computed when one may be)
     blocked: ctx.plan.laugh === true || /** @type {PlanA11} */ (ctx.plan).emoji === true
       ? formulasAtQuota(ctx.ownOutputs ?? [], ctx.lexicon).map((t) => compileTic(t.regex)).filter((re) => re !== null)
@@ -369,6 +406,8 @@ function runCandidate(raw, ctx, index = 0) {
   const rep = repetitionCheck(lines, {
     ownOutputs: ctx.ownOutputs, channelTexts: ctx.channelTexts, recentTexts: ctx.recentTexts, twinTexts: ctx.twinTexts,
     lexicon: ctx.lexicon, realRates: ctx.realRates, names, lastCall: Boolean(ctx.isRegen), forceCut: Boolean(ctx.forceCut),
+    // G11: a real short reply of the person (the last resort): no tic quota, formulas within the A12.2 gate
+    realShort: Boolean(ctx.realShort),
   });
   lines = rep.lines;
   // G10: the noCommit last resort cut a formula out of its line (repetition.js forceCutFormulas; data ids)
@@ -464,8 +503,9 @@ function runCandidate(raw, ctx, index = 0) {
     return !r.reject && !r.openerCuts?.length && r.lines.length === ls.length && r.lines.every((l, i) => l === ls[i]);
   };
   // G8 B: a tic the persona uses below the person's real rate (an interjection, a name in front: post/tics.js)
+  // G11: never into one of the person's own short replies (the last resort sends it as the person wrote it)
   const folded = new Set([...names].map(fold));
-  const ins = insertTic(lines, {
+  const ins = ctx.realShort ? { lines, added: null } : insertTic(lines, {
     tics: ctx.realRates?.insertTics ?? null, ownOutputs: ctx.ownOutputs, personaKey: ctx.lexicon?.personId ?? ctx.firstName,
     addressee: ctx.addressee ?? null, names: folded, accept: passesStep5,
   });
@@ -474,7 +514,9 @@ function runCandidate(raw, ctx, index = 0) {
     lines = ins.lines;
   }
   // G8 B: no first word over-used against the person's top-3 share (cut when it leaves cleanly)
-  const od = openerDiversity(lines, {
+  // G11 (G10 REPORT §4: one persona's short last resort rejected by the rare-opener rule, 2 silences): the opener rules
+  // never judge one of the person's own short replies
+  const od = ctx.realShort ? { lines, reject: false, cut: false, kept: false } : openerDiversity(lines, {
     ownOutputs: ctx.ownOutputs, top3: ctx.realRates?.openerTop3 ?? null, names: folded, lastCall: Boolean(ctx.isRegen),
     accept: passesStep5,
   });
@@ -489,7 +531,8 @@ function runCandidate(raw, ctx, index = 0) {
   // (`opener-rare`, a short reaction then the composer's last resort), on the last call too; the noCommit last resort
   // (`forceCut`) cuts it instead (post/tics.js openerQuota)
   const table = ctx.realRates?.openers ?? null;
-  const ow = table
+  const ow = ctx.realShort ? { lines, reject: false, cut: 0, forced: 0, kept: false }
+    : table
     ? openerQuota(lines, {
       ownOutputs: ctx.ownOutputs, table, names: folded, lastCall: Boolean(ctx.isRegen), force: Boolean(ctx.forceCut), accept: passesStep5,
       // a person's name or alias in front (the people of the server): the person spoken to, no opener tic
@@ -517,17 +560,35 @@ function runCandidate(raw, ctx, index = 0) {
   // G8 repair 2: the plan's messages hold — a reply in fewer messages than the plan asks (within what the claim
   // reserved and the multi-message quota) is split at a sentence end or a clause boundary whose new messages pass step 5
   // untouched (shape.js fillParts)
-  const wanted = oneMessage ? 1 : Math.min(MAX_PARTS, ctx.plan.parts, ctx.maxParts ?? MAX_PARTS);
+  // G11: the messages of the multi-message catch-up too (shapePlan) — never a split of a plan of 1–3 words the model wrote
+  // in one line (G8 repair 2: such splits never read as the person's)
+  const wanted = oneMessage || (shapePlan !== ctx.plan && ctx.plan.bucket === 'XS') ? 1
+    : Math.min(MAX_PARTS, shapePlan.parts, ctx.maxParts ?? MAX_PARTS);
   if (wanted >= 2 && lines.length < wanted) {
     // a new message must also keep clear of the echo line rule (a piece made only of the other's words)
     // G9: and no new message longer than the person's continuations (a split never makes a setup and its punchline)
     const accept = (/** @type {string[]} */ ls) => passesStep5(ls) && !echoBudget(ls, ctx.lastText, {}).lineCut
       && continuationsFit(ls, ctx.realRates?.contMax ?? null);
-    const fp = fillParts(lines, wanted, { accept, maisWords: ctx.stats.length.words[Q75] ?? 10, names });
+    // G11: and before a clause opening on its subject in an unpunctuated line (shape.js subjectCuts)
+    // G11 review (A10.4 f): not under a noCommit plan — « je passe ce soir » / « on verra » would put the hedge in a later
+    // message the Director may cancel (S2); the G8 / G9 splits stay as in G10
+    const fp = fillParts(lines, wanted, { accept, maisWords: ctx.stats.length.words[Q75] ?? 10, names, subjects: !ctx.plan.noCommit });
     if (fp.split) {
       flags.add('parts-split');
       lines = fp.lines;
     }
+  }
+  // G11: a reply of several messages the catch-up kept or made under a plan of one (a trace: no text)
+  if (shapePlan !== ctx.plan && lines.filter((l) => !isGifSlot(l)).length >= 2) flags.add('multi-catchup');
+  // G11 (G10 REPORT §3: one persona's final period on 50 of 72 lines for 27 of 71 real, « ! » 2 for 25, « … » 0 for 13):
+  // each message's final mark drawn at the person's TRAIN shares (post/endmarks.js), when it brings no formula the lines
+  // did not hold (the quotas ran on the lines as they were)
+  const fm = applyFinalMarks(lines, ctx.realRates?.finalMarks ?? null, ctx.rng.fork('final-marks', regen, index), {
+    accept: (ls) => noNewFormula(lines, ls, ctx.lexicon ?? null), ownOutputs: ctx.ownOutputs ?? null,
+  });
+  if (fm.changed) {
+    flags.add('end-mark');
+    lines = fm.lines;
   }
   // G8 B: the session casing, last (nothing after this moves a message's first letter)
   if (ctx.casing?.model) lines = applySessionCasing(lines, ctx.casing, ctx.rng.fork('casing', regen, index));
@@ -586,6 +647,25 @@ function assistanteseQuota(lines, pre, ctx) {
     return { lines: kept, reject: false, cut: true };
   }
   return { lines, reject: true, cut: false };
+}
+
+/**
+ * G11: whether `next` holds no formula (a lexicon tic with a `mode`) on a message that `prev` did not already hold it on —
+ * the final-mark draw (post/endmarks.js) never brings a formula the quotas did not see (a formula written with a « ! » or a
+ * « … »). Same number of messages expected; otherwise false.
+ * @param {readonly string[]} prev @param {readonly string[]} next @param {import('../types').Lexicon|null} lexicon
+ */
+function noNewFormula(prev, next, lexicon) {
+  if (prev.length !== next.length) return false;
+  for (const t of lexicon?.tics ?? []) {
+    if (!t.mode) continue;
+    const re = compileTic(t.regex);
+    if (!re) continue;
+    for (let i = 0; i < next.length; i++) {
+      if (next[i] !== prev[i] && !isGifSlot(next[i]) && ticHit(re, next[i]) && !ticHit(re, prev[i])) return false;
+    }
+  }
+  return true;
 }
 
 /**

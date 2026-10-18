@@ -90,9 +90,10 @@ const {
  * message dropped. G9: a formula's sentence dropped, a recurring motif's or a bible word's message dropped, a long
  * continuation joined, an over-used first word cut or kept, the drawn emoji swapped in or added. G9 repair 2: a motif's
  * or a bible word's sentence dropped. G10: a long continuation cut (no separator), a rare opener or a formula cut by the
- * noCommit last resort.
+ * noCommit last resort. G11: a reply of several messages kept or made by the multi-message catch-up, an emote alone the
+ * plan drew put in place of words, a final mark drawn at the person's shares.
  */
-const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$|formula-sentence$|motif-line$|lore-line$|motif-sentence$|lore-sentence$|cont-join$|opener-word-cut$|opener-word-kept$|emoji-swap$|emoji-add$|cont-cut$|opener-forced$|formula-forced:)/;
+const G8_FLAG = /^(?:opener:|tic-add:|emoji-moved$|echo-line$|echo-cut$|long-cut$|long-kept$|assistantese-cut$|opener-div-cut$|opener-div-kept$|clause-split$|formula-line:|date-cut$|tic-cut$|parts-split$|laugh-cut$|laugh-only$|laugh-kept$|dangling$|formula-sentence$|motif-line$|lore-line$|motif-sentence$|lore-sentence$|cont-join$|opener-word-cut$|opener-word-kept$|emoji-swap$|emoji-add$|cont-cut$|opener-forced$|formula-forced:|multi-catchup$|emote-forced$|end-mark$)/;
 
 const ENGAGED_MS = 45 * 60_000;
 const BURST_TURNS = 10;
@@ -143,6 +144,32 @@ function parseArgs(argv) {
 function evalConfig(file, dataDir, sets = []) {
   const profile = path.join(dataDir, 'config-pipeline.json');
   return applyOverrides(simGlobalConfig(file ?? (fs.existsSync(profile) ? profile : null), { dryRun: true }), sets);
+}
+
+/**
+ * G11 review (FIX11B: the default run config, data/config-pipeline.json, has no personaScales while the live config gives
+ * two personas `lengthShift -1` — a run made with it measures them without their live length knob, and a v1 / v2
+ * comparison of them measures nothing): the evaluated personas whose length knob in the run's config (before any overlay)
+ * is not the live config's. Only the `personaScales` key of `<data>/config.json` is read (the file holds the v1 key: never
+ * copied, never printed). [] without a readable live config.
+ * @param {GlobalConfig} global  the run's config, before the overlay
+ * @param {string} dataDir
+ * @param {readonly string[]} personaIds
+ * @returns {{ personaId: string, run: number, live: number }[]}
+ */
+function lengthShiftDrift(global, dataDir, personaIds) {
+  /** @type {Record<string, { lengthShift?: number }>} */
+  let live;
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8').replace(/^﻿/, ''));
+    live = raw && typeof raw.personaScales === 'object' && raw.personaScales ? raw.personaScales : {};
+  } catch {
+    return [];
+  }
+  const run = /** @type {Record<string, { lengthShift?: number }>} */ (global.personaScales ?? {});
+  return personaIds
+    .map((id) => ({ personaId: id, run: Number(run[id]?.lengthShift ?? 0), live: Number(live[id]?.lengthShift ?? 0) }))
+    .filter((d) => d.run !== d.live);
 }
 
 /**
@@ -466,11 +493,12 @@ async function composeCase(kase, world, env, ownOutputs = [], ownReplyParts = nu
         // G8 B: the parts the composer asked for (after the multi-message balance), as the laugh / emoji enforced; G8
         // repair 2: the bucket after the length balance
         ctxType: plan.ctxType, bucket: forms?.bucket ?? plan.bucket, parts: forms?.parts ?? plan.parts, laugh: forms?.laugh ?? plan.laugh, gifOk: plan.gifOk, noCommit: plan.noCommit,
-        // the A11.1 draw (REPORT2 §4e): null when the persona has no index (no measured rate, no draw)
-        emoteOnly: /** @type {{ emoteOnly?: boolean }} */ (plan).emoteOnly ?? null,
+        // the A11.1 draw (REPORT2 §4e): null when the persona has no index (no measured rate, no draw); G11: after the
+        // composer's emote-alone balance and the A11.1 cap (the planner's own in `drawn`)
+        emoteOnly: typeof forms?.emoteOnly === 'boolean' ? forms.emoteOnly : /** @type {{ emoteOnly?: boolean }} */ (plan).emoteOnly ?? null,
         // G7: the emoji draw (null without a measured rate)
         emoji: forms ? forms.emoji : plan.emoji ?? null,
-        ...(changed.length ? { drawn: { laugh: plan.laugh, emoji: plan.emoji ?? null, parts: plan.parts, bucket: plan.bucket } } : {}),
+        ...(changed.length ? { drawn: { laugh: plan.laugh, emoji: plan.emoji ?? null, emoteOnly: /** @type {{ emoteOnly?: boolean }} */ (plan).emoteOnly ?? null, parts: plan.parts, bucket: plan.bucket } } : {}),
         oracle: env.oraclePlan,
       },
       scores: {
@@ -565,7 +593,14 @@ async function generate(a, o = {}) {
   const overrides = [...(a.set ?? [])];
   // G10: the overlay (eval/overlay.js), checked before anything is written; its personaScales go into the run's config
   const overlay = a.overlay ? readOverlay(a.overlay) : null;
-  const global = overlayGlobal(evalConfig(a.config, dataDir, overrides), overlay);
+  const runConfig = evalConfig(a.config, dataDir, overrides);
+  const global = overlayGlobal(runConfig, overlay);
+  // G11 review (FIX11B): a run config whose length knobs are not the live config's is told (the overlay applies after it)
+  // and recorded in run.json — a v1 run made with the default config is not « the current data » for those personas
+  const drift = lengthShiftDrift(runConfig, dataDir, personas.map((p) => p.personaId));
+  if (drift.length) {
+    out(`ATTENTION : lengthShift de la config du run différent de data/config.json pour ${drift.map((d) => `${d.personaId} (run ${d.run}, live ${d.live})`).join(', ')} — pour mesurer l'état live, passez une --config qui porte les personaScales de data/config.json${overlay ? ' (l\'overlay s\'applique ensuite)' : ''}`);
+  }
   const log = createLogger({ level: a.logLevel, sink: (line) => process.stderr.write(`${line}\n`) });
   const dir = runDirOf(dataDir, /** @type {string} */ (a.name));
   fs.mkdirSync(dir, { recursive: true });
@@ -692,6 +727,10 @@ async function generate(a, o = {}) {
     overrides,
     // G10: the overlay's paths and hash (never its content)
     overlay: overlay ? { dir: overlay.dir, hash: overlay.hash, files: overlay.files } : null,
+    // G11 review: each persona's length knob as the run used it (overlay included), and where the run config's differed
+    // from the live config's (lengthShiftDrift)
+    lengthShift: Object.fromEntries(personas.map((p) => [p.personaId, Number(global.personaScales?.[p.personaId]?.lengthShift ?? 0)])),
+    lengthShiftDrift: drift,
     index: 'eval',
     routes: { reply: global.llm.routes.reply, replyAddressed: global.llm.routes.replyAddressed },
     models,
@@ -722,7 +761,7 @@ async function main(argv) {
 
 module.exports = {
   parseArgs, generate, composeCase, ownOutputsBefore, ownReplyPartsBefore, loadCases, makeLlm, evalConfig, applyOverrides, personaWorld, corpusEmojis,
-  turnsById, main,
+  turnsById, main, lengthShiftDrift,
 };
 
 runCli(module, main);

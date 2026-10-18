@@ -45,11 +45,11 @@ const { keyText } = require('./retrieval');
 const { formOfPlan, countWords } = require('../post/text');
 const { lengthLimit, BUCKET_UPPER } = require('../post/shape');
 const { emoteCapReached, formulasAtQuota, compileTic, ticHit, FORMULA_WINDOW, TIC_WINDOW } = require('../post/repetition');
-const { balancePlanForms, formHistory, sessionCasing, balancedBucket, replyWords, DEFAULT_BUCKET_WORDS } = require('../post/forms');
+const { balancePlanForms, formHistory, emoteHistory, sessionCasing, balancedBucket, replyWords, DEFAULT_BUCKET_WORDS } = require('../post/forms');
 const { recordEcho } = require('../post/echo');
 const { motifsAtQuota } = require('../post/motifs');
 const { openersAtQuota, rareOpenersAtQuota, OPENER_HINT } = require('../post/tics');
-const { drawShortForms } = require('../post/fallback');
+const { drawShortForms, commitFree } = require('../post/fallback');
 const { laughRe } = require('../post/idiolect');
 const { drawEmoji } = require('../core/reactions');
 const { replyFormRates, bucketProbs, shiftBuckets, drawIndex, BUCKETS } = require('./planner');
@@ -302,7 +302,7 @@ function recentlyWritten(atQuota, ownOutputs) {
  * @property {boolean} [fallbackFirst]  G8 repair 2: the sent reply is the first answer, judged again by the last call's
  *   rules once the regeneration left no survivor (its post meta is the last of `post`, `fallback: true`)
  * @property {{ session: number, lower: number, model: boolean }} [casing]  G8 B: the session casing's history (counts)
- * @property {{ laugh: boolean|null, emoji: boolean|null, question?: boolean|null, parts?: number, bucket?: import('../types').Bucket, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
+ * @property {{ laugh: boolean|null, emoji: boolean|null, emoteOnly?: boolean|null, question?: boolean|null, parts?: number, bucket?: import('../types').Bucket, balanced: string[] }} [forms]  G7 repair 1: the laugh / emoji
  *   draws the post pipeline enforced (after the balance) and which of them the balance changed
  */
 
@@ -729,6 +729,8 @@ async function composeInner(claim, deps, meta) {
   meta.forms = {
     laugh: typeof basePlan.laugh === 'boolean' ? basePlan.laugh : null,
     emoji: typeof basePlan.emoji === 'boolean' ? basePlan.emoji : null,
+    // G11: the emote-alone draw after its balance and the A11.1 cap (absent without a draw: no measured rate)
+    ...(typeof basePlan.emoteOnly === 'boolean' ? { emoteOnly: basePlan.emoteOnly } : {}),
     question: typeof basePlan.question === 'boolean' ? basePlan.question : null,
     // G8 B: the messages the plan asks for, after the multi-message balance
     parts: basePlan.parts,
@@ -873,24 +875,34 @@ async function composeInner(claim, deps, meta) {
    * quotas and the person's short-reply cap hold; never after a reply the floor or the moderation refused. None passes:
    * an addressed claim reacts with one of the person's reaction emojis for the message (Director: a reaction on the
    * anchor), any other is silent.
+   * G11: the short form is the person's own habitual reaction — exempt from the opener rules and the tic / formula
+   * quotas (a formula within the A12.2 gate's strict reading); under noCommit, after the forced cut (noCommitCut), only the
+   * forms that commit nobody (post/fallback.js commitFree), and never a reaction.
    * @returns {Promise<ComposeResult|null>}
    */
   const lastResort = async () => {
     const refused = meta.post.some((p) => p.candidates.some((c) => String(c.reject ?? '').startsWith('safety'))
       || p.blocked.some((b) => b.startsWith('moderation')));
     if (refused) return null;
-    // G9 review: the last resort is no LLM call, so nothing reads the plan's noCommit cue — a habitual « ouais » or a 👍 to
-    // « tu viens ce soir ? » would commit the real person (A10.4 f): silence. An opener (initiative) has nobody waiting:
-    // silence rather than a stray « mdr » out of nowhere
+    // G9 review: an opener (initiative) has nobody waiting: silence rather than a stray « mdr » out of nowhere
     if (claim.kind === 'initiative') return null;
     // G10 (G9 REPORT §3: the 3 silences of the TEST verification, noCommit claims whose answers held an opener or a
     // formula over its quota): the answers written under the noCommit cue, with that opener / formula cut (noCommitCut)
-    if (claim.plan.noCommit || plan.noCommit) return noCommitCut();
+    const noCommit = Boolean(claim.plan.noCommit || plan.noCommit);
+    if (noCommit) {
+      const cut = await noCommitCut();
+      if (cut) return cut;
+    }
     const r = deps.rng.fork('short-fallback', claim.id);
     // G9 repair 1 (G9 DEV check n° 1: a persona's laughs at 3 in 24 replies for 1.9 due, one of them a short form « mdr »
     // under a plan that drew no laugh): the forms that agree with the plan's laugh draw first (the balanced one), the
     // others after them — a laugh still answers when nothing else passes
-    const drawnForms = drawShortForms(persona.shortForms ?? null, plan.ctxType, () => r.u());
+    // G11 (G10 REPORT §4: 15 of the TEST verification's 17 silences were noCommit claims, one persona 8 of its 10; the forced
+    // cut sent nothing in 30 calls): the last resort is no LLM call, so nothing reads the noCommit cue — a habitual « ouais »
+    // or a 👍 to « tu viens ce soir ? » would commit the real person (A10.4 f, G9 review): under noCommit only the person's
+    // habitual reactions that commit nobody are drawn (post/fallback.js commitFree: a laugh, an interjection, « jsp »), and
+    // no reaction follows
+    const drawnForms = drawShortForms(persona.shortForms ?? null, plan.ctxType, () => r.u(), undefined, noCommit ? commitFree : null);
     const laughOk = (/** @type {string} */ t) => typeof plan.laugh !== 'boolean' || laughRe(true).test(t) === plan.laugh;
     for (const text of [...drawnForms.filter(laughOk), ...drawnForms.filter((t) => !laughOk(t))]) {
       /** @type {PlanForm} */
@@ -899,17 +911,21 @@ async function composeInner(claim, deps, meta) {
         estChars: persona.stats.length?.medianCharsByBucket?.XS ?? post.plan.estChars,
       };
       delete fbPlan.question;
-      const res = await postProcess([text], { ...post, isRegen: true, plan: fbPlan, lengthBucket: 'XS' });
+      // G11 (G10 REPORT §4: one persona's short last resort was itself rejected by the rare-opener rule): the person's own
+      // habitual reaction is exempt from the opener rules and the tic / formula quotas (`realShort`: a formula within the
+      // A12.2 gate's strict reading still), the floor, the moderation and the short-reply cap at the person's rate hold
+      const res = await postProcess([text], { ...post, isRegen: true, plan: fbPlan, lengthBucket: 'XS', realShort: true });
       // G9 review (A7.7): the moderation unavailable is an immediate silence, never retried on the next short form
       if (res.kind === 'silence' && res.reason === 'moderation-unavailable') return { kind: 'silence', reason: res.reason };
       if (res.kind !== 'speak') continue;
       meta.post.push({ ...res.meta, shortFallback: true });
       meta.fallbackShort = true;
       // the forms the pipeline enforced on the reply sent (the eval records them)
-      if (meta.forms) meta.forms = { ...meta.forms, laugh: fbPlan.laugh, emoji: false, parts: 1, bucket: 'XS', balanced: [...meta.forms.balanced, 'short-fallback'] };
+      if (meta.forms) meta.forms = { ...meta.forms, laugh: fbPlan.laugh, emoji: false, ...(meta.forms.emoteOnly === true ? { emoteOnly: false } : {}), parts: 1, bucket: 'XS', balanced: [...meta.forms.balanced, 'short-fallback'] };
       return { kind: 'speak', parts: res.parts, candidateScore: res.candidateScore };
     }
-    if (claim.cond !== 'addressed') return null;
+    // a reaction (a 👍) may commit as much as a « ouais »: never under noCommit (G9 review)
+    if (claim.cond !== 'addressed' || noCommit) return null;
     const st = persona.stats.reactions;
     const cls = st?.byClass[deps.reactClass ?? 'other'] ?? st?.byClass.other;
     const emojis = (cls?.emojis ?? []).filter((e) => {
@@ -1123,12 +1139,23 @@ function balanceForms(plan, persona, ctx, rng, o = {}) {
   const multi = o.multi !== false && Array.isArray(row) && row.length >= 2 && typeof multiTarget === 'number' && Number.isFinite(multiTarget)
     ? { rate: row.slice(1).reduce((s, x) => s + (x > 0 ? x : 0), 0) / Math.max(1e-9, row.reduce((s, x) => s + (x > 0 ? x : 0), 0)), target: multiTarget, partsRow: row }
     : null;
+  // G11 (G10 REPORT §3: one persona's real replies are often an emote alone, the bot's never): the emote-alone draw balanced
+  // too — the planner's P(emote alone | no GIF) for the ctxType, the person's overall share of such replies (TRAIN)
+  const emoteTarget = /** @type {{ emoteOnly?: number }} */ (overall).emoteOnly;
+  const emoteRate = cell.emoteOnly === null ? null : Math.min(1, cell.emoteOnly / Math.max(1e-9, 1 - Math.min(cell.gif ?? 0, 0.99)));
+  const emoteOnly = o.multi !== false && emoteRate !== null && typeof emoteTarget === 'number' && Number.isFinite(emoteTarget)
+    ? {
+      rate: emoteRate, target: emoteTarget, history: emoteHistory(ctx.ownOutputs, ctx.ownReplyParts),
+      xsChars: persona.stats.length?.medianCharsByBucket?.XS ?? null,
+    }
+    : null;
   const forms = balancePlanForms(plan, {
     laugh: fr(cell.laugh, overall.laugh),
     emoji: fr(cell.emoji, overall.emoji),
     // G9: the question draw, balanced like the laugh / emoji ones
     question: fr(cell.question, /** @type {{ question?: number }} */ (overall).question),
     multi,
+    emoteOnly,
     replyParts: ctx.ownReplyParts,
     history: formHistory(ctx.ownOutputs, ctx.ownReplyParts),
     rng,

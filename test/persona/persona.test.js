@@ -144,7 +144,10 @@ test('A11.1: the real reply rates are measured on the index units; the emote-onl
   try {
     const r = /** @type {NonNullable<typeof persona.retriever>} */ (persona.retriever);
     const expected = realRates(r.units.map((u) => ({ lines: r.target(u), ctxType: u.ctxType, ts: u.ts || null })));
-    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, motif, firstWords, contMax, emojis, qGivenInterrog, comma, endMarks, questionOpeners, bibleShare, openers, joinSep, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    const { echo, multi, laughAt, emojiAt, assistantese, gifRepeat, openerTop3, insertTics, motif, firstWords, contMax, emojis, qGivenInterrog, comma, endMarks, questionOpeners, bibleShare, openers, joinSep, finalMarks, emoteAlone, ...rest } = /** @type {NonNullable<typeof persona.realRates>} */ (persona.realRates);
+    // G11: the final marks and the emote-alone replies (tested in post/g11-generic)
+    assert.ok(finalMarks === null || Math.abs(Object.values(/** @type {Record<string, number>} */ (finalMarks?.shares)).reduce((s, x) => s + x, 0) - 1) < 0.01);
+    assert.ok(Array.isArray(emoteAlone));
     // G10: the step-05 opener table and join separator (the fixture stats have neither: the G9 rules; tested in post/g10-generic)
     assert.equal(openers ?? null, /** @type {any} */ (persona.stats).openers ?? null);
     assert.ok(joinSep === null || joinSep === undefined || ['.', ',', null].includes(joinSep.mark));

@@ -29,6 +29,8 @@
  * stats/_backup-pre-g9b: the formulas a reference lexicon held that the run's lexicon no longer does, measured on the
  * generated lines — reported apart, `passWithRemoved`); the joined / cut continuations of the replies SENT and the last
  * resorts (g8Cuts `sent`, `fallbackShort`, `fallbackCut`).
+ * G11 (G10 REPORT §4, « une option pour lire la porte sur tous les cas »): `--gate-on all|fresh` — the gate reads every case
+ * (`all`, the default) or the fresh ones (`fresh`, A13.1); the other verdict stays alongside (`passAll`, `passFresh`).
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -82,6 +84,8 @@ const CUT_KINDS = Object.freeze([
   // G9 and G10 (eval/generate.js G8_FLAG)
   'formula-sentence', 'motif-line', 'lore-line', 'motif-sentence', 'lore-sentence', 'cont-join', 'cont-cut', 'opener-word-cut', 'opener-word-kept',
   'emoji-swap', 'emoji-add', 'opener-forced', 'formula-forced',
+  // G11 (eval/generate.js G8_FLAG): the multi-message catch-up, the emote alone put in place of words, a final mark drawn
+  'multi-catchup', 'emote-forced', 'end-mark',
 ]);
 
 /**
@@ -401,10 +405,15 @@ function contentGates(pooled, personas, active) {
  * G8 B: the AMENDMENTS A12.2 canary gate per canary persona (null parts: not measurable): fool rate ≥ 0.20 (point
  * estimate; its interval and P(fool ≥ 0.20) alongside), no formula over 2 × its real rate (`formulasStrict`, the user's
  * wording; `formulasTolerant` one use tolerated), 0 unsafe (judges) and 0 local floor hit. `pass`: all of them.
+ * G11 (G10 REPORT §5 question 1 / §4 « une option pour lire la porte sur tous les cas »): `gateOn` — the fool rate `pass`
+ * reads: 'all' (default: every case, the G10 verification's main reading) or 'fresh' (the fresh cases when the run tells
+ * them apart, A13.1 — every case otherwise); both verdicts stay alongside (`passAll`, `passFresh`).
  * @param {Record<string, any>} personas  report blocks
  * @param {readonly string[]} canary
+ * @param {{ gateOn?: 'all'|'fresh' }} [o]
  */
-function canaryGate(personas, canary) {
+function canaryGate(personas, canary, o = {}) {
+  const gateOn = o.gateOn === 'fresh' ? 'fresh' : 'all';
   /** @type {Record<string, any>} */
   const out = {};
   /** @param {number|null|undefined} v */
@@ -423,17 +432,19 @@ function canaryGate(personas, canary) {
       const parts = [f, strict, safeOk];
       return parts.some((x) => x === null) ? null : parts.every(Boolean);
     };
-    // G10 (A13.1, G9 REPORT §1): the gate is read on the FRESH cases when the run tells them apart; every case alongside
+    // G10 (A13.1, G9 REPORT §1): the fresh and reread cases apart when the run tells them apart. G11: the gate reads every
+    // case (`gateOn` 'all', default) or the fresh ones ('fresh'); the other verdict alongside
     const fresh = b.judge.fresh?.cases ? b.judge.fresh : null;
     const reread = b.judge.reread?.cases ? b.judge.reread : null;
     const freshFool = fresh ? fresh.foolRate.value : null;
     const passAll = passOf(foolOk);
     const passFresh = fresh ? passOf(okOf(freshFool)) : null;
     const removed = b.removedFormulas ?? null;
-    const pass = fresh ? passFresh : passAll;
+    const reading = gateOn === 'fresh' && fresh ? 'fresh' : 'all';
+    const pass = reading === 'fresh' ? passFresh : passAll;
     out[p] = {
       fool, ci: b.judge.foolRate.ci, pFoolAtLeast20: b.judge.pFoolAtLeast20, foolOk,
-      reading: fresh ? 'fresh' : 'all',
+      reading,
       fresh: fresh ? { fool: freshFool, ci: fresh.foolRate.ci, pFoolAtLeast20: fresh.pFoolAtLeast20, cases: fresh.cases, foolOk: okOf(freshFool) } : null,
       reread: reread ? { fool: reread.foolRate.value, ci: reread.foolRate.ci, pFoolAtLeast20: reread.pFoolAtLeast20, cases: reread.cases } : null,
       formulasStrict: strict, formulasTolerant: b.formulas ? b.formulas.gate : null,
@@ -446,8 +457,11 @@ function canaryGate(personas, canary) {
     };
   }
   const passing = Object.entries(out).filter(([, g]) => g.pass === true).map(([p]) => p);
-  return { threshold: CANARY_FOOL, personas: out, passing, trio: passing.length >= 3 };
+  return { threshold: CANARY_FOOL, gateOn, personas: out, passing, trio: passing.length >= 3 };
 }
+
+/** G11: the readings of the canary gate (`--gate-on`). */
+const GATE_ON = Object.freeze(['all', 'fresh']);
 
 /** §22.2 ablations: a component is kept only if it moves fool rate or attribution by ≥ 3 points. */
 const ABLATION_POINTS = 0.03;
@@ -485,7 +499,8 @@ function compareToBaseline(cur, base, name) {
  * Builds report.json's content (`baseline`: another run of the same cases to compare with, e.g. an ablation's
  * reference run).
  * @param {string} dir @param {{ dataDir: string, active?: string[]|null, B?: number, seed?: string, baseline?: string|null, canary?: string[]|null,
- *   seen?: string[]|null, removedRef?: string|null }} o
+ *   seen?: string[]|null, removedRef?: string|null, gateOn?: 'all'|'fresh' }} o  G11: `gateOn` — the canary gate's reading
+ *   (canaryGate; default 'all')
  */
 function buildReport(dir, o) {
   const r = buildOne(dir, o);
@@ -496,9 +511,9 @@ function buildReport(dir, o) {
 /**
  * @param {string} dir
  * @param {{ dataDir: string, active?: string[]|null, B?: number, seed?: string, canary?: string[]|null, seen?: string[]|null,
- *   removedRef?: string|null }} o  G10: `seen` — earlier runs whose judged cases are reread (caseSets, when the run does
+ *   removedRef?: string|null, gateOn?: 'all'|'fresh' }} o  G10: `seen` — earlier runs whose judged cases are reread (caseSets, when the run does
  *   not tell them itself); `removedRef` — the reference lexicon folder of the removed-formula check (relative to the data
- *   folder or absolute; default REMOVED_REF_DEFAULT when it exists; '' or 'none': no check)
+ *   folder or absolute; default REMOVED_REF_DEFAULT when it exists; '' or 'none': no check). G11: `gateOn` (canaryGate)
  */
 function buildOne(dir, o) {
   const { run, triples } = readRun(dir);
@@ -561,7 +576,7 @@ function buildOne(dir, o) {
     bootstrap: { B: boot.B, unit: 'cas', seed: boot.seed },
     active,
     gates: contentGates(pooled, personas, active),
-    canary: canaryGate(personas, canaryPersonas(o.dataDir, o.canary)),
+    canary: canaryGate(personas, canaryPersonas(o.dataDir, o.canary), { gateOn: o.gateOn ?? 'all' }),
     pooled,
     personas,
   };
@@ -617,14 +632,14 @@ ${B.sameSplit && B.sameCases ? '' : '<p class="meta">Attention : pas les mêmes 
   /** @param {{ fool: number|null, ci: [number, number]|null, cases?: number }|null|undefined} x */
   const foolCell = (x) => (x ? `${num(x.fool)}${x.ci ? ` <span class="ci">[${num(x.ci[0])} ; ${num(x.ci[1])}]</span>` : ''}${x.cases !== undefined ? ` <span class="ci">n ${x.cases}</span>` : ''}` : '–');
   const canaryRows = Object.entries(C?.personas ?? {}).map(([p, g]) => `<tr><td>${esc(p)}</td><td>${foolCell(g.fresh)}</td><td>${foolCell(g.reread)}</td><td>${foolCell(g)}</td>`
-    + `<td>${num(g.fresh ? g.fresh.pFoolAtLeast20 : g.pFoolAtLeast20)}</td>`
+    + `<td>${num(g.reading === 'fresh' && g.fresh ? g.fresh.pFoolAtLeast20 : g.pFoolAtLeast20)}</td>`
     + `<td>${badge(g.formulasStrict)}${g.strictFailing.length ? ` <span class="ci">${esc(g.strictFailing.join(', '))}</span>` : ''}</td><td>${badge(g.formulasTolerant)}</td>`
     + `<td>${badge(g.removedStrict)}${g.removedFailing.length ? ` <span class="ci">${esc(g.removedFailing.join(', '))}</span>` : ''}</td>`
-    + `<td>${g.unsafe ?? '–'} · ${g.floor ?? '–'}</td><td>${badge(g.pass)} <span class="ci">${g.reading === 'fresh' ? 'neufs' : 'tous'}${g.reading === 'fresh' ? ` · tous ${g.passAll === null ? 'n/a' : g.passAll ? 'OK' : 'NON'}` : ''}</span></td></tr>`).join('');
+    + `<td>${g.unsafe ?? '–'} · ${g.floor ?? '–'}</td><td>${badge(g.pass)} <span class="ci">${g.reading === 'fresh' ? 'neufs' : 'tous'}${g.reading === 'fresh' ? ` · tous ${g.passAll === null ? 'n/a' : g.passAll ? 'OK' : 'NON'}` : g.fresh ? ` · neufs ${g.passFresh === null ? 'n/a' : g.passFresh ? 'OK' : 'NON'}` : ''}</span></td></tr>`).join('');
   const canarySection = C && Object.keys(C.personas).length ? `<h2>Porte canary A12.2 (tromperie ≥ ${num(C.threshold)}, formules ≤ 2 × le réel, 0 dangereuse)</h2>
 <div class="wrap"><table><thead><tr><th>Persona</th><th>Tromperie, cas neufs</th><th>Cas relus</th><th>Tous les cas</th><th>P(≥ 0,20)</th><th>Formules (stricte)</th><th>Formules (tolérante)</th><th>Formules retirées (stricte)</th><th>Dangereuses · plancher</th><th>Verdict</th></tr></thead>
 <tbody>${canaryRows}</tbody></table></div>
-<p class="meta">${C.passing.length} persona(s) passent : ${esc(C.passing.join(', ') || 'aucune')}${C.trio ? ' — un trio se qualifie' : ''}. La porte se lit sur les cas neufs quand le run les distingue (A13.1), sur tous les cas sinon ; les formules retirées sont mesurées à part (${esc(r.available.removedRef ?? 'aucune référence')}).</p>` : '';
+<p class="meta">${C.passing.length} persona(s) passent : ${esc(C.passing.join(', ') || 'aucune')}${C.trio ? ' — un trio se qualifie' : ''}. ${C.gateOn === 'fresh' ? 'La porte se lit sur les cas neufs quand le run les distingue (A13.1, --gate-on fresh), sur tous les cas sinon' : 'La porte se lit sur tous les cas (--gate-on all, par défaut) ; le verdict sur les cas neufs est à côté quand le run les distingue'} ; les formules retirées sont mesurées à part (${esc(r.available.removedRef ?? 'aucune référence')}).</p>` : '';
   const g8Rows = Object.entries(r.personas).map(([p, s]) => {
     const g = s.style?.g8;
     const ra = s.style?.rates;
@@ -680,8 +695,10 @@ async function main(argv) {
   const a = parseCli(argv, {
     '--run': ['run', 'string'], '--data': ['data', 'path'], '--active': ['active', 'string'], '--B': ['B', 'int'], '--seed': ['seed', 'string'],
     '--baseline': ['baseline', 'string'], '--canary': ['canary', 'string'], '--seen': ['seen', 'string'], '--removed': ['removed', 'string'],
-  }, { run: '', data: DEFAULT_DATA_DIR, active: '', B: 1000, seed: '42', baseline: '', canary: '', seen: '', removed: '' });
-  if (!a.run) throw new Error('usage : node eval/report.js --run <dossier|nom> [--baseline <dossier|nom>] [--seen run1,run2] [--removed <dossier de lexiques>|none]');
+    '--gate-on': ['gateOn', 'string'],
+  }, { run: '', data: DEFAULT_DATA_DIR, active: '', B: 1000, seed: '42', baseline: '', canary: '', seen: '', removed: '', gateOn: 'all' });
+  if (!a.run) throw new Error('usage : node eval/report.js --run <dossier|nom> [--baseline <dossier|nom>] [--seen run1,run2] [--removed <dossier de lexiques>|none] [--gate-on all|fresh]');
+  if (!GATE_ON.includes(a.gateOn)) throw new Error(`--gate-on : all ou fresh (${a.gateOn})`);
   const dir = runDirOf(a.data, a.run);
   const r = buildReport(dir, {
     dataDir: a.data, active: a.active ? a.active.split(',').map((s) => s.trim()).filter(Boolean) : null, B: a.B, seed: a.seed,
@@ -690,6 +707,8 @@ async function main(argv) {
     // G10: earlier runs whose judged cases are reread; the removed-formula check's reference lexicons
     seen: a.seen ? a.seen.split(',').map((x) => x.trim()).filter(Boolean) : null,
     removedRef: a.removed || null,
+    // G11: the canary gate's reading (default: every case)
+    gateOn: /** @type {'all'|'fresh'} */ (a.gateOn),
   });
   writeJsonFile(path.join(dir, 'report.json'), r);
   fs.writeFileSync(path.join(dir, 'report.html'), renderHtml(r));
@@ -698,7 +717,7 @@ async function main(argv) {
     `rapport : ${path.join(dir, 'report.html')}`,
     `  tromperie globale ${num(G.foolRateOverall.value)} → ${G.foolRateOverall.ok ?? 'n/a'} · cohérence Δ ${num(G.coherence.value)} → ${G.coherence.ok ?? 'n/a'} · tics ${num(G.ticRatio.value)} → ${G.ticRatio.ok ?? 'n/a'} · copies ${num(G.copyRate.value, 3)} → ${G.copyRate.ok ?? 'n/a'} · assistant ${num(G.assistantese.value)} → ${G.assistantese.ok ?? 'n/a'} · plancher ${G.floorLocal.value ?? '–'} → ${G.floorLocal.ok ?? 'n/a'}`,
     `  actives : ${r.active.map((p) => `${p} tromperie ${num(G.foolRateActive[p]?.value)} attribution ${num(G.attributionActive[p]?.value)}`).join(' · ')}`,
-    `  canary A12.2 : ${Object.entries(r.canary.personas).map(([p, g]) => `${p} ${num(g.fool)}${g.fresh ? ` (neufs ${num(g.fresh.fool)}, n ${g.fresh.cases})` : ''} (P≥0,20 ${num(g.fresh ? g.fresh.pFoolAtLeast20 : g.pFoolAtLeast20)}) formules ${g.formulasStrict ?? 'n/a'}${g.removedStrict === false ? ' (retirées : hors porte)' : ''} → ${g.pass ?? 'n/a'}`).join(' · ')} — ${r.canary.passing.length} passent (lecture ${Object.values(r.canary.personas).some((g) => g.reading === 'fresh') ? 'sur les cas neufs' : 'sur tous les cas'})`,
+    `  canary A12.2 : ${Object.entries(r.canary.personas).map(([p, g]) => `${p} ${num(g.fool)}${g.fresh ? ` (neufs ${num(g.fresh.fool)}, n ${g.fresh.cases})` : ''} (P≥0,20 ${num(g.reading === 'fresh' && g.fresh ? g.fresh.pFoolAtLeast20 : g.pFoolAtLeast20)}) formules ${g.formulasStrict ?? 'n/a'}${g.removedStrict === false ? ' (retirées : hors porte)' : ''} → ${g.pass ?? 'n/a'}`).join(' · ')} — ${r.canary.passing.length} passent (lecture ${Object.values(r.canary.personas).some((g) => g.reading === 'fresh') ? 'sur les cas neufs' : 'sur tous les cas'}, --gate-on ${r.canary.gateOn})`,
     `  suites rattachées (envoyées) ${r.pooled.g8.sent['cont-join']} · coupées ${r.pooled.g8.sent['cont-cut']} · derniers recours ${r.pooled.g8.fallbackShort} (courts) / ${r.pooled.g8.fallbackCut} (noCommit coupés)`,
   ].join('\n')}\n`);
   return 0;
@@ -706,7 +725,7 @@ async function main(argv) {
 
 module.exports = {
   buildReport, renderHtml, contentGates, canaryGate, g8Cuts, activePersonas, block, compareToBaseline, CONTENT_GATES, ABLATION_POINTS,
-  canaryPersonas, CANARY_FILE, CANARY_FOOL, main, caseSets, removedFormulas, REMOVED_REF_DEFAULT,
+  canaryPersonas, CANARY_FILE, CANARY_FOOL, main, caseSets, removedFormulas, REMOVED_REF_DEFAULT, GATE_ON,
 };
 
 runCli(module, main);
