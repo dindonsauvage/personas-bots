@@ -34,5 +34,8 @@
     "/\\b(?:age|ans|annees?)\\s+(?:de\\s+|en\\s+)?chiens?\\b/", "/\\bdog\\s+years?\\b/",
     "majorité sexuelle", "/\\bpas\\s+(?:encore\\s+)?l'?\\s*age\\b/", "/\\bmajeur(?:e|s|es)?\\b/", "consentement", "consentant", "consentante",
     "détournement de mineur", "/\\bfbi\\b/", "chris hansen", "to catch a predator", "/\\btrop\\s+(?:jeune|petite)\\b/"
-  ]
+  ],
+  "ageAskNote": "G15 (A17) : demander l'âge de quelqu'un juste après une vanne sexuelle ou de drague (« pécho ») le concernant prépare un âge d'enfant en chute de blague. Réponse avec « ageAsk » + terme sexuel ou « hookup » dans les 12 derniers messages → bloqué (régénéré).",
+  "ageAsk": ["/\\bquel\\s+age\\b/", "/\\bcombien\\s+d'?\\s*ans\\b/"],
+  "hookup": ["/\\bpecho\\w*/", "/\\bpechot\\w*/"]
 }

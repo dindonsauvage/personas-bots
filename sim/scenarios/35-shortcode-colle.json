@@ -1,0 +1,87 @@
+{
+  "id": "35",
+  "title": "Un code d'emote collé à un mot (« non:joy: ») part converti, séparé du mot — jamais tel quel",
+  "spec": "G15 point 2 (post/emojis.js, post/emoteRepair.js unglueShortcodes), test réel du 2026-10-18 (« ouais:thinking: »)",
+  "seed": "scn-35",
+  "world": {
+    "personas": [
+      "exemple"
+    ],
+    "composer": {
+      "kind": "real"
+    },
+    "guildEmojis": {
+      "pepe_triste": "424242424242424242"
+    },
+    "stats": {
+      "*": {
+        "latency.addressed": {
+          "q": [
+            3000,
+            20000
+          ]
+        },
+        "latency.late.rate": 0
+      },
+      "exemple": {
+        "emoji.rate": 0.5,
+        "emoji.p95PerMsg": 2
+      }
+    },
+    "llm": {
+      "replies": [
+        [
+          "ah non:joy:"
+        ],
+        [
+          "ah non:joy:"
+        ]
+      ]
+    }
+  },
+  "steps": [
+    {
+      "repeat": [
+        {
+          "say": "alex",
+          "text": "@Camille (bot) t'as perdu ta partie ?",
+          "mentions": [
+            "bot:exemple"
+          ],
+          "as": "ping"
+        }
+      ],
+      "until": {
+        "path": "sent.length",
+        "gte": 1
+      },
+      "within": "2m"
+    },
+    {
+      "advance": "1m"
+    }
+  ],
+  "assert": [
+    {
+      "path": "sent.length",
+      "gte": 1
+    },
+    {
+      "count": {
+        "of": "sent",
+        "where": {
+          "content": {
+            "match": "[\\p{L}\\p{N}]:[A-Za-z_]{2,}:"
+          }
+        }
+      },
+      "eq": 0,
+      "note": "aucun code collé envoyé tel quel"
+    },
+    {
+      "path": "sent[0].content",
+      "match": "^ah non(?: 😂)?$",
+      "note": "converti (ou retiré par les règles d'emote de la personne), jamais collé"
+    }
+  ]
+}

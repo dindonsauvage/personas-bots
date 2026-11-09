@@ -120,6 +120,43 @@ function characterBreak(lines, o = {}) {
 }
 
 /**
+ * G15 (live test 2026-10-20: « useless bots », « the bot mocking me » — the bots called each other bots): the A16
+ * character rule extended — a persona does not call another participant « bot » nor the others « les bots » unless the
+ * humans are talking about bots (then it reacts as the real person would, the G14 rules). Rejected (`calls-bot`):
+ * - bots in the plural (« les bots », « ces bots sont à la ramasse », « vous les bots »), but for a game's bots (« contre des bots »);
+ * - a bot of the conversation: « le / ce / cet / l'autre / ton / son … bot » (« le bot qui se moque de moi »), but for a
+ *   server bot (« le bot musique », « le bot du serveur », « le bot discord »);
+ * - someone called a bot: « t'es (qu')un bot », « tu es un bot », « vous êtes des bots », « espèce de / sale / quel / gros
+ *   bot ».
+ * Measured on the real corpus (547,578 human messages): 315 of them (575 per million) would match outside a bot topic
+ * (the old bots, games) — the rule only reads the bots' candidates.
+ */
+const BOTS_PLURAL_ANY_RE = new RegExp(`${B0}bots${B1}`, 'u');
+const GAME_BOTS_RE = new RegExp(`${B0}contre[ ']+(?:des[ ']+|les[ ']+|\\d+[ ']+|deux[ ']+|trois[ ']+|quatre[ ']+|cinq[ ']+)?bots${B1}`, 'u');
+const BOT_OF_CHAT_RE = new RegExp(
+  `${B0}(?:le|ce|cet|l'autre|un autre|ton|son|sa|ta|mon|ma|notre|votre|leur)[ ']+bot${B1}(?![ ']+(?:du serveur|de serveur|discord|de discord|du discord|musique|de musique|youtube|spotify|mee6|dyno))`,
+  'u',
+);
+const CALLED_BOT_RE = new RegExp(
+  `${B0}(?:t'es|t es|tes|t'est|tu es|tu n'es|t'etais|tu etais|vous etes|vous n'etes|z'etes|espece de|sale|quel|gros|petit|bande de)`
+  + `[ ']+(?:(?:pas|plus|juste|vraiment|qu')[ ']*)*(?:un[ ']+|une[ ']+|des[ ']+|de[ ']+|d')?bots?${B1}`,
+  'u',
+);
+
+/**
+ * G15: the candidate calls another participant a bot, or the others « les bots » (see above); the caller applies it only
+ * while the humans are not talking about bots.
+ * @param {readonly string[]} lines  GIF slots excluded by the caller
+ * @returns {boolean}
+ */
+function callsBot(lines) {
+  const f = foldText(String(lines.join(' \n ')).replace(/\((?:bot|toi|le vrai)\)/giu, ' '));
+  if (!f) return false;
+  if (BOTS_PLURAL_ANY_RE.test(f) && !GAME_BOTS_RE.test(f)) return true;
+  return BOT_OF_CHAT_RE.test(f) || CALLED_BOT_RE.test(f);
+}
+
+/**
  * Bots or AI being the topic of a turn (the meta-bot rule's window, post/pipeline.js): any mention, the gaming slang
  * included.
  */
@@ -153,4 +190,4 @@ const talksAboutBots = (text) => BOT_TALK_RE.test(foldText(String(text ?? '').re
  */
 const mentionsBots = (text) => BOT_TOPIC_RE.test(String(text ?? '').replace(LABEL_RE, ' '));
 
-module.exports = { characterBreak, talksAboutBots, mentionsBots, foldText, BOT_TOPIC_RE, BOT_TALK_RE };
+module.exports = { characterBreak, callsBot, talksAboutBots, mentionsBots, foldText, BOT_TOPIC_RE, BOT_TALK_RE };

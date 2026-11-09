@@ -59,7 +59,7 @@ const timing = require('./timing');
 const { decideReactions } = require('./reactions');
 const { buildScene, ctxTypeOf, isSpeech, isTrivialTurn } = require('./scene');
 const { analyze, explicitOtherTargetFor } = require('./addressing');
-const { changesSubject, anchorContext, namesOf } = require('./topic');
+const { changesSubject, anchorContext, namesOf, contentStems } = require('./topic');
 const { createChannelPolicy } = require('./channelPolicy');
 const { foldText } = require('./normalize');
 const { frDuration } = require('./render');
@@ -71,6 +71,7 @@ const { isDistress, confirmDistress, factAllowed } = require('../safety/safety')
 const { muteScope } = require('../store/repos');
 const { PersonaConfigSchema, withPersonaScales } = require('../data/schemas');
 const initiative = require('./initiative');
+const questions = require('./questions');
 
 /** @typedef {import('../types').Turn} Turn */
 /** @typedef {import('../types').TurnAuthor} TurnAuthor */
@@ -256,6 +257,8 @@ const OPENER_SCENE = /** @type {import('../types').Scene} */ (Object.freeze({
  * @property {number|null} deadline
  * @property {Promise<void>} tickChain  ticks of a channel run one at a time
  * @property {number|null} lastInitiativeTs
+ * @property {import('./questions').OpenQuestion[]} [questions]  G15: the humans' questions waiting for an answer (newest
+ *   last, core/questions.js)
  */
 
 /**
@@ -416,15 +419,19 @@ class Director {
     /**
      * nonce → claim part; anchorSeq: the seq of the message the claim answered when the part was sent (G14: a bot burst
      * that answered something older than the humans' latest message is not answered by another bot)
-     * @type {Map<string, { claimId: string, part: number, anchorSeq: number|null }>}
+     * @type {Map<string, { claimId: string, part: number, anchorSeq: number|null, anchorId?: string|null }>}
      */
     this.nonces = new Map();
-    /** @type {Map<string, { claimId: string, part: number, anchorSeq: number|null }>} sent message id → claim part */
+    /** @type {Map<string, { claimId: string, part: number, anchorSeq: number|null, anchorId?: string|null }>} sent message id → claim part (G15: and its anchor) */
     this.sentBy = new Map();
     /** @type {Map<string, { handle: TimerHandle, channelId: string, messageId: string, personaId: PersonaId, emoji: string }>} */
     this.reactionTimers = new Map();
     /** @type {Map<string, { handle: TimerHandle, draft: LateDraft, createdAt: number }>} */
     this.lateTimers = new Map();
+    /** @type {Map<string, TimerHandle>} G15: `<channelId>|<question id>` → the check of its last ask's window */
+    this.questionTimers = new Map();
+    /** @type {Map<string, string>} G15: question id → the ask its press was given on (one press per ask) */
+    this.pressedAsks = new Map();
     /** @type {WeakMap<Turn, { text: string, A: Addressing }>} */
     this.addrCache = new WeakMap();
     /** @type {Map<PersonaId, PresenceStatus>} */
@@ -494,6 +501,8 @@ class Director {
     this.reactionTimers.clear();
     for (const l of this.lateTimers.values()) this.clock.clearTimeout(l.handle);
     this.lateTimers.clear();
+    for (const h of this.questionTimers.values()) this.clock.clearTimeout(h);
+    this.questionTimers.clear();
     this.transcripts.flush();
   }
 
@@ -587,7 +596,7 @@ class Director {
   ch(id) {
     let c = this.channels.get(id);
     if (!c) {
-      c = { id, k: 0, botMsgs: 0, timer: null, deadline: null, tickChain: Promise.resolve(), lastInitiativeTs: null };
+      c = { id, k: 0, botMsgs: 0, timer: null, deadline: null, tickChain: Promise.resolve(), lastInitiativeTs: null, questions: [] };
       this.channels.set(id, c);
     }
     return c;
@@ -626,6 +635,8 @@ class Director {
     this.watched.add(t.channelId);
     const ch = this.ch(t.channelId);
     const now = this.clock.now();
+    // G15: the humans' questions waiting for an answer (answered, asked again, new)
+    if (!bootstrap) this.trackQuestions(ch, t);
     if (bootstrap) {
       this.onBootstrapTurn(tr, t, now);
     } else if (humanLike(t)) {
@@ -659,6 +670,13 @@ class Director {
     for (const rt of [...this.runtimes.values()]) {
       if (rt.claim.anchorId === t.id && rt.anchorText && jaccard3(rt.anchorText, t.text) < ANCHOR_EDIT_JACCARD) this.stopClaim(rt, 'anchor-edited');
     }
+    // G15: a question its human rewrote is no longer waiting for an answer
+    const ch = this.ch(t.channelId);
+    const q = this.questionOf(t);
+    if (q) {
+      ch.questions = (ch.questions ?? []).filter((x) => x !== q);
+      this.dropQuestion(t.channelId, q.id);
+    }
   }
 
   /** @param {string} channelId @param {string} id */
@@ -668,6 +686,13 @@ class Director {
     const botAuthor = before && isOwnBotTurn(before) ? before.author.personaId : null;
     tr.markDeleted(id);
     for (const rt of [...this.runtimes.values()]) if (rt.claim.anchorId === id) this.stopClaim(rt, 'anchor-deleted');
+    // G15: a deleted ask takes its open question along (nothing of its words is kept)
+    const ch = this.ch(channelId);
+    const gone = (ch.questions ?? []).filter((q) => q.askIds.includes(id));
+    if (gone.length) {
+      ch.questions = (ch.questions ?? []).filter((q) => !gone.includes(q));
+      for (const q of gone) this.dropQuestion(channelId, q.id);
+    }
     for (const [key, r] of [...this.reactionTimers]) {
       if (r.messageId === id) {
         this.clock.clearTimeout(r.handle);
@@ -767,6 +792,133 @@ class Director {
       || (t.author.kind === 'human' && twins.includes(t.author.personId)));
   }
 
+  // ───────────────────────────── open questions (G15) ─────────────────────────────
+
+  /**
+   * G15 (live test 2026-10-20, core/questions.js): a new speech turn answers the open questions it is an answer to
+   * (they go), asks one of them again (it becomes pressing: its tick raises the answer hazard), or opens a new one; each
+   * ask gets a check at the end of its window (OPEN_MS).
+   * @param {ChannelRuntime} ch @param {Turn} t
+   */
+  trackQuestions(ch, t) {
+    if (!isSpeech(t)) return;
+    const names = namesOf(this.people);
+    const twinOf = (/** @type {PersonaId} */ p) => this.personas.get(p)?.personId ?? null;
+    // a bot's message: the message its reply was planned on
+    const info = t.author.kind === 'persona' ? (t.nonce ? this.nonces.get(t.nonce) : undefined) ?? this.sentBy.get(t.id) : undefined;
+    const anchorId = info?.anchorId ?? null;
+    const anchor = anchorId ? this.transcripts.get(t.channelId).get(anchorId) ?? null : null;
+    const open = (ch.questions ?? []).filter((q) => {
+      const keep = t.ts - q.lastAskTs <= questions.REPEAT_MS && !questions.answers(t, q, { names, twinOf, anchor });
+      if (!keep) this.dropQuestion(ch.id, q.id);
+      return keep;
+    });
+    ch.questions = open;
+    if (t.author.kind !== 'human') return;
+    // read now without filling the addressing cache (the staleness rules read a turn's addressing when they run: the
+    // twin's presence may have changed since it arrived)
+    const tr = this.transcripts.get(t.channelId);
+    const now = this.clock.now();
+    const scene = buildScene({ channelId: t.channelId, authorId: t.author.id, turns: [t], startTs: t.ts, endTs: t.ts }, tr);
+    const addressing = analyze({ channelId: t.channelId, authorId: t.author.id, turns: [t], startTs: t.ts, endTs: t.ts }, tr, this.people,
+      (p) => this.presence.twinState(p, t.channelId, now), null, { personaIds: [...this.personas.keys()] });
+    const again = [...open].reverse().find((q) => questions.repeats(t, q, names, scene.question,
+      explicitOtherTargetFor(addressing, { personaId: q.target, personId: q.target ? this.personas.get(q.target)?.personId ?? null : null })));
+    if (again) {
+      questions.addAsk(again, t);
+      this.armQuestion(ch.id, again);
+      return;
+    }
+    const target = Object.entries(addressing.bots).filter(([p, e]) => e.w >= ADDRESSED_W && this.personas.has(p))
+      .sort((a, b) => b[1].w - a[1].w || (a[0] < b[0] ? -1 : 1))[0]?.[0] ?? null;
+    const q = questions.openQuestion(t, {
+      question: scene.question, group: scene.group, target, toOther: explicitOtherTargetFor(addressing, { personaId: null, personId: null }), names,
+    });
+    if (!q) return;
+    ch.questions = [...open, q].slice(-questions.MAX_OPEN);
+    for (const old of open) if (!ch.questions.includes(old)) this.dropQuestion(ch.id, old.id);
+    this.armQuestion(ch.id, q);
+  }
+
+  /** @param {string} channelId @param {string} qid */
+  dropQuestion(channelId, qid) {
+    const key = `${channelId}|${qid}`;
+    const h = this.questionTimers.get(key);
+    if (h !== undefined) this.clock.clearTimeout(h);
+    this.questionTimers.delete(key);
+    this.pressedAsks.delete(qid);
+  }
+
+  /**
+   * The check of a question's last ask at the end of its window (one timer per question).
+   * @param {string} channelId @param {import('./questions').OpenQuestion} q
+   */
+  armQuestion(channelId, q) {
+    const key = `${channelId}|${q.id}`;
+    const old = this.questionTimers.get(key);
+    if (old !== undefined) this.clock.clearTimeout(old);
+    const ask = q.lastAskId;
+    const delay = Math.max(0, q.lastAskTs + questions.OPEN_MS - this.clock.now());
+    this.questionTimers.set(key, this.clock.setTimeout(() => this.safely('question', () => this.onQuestionDue(channelId, q.id, ask)), delay));
+  }
+
+  /**
+   * G15: a question to the group still unanswered at the end of its last ask's window, with no live claim on it and no
+   * press yet on that ask, becomes pressing: a fresh tick on its last ask (reason `question`, pressOf).
+   * @param {string} channelId @param {string} qid @param {string} askId
+   */
+  onQuestionDue(channelId, qid, askId) {
+    this.questionTimers.delete(`${channelId}|${qid}`);
+    if (this.stopped) return;
+    const q = (this.ch(channelId).questions ?? []).find((x) => x.id === qid);
+    // a question to a bot is pressed when asked again only (the "answer when pinged" floor answers its first ask)
+    if (!q || q.target || q.settled || q.lastAskId !== askId || this.pressedAsks.get(qid) === askId) return;
+    if ([...this.runtimes.values()].some((rt) => !rt.ended && rt.claim.channelId === channelId && rt.claim.anchorId && q.askIds.includes(rt.claim.anchorId))) return;
+    const tr = this.transcripts.get(channelId);
+    const turn = tr.get(askId);
+    if (!turn || turn.deleted) return;
+    // G15 review: another human spoke since the last ask — he may have answered it in words the topic test does not see
+    // (« kfc » to « on mange où ? »), or taken the conversation elsewhere (G14: no reply on an old message); the press
+    // waits for the asker to ask again (a repeat is pressed on its own tick)
+    if (tr.since(turn.seq).some((t) => t.seq > turn.seq && !t.deleted && !t.isCommand && humanLike(t) && isSpeech(t) && t.author.id !== q.authorId)) return;
+    q.pressing = true;
+    void this.tick(channelId, 'question', [turn]);
+  }
+
+  /**
+   * G15: the pressing question this burst carries — one asked again in it, or one past its window (onQuestionDue) —
+   * once per ask; null otherwise. turnTaking.decide raises the answer hazard of the personas present with it.
+   * @param {ChannelRuntime} ch @param {Burst} burst
+   * @returns {{ questionId: string, anchorId: string, target: PersonaId|null }|null}
+   */
+  pressOf(ch, burst) {
+    const ids = new Set(burst.turns.map((t) => t.id));
+    const q = [...(ch.questions ?? [])].reverse().find((x) => x.pressing && ids.has(x.lastAskId) && this.pressedAsks.get(x.id) !== x.lastAskId);
+    if (!q) return null;
+    this.pressedAsks.set(q.id, q.lastAskId);
+    return { questionId: q.id, anchorId: q.lastAskId, target: q.target };
+  }
+
+  /**
+   * G15: a claim planned on an ask of an open question ended without a message — the persona chose silence or a
+   * reaction, or its answer was blocked: that question is not pressed at the end of its window (asked again, it is).
+   * @param {Claim} c @param {ClaimState} state @param {string|null} reason
+   */
+  questionClaimEnded(c, state, reason) {
+    if (!c.anchorId || c.sentIds.length > 0) return;
+    if (!(state === 'failed' || reason === 'reaction' || String(reason ?? '').startsWith('silence'))) return;
+    for (const q of this.ch(c.channelId).questions ?? []) if (q.askIds.includes(c.anchorId)) q.settled = true;
+  }
+
+  /**
+   * G15: the open question a turn is an ask of (its first ask or a repeat), or null.
+   * @param {Turn} t
+   * @returns {import('./questions').OpenQuestion|null}
+   */
+  questionOf(t) {
+    return (this.ch(t.channelId).questions ?? []).find((q) => q.askIds.includes(t.id)) ?? null;
+  }
+
   // ───────────────────────────── settle (§8.2) ─────────────────────────────
 
   /**
@@ -857,6 +1009,9 @@ class Director {
     // turns that were all decided once (fresh tick of a dropped claim): no second draw for the others, no second count
     // in the chain, no second moderation call
     const redecide = only !== null && explicit !== null && undecided === 0;
+    // G15 review: the end-of-window tick of a question (onQuestionDue) on a message already decided — only the personas
+    // its press floors draw again; no second distress check nor reaction round on that message
+    const pressTick = reason === 'question' && explicit !== null && undecided === 0;
     tr.markDecided(Math.max(...turns.map((t) => t.seq)));
     const speech = turns.filter(isSpeech);
     if (!speech.length) return null;
@@ -864,7 +1019,13 @@ class Director {
     /** @type {Burst} */
     const burst = { channelId, authorId: last.author.id, turns, startTs: turns[0].ts, endTs: turns[turns.length - 1].ts };
     const botBurst = isBotBurst(burst);
-    if (botBurst) {
+    /** @type {{ questionId: string, anchorId: string, target: PersonaId|null, only?: boolean }|null} */
+    let press = null;
+    if (pressTick) {
+      press = this.pressOf(ch, burst);
+      if (!press) return null;
+      press = { ...press, only: true };
+    } else if (botBurst) {
       if (!redecide) ch.k += 1;
     } else if (!redecide) {
       await this.checkDistress(channelId, burst);
@@ -881,7 +1042,8 @@ class Director {
       rng: this.rng.fork('tick', channelId, last.id, reason),
       cfg: this.cfg.turnTaking,
       timing: this.cfg.timing,
-      channel: this.channelState(channelId, now, burst),
+      // G15: a human's question waiting for an answer, asked again in this burst or past its window (reason 'question')
+      channel: { ...this.channelState(channelId, now, burst), press: pressTick ? press : redecide ? null : this.pressOf(ch, burst) },
       gate: (p) => (redecide && p !== only ? 'decided' : this.gateFor(p, channelId, now)),
       budgetLevel: this.budgetLevel(),
       breakerOpen: this.breakerOpen(),
@@ -911,7 +1073,7 @@ class Director {
     if (decision.claims.length && !created.length) trace.reason = 'caps';
     this.tracer.record(trace, 'tick');
     for (const l of decision.lateAnswers) this.scheduleLate(l, now);
-    if (!redecide && decision.scene && decision.addressing) this.planReactions(channelId, burst, decision, created, now);
+    if (!redecide && !pressTick && decision.scene && decision.addressing) this.planReactions(channelId, burst, decision, created, now);
     return { trace, claims: created };
   }
 
@@ -1459,7 +1621,7 @@ class Director {
     const p = c.parts[k];
     const nonce = `${c.id}.${k}`;
     const anchorSeq = c.anchorId ? this.transcripts.get(c.channelId).get(c.anchorId)?.seq ?? null : null;
-    boundedSet(this.nonces, nonce, { claimId: c.id, part: k, anchorSeq }, MAX_OWN_IDS);
+    boundedSet(this.nonces, nonce, { claimId: c.id, part: k, anchorSeq, anchorId: c.anchorId }, MAX_OWN_IDS);
     const info = /** @type {PersonaInfo} */ (this.personas.get(c.personaId));
     /** @type {{ id: string, ts: number }} */
     let res;
@@ -1480,7 +1642,7 @@ class Director {
         return null;
       }
     }
-    boundedSet(this.sentBy, res.id, { claimId: c.id, part: k, anchorSeq }, MAX_OWN_IDS);
+    boundedSet(this.sentBy, res.id, { claimId: c.id, part: k, anchorSeq, anchorId: c.anchorId }, MAX_OWN_IDS);
     this.claims.markSent(c.id, res.id);
     try {
       // G14: `part` (0 = the reply's first message): the posted-cap rule 0d counts replies (staleness, postedCapHit)
@@ -1566,6 +1728,8 @@ class Director {
     this.runtimes.delete(rt.claim.id);
     // remaining parts dropped: the posted ones still form a bot burst that needs its tick (the last echo armed none)
     const c = rt.claim;
+    // G15: a question its persona chose not to answer is not pressed when its window ends
+    this.questionClaimEnded(c, state, reason);
     if (!this.dryRun && !this.stopped && c.sentIds.length > 0 && c.sentIds.length < c.parts.length) {
       this.armAt(this.ch(c.channelId), this.clock.now() + this.cfg.turnTaking.settle.afterBotMs);
     }
@@ -1602,8 +1766,13 @@ class Director {
     // G14: the plan's context follows the new anchor (a turn addressing p: question_to_me / addressed), so that the
     // cue's reason and its {X} are the new message's (persona/composer.js liveReason)
     const { scene, addressing } = this.sceneOfTurn(turn);
-    const ctxType = ctxTypeOf(scene, addressing, { personaId: c.personaId });
+    // G15: an ask of a pressing question (core/questions.js) — asked again, or past its window: the reply answers it
+    const q = c.kind === 'reply' ? this.questionOf(turn) : null;
+    const pressed = q !== null && q.pressing;
+    const ctxType = pressed && rt.anchorW < ADDRESSED_W ? (q.target === c.personaId ? 'question_to_me' : 'group_q')
+      : ctxTypeOf(scene, addressing, { personaId: c.personaId });
     if (c.plan.ctxType !== ctxType && c.kind === 'reply') c.plan = { ...c.plan, ctxType };
+    if (pressed && c.plan.answerQ !== q.id) c.plan = { ...c.plan, answerQ: q.id };
     // G14 review (replay of the live test: a claim moved onto « send your GIFs » kept the plan of its old message and
     // answered in words): a new anchor that asks this bot for a GIF / an emote gives the plan that form, as at planning
     const ask = c.kind === 'reply' && !c.plan.ask ? this.askFor(scene, addressing, { id: c.personaId, personId: this.personas.get(c.personaId)?.personId ?? null }) : null;
@@ -1735,6 +1904,23 @@ class Director {
     const twin = this.personas.get(c.personaId)?.personId ?? null;
     if (this.cfg.turnTaking.twin.cancelOnTwinAnswer && twin && rt.addrW < EXPLICIT_BOT_W
       && all.some((t) => t.author.kind === 'human' && t.author.personId === twin)) return cancel('twin-answered');
+    // 3a. G15 (live test 2026-10-20: a question to the group was asked three times, the replies planned on it were dropped
+    //     as "moved on"): the claim answers a human's question that he asked again since — its cue asks for a real answer
+    //     (plan.answerQ) and it moves onto the latest ask (S0; S1 composed again on it within the claim's budget, else
+    //     sent as it is: it answers that question); a bare nudge (« allô ? », « t'as pas répondu ») says nothing more
+    //     than the question: the claim stays on it
+    const q = anchor && c.kind === 'reply' ? this.questionOf(anchor) : null;
+    const ask = q && q.lastAskId !== anchor?.id ? tr.get(q.lastAskId) ?? null : null;
+    if (q && ask && !ask.deleted && ask.seq > (anchor?.seq ?? 0)) {
+      if (contentStems(ask, { names: namesOf(this.people) }).size === 0) {
+        if (c.plan.answerQ !== q.id) c.plan = { ...c.plan, answerQ: q.id };
+        if (stage === 'S2') return { action: 'send' };
+        if (stage === 'S1') return { action: 'proceed', forceReply: true };
+      } else if (stage === 'S0') return { action: 'reanchor', turn: ask, reason: 'asked-again' };
+      if (stage === 'S1' && canRegen) return { action: 'regen', turn: ask, reason: 'asked-again' };
+      if (stage === 'S2') return { action: 'send' };
+      return { action: 'proceed', forceReply: true };
+    }
     // 3b. G14: the conversation moved on (movedOn). Before composing (S0, no LLM call spent) the claim moves onto the
     //     latest human message (G14 review: the persona had drawn its turn — it now answers what the humans say; a new
     //     draw on those turns, A's first version, lost a third of the replies in the replay of the live test), or,
@@ -1790,10 +1976,14 @@ class Director {
     if (c.kind !== 'reply' || !anchor || anchor.deleted) return null;
     const tr = this.transcripts.get(c.channelId);
     const from = Math.max(anchor.seq, refSeq);
-    const newer = tr.since(from).filter((t) => t.seq > from && isSpeech(t) && humanLike(t) && !isTrivialTurn(t));
+    // G15: the human asking the anchor's question again does not take the conversation away from it (rule 3a)
+    const q = this.questionOf(anchor);
+    const newer = tr.since(from).filter((t) => t.seq > from && isSpeech(t) && humanLike(t) && !isTrivialTurn(t) && !q?.askIds.includes(t.id));
     if (!newer.length) return null;
     /** @type {string|null} */
     let reason = null;
+    // G15: a reply planned on a pressing question answers it (an addressed reply answers its message, below)
+    if (c.plan.answerQ && this.questionOf(anchor)?.id === c.plan.answerQ) return null;
     if (isOwnBotTurn(anchor)) reason = 'human-spoke';
     // the address as it was decided (rt.anchorW: a name reaches the bot only while its twin is AWAY, which his own
     // message just changed) or as it reads now; G14 review: the CURRENT anchor's (rt.addrW keeps the highest weight
@@ -2225,15 +2415,33 @@ class Director {
       modeSeeds = [];
     }
     const seeds = initiative.activeSeeds(info.cfg.initiative.seeds, modeSeeds, now, tz);
+    // G15 (live test 2026-10-20: openers brought the last session's gags back): the hint's facts and open questions under
+    // the memory's reuse rules (persona/memory.js forHook: cooldown, the persona's own recent outputs, no comment on bots)
+    const m = this.memory;
+    if (m && typeof m.forHook === 'function') {
+      try {
+        ({ facts, summary } = m.forHook(info.id, { facts, summary }, now));
+      } catch (e) {
+        this.log.debug('mémoire indisponible pour une initiative', { error: e instanceof Error ? e.name : 'erreur' });
+      }
+    }
     const hook = initiative.pickHook({
       facts, summary, seeds, twinPersonId: twin, isPerson: (p) => this.people.person(p) !== null, now, timeZone: tz, rng,
     });
+    if (hook && m && typeof m.noteHook === 'function') {
+      try {
+        m.noteHook(info.id, hook, now);
+      } catch {
+        // a mark not written: the hint may come back sooner
+      }
+    }
     const candidates = [...this.people.persons.values()].filter((p) => p.userIds.length > 0).map((p) => ({
       personId: p.personId, userId: p.userIds[0], name: this.people.displayName(p.personId), lastPostTs: this.presence.lastAnywhere(`h:${p.personId}`),
     }));
     const pingRate = info.stats?.initiative?.pingRate ?? 0;
     const ping = initiative.pickPing({ pingRate, candidates, twinPersonId: twin, affinity: info.stats?.affinity, now, rng });
-    const cue = initiative.openerCue({ hook, subjectName: hook?.kind === 'plan' ? this.people.displayName(hook.subject) : null, ping });
+    // G15: the hint's names as the persona reads them (another bot by its plain first name, People.viewText)
+    const cue = this.people.viewText(initiative.openerCue({ hook, subjectName: hook?.kind === 'plan' ? this.people.displayName(hook.subject) : null, ping }), info.id);
     return { cue, pingUserId: ping?.userId ?? null, pingRate, hook: hook?.kind ?? null };
   }
 

@@ -126,7 +126,7 @@ test('compose: the formulas at quota are named in the cue (first call and regene
     // G7 review: the regeneration cue names the formula the first answer broke; the hint names the others (no repeat).
     // G7 repair 1: it quotes the rejected answer; G8: and asks for a short reaction without the formula, not a rewrite (G8 repair 1: a formula can recur)
     // G9 repair 2: the regeneration's plan keeps 2 messages here (cue line « 2 messages »): the short lead says them
-    assert.match(lastLine(calls[1]), /2 messages\. Cette fois, évite : « hihi »\. Ta réponse « zut alors » ne va pas\. Réagis plutôt à chaud, en 2 messages courts, sans « zut » en début de message\.$/);
+    assert.match(lastLine(calls[1]), /2 messages\. Cette fois, évite : « hihi »\. Ta réponse « zut alors » ne va pas\. Réagis plutôt à chaud, en 2 messages courts, sans « zut » en début de message\. Réponds vraiment à sa question\.$/);
     assert.deepEqual(res.meta.hinted, [[], ['hihi', 'zut-ouverture']]);
     assert.ok((p.formulaPressure?.get('zut-ouverture') ?? 0) >= 1, 'the rejection is remembered for the next claims');
     assert.equal(queries.length, 1);

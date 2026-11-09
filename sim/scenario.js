@@ -12,9 +12,14 @@
  *                "composer": { "kind": "stub", "parts": [...], "delayMs": n, "llm": bool, "mention": "next" } | { "kind": "real" },
  *                "llm": { "script": [StubReply…], "replies": [[…], …], "moderationRules": [{ "pattern", "flags", "category", "score" }],
  *                         "spentToday": n },
- *                "guildEmojis": { "<name>": "<id>" } (the guild's custom emotes; default none) },
+ *                "guildEmojis": { "<name>": "<id>" } (the guild's custom emotes; default none),
+ *                "memory": { "config": {memory overrides}, "summaries": [{ "uptoSeq", "ago", "data" }],
+ *                            "facts": [{ "subject", "text", "category", "origin", "ago" }],
+ *                            "outputs": [{ "persona", "text", "ago" }] } (G15: a real Memory on the stub LLM, its store
+ *                            seeded; "ago": a duration before the start) },
  *     "steps": [ step… ], "assert": [ assertion… ] }
- * Steps: say, advance, until, repeat, delete, edit, embedUpdate, react, typing, capture, check, restart, property.
+ * Steps: say (a person of the fixtures, or "bot:<persona>": another process's persona bot — G15), advance, until, repeat,
+ * delete, edit, embedUpdate, react, typing, capture, check, restart, property.
  * Assertions: { "path": "tick.m1.cands.exemple.h", "lte": 0.03 } (ops eq ne gt gte lt lte in includes excludes match
  * notMatch present absent), { "count": { "of": "sent", "where": { "personaId": "exemple" } }, "eq": 1 },
  * { "if": assertion, "then": [assertion…] }. A value "$path" reads a fact, "@alias" is the id of a message,
@@ -38,6 +43,7 @@ const { distressScope } = require('../src/core/director');
 const realistic = require('../src/modes/realistic');
 const { createLogger } = require('../src/obs/log');
 const { createEngine } = require('./engine');
+const { Memory } = require('../src/persona/memory');
 const { snowflakeAt } = require('./transport');
 const F = require('./fixtures');
 
@@ -298,6 +304,28 @@ async function makeWorld(scn, o = {}) {
     },
   });
   for (const c of Object.values(F.CHANNELS)) engine.director.registerChannel({ id: c.id, name: c.name });
+  // G15: a real Memory (the stub LLM answers its summary calls), its store seeded with the scenario's summaries, facts
+  // and earlier outputs
+  if (w.memory) {
+    const m = w.memory;
+    const memCfg = F.makeGlobal(F.deepMerge(w.config ?? {}, { memory: m.config ?? {} }));
+    engine.director.memory = new Memory({ store: engine.store, llm: engine.llm, people: engine.people, clock: engine.clock, log, cfg: memCfg });
+    const CH = F.CHANNELS.CH.id;
+    for (const s of m.summaries ?? []) {
+      engine.store.summaries.add({ channelId: CH, uptoSeq: s.uptoSeq ?? 0, ts: start - duration(s.ago ?? '1h'), data: s.data });
+    }
+    for (const f of m.facts ?? []) {
+      const ts = start - duration(f.ago ?? '1h');
+      engine.store.facts.insert({
+        subject: f.subject, origin: f.origin ?? 'chat', category: f.category ?? 'jeux', text: f.text, sourceIds: [], conf: f.conf ?? 1,
+        createdAt: ts, expiresAt: ts + 30 * 24 * HOUR,
+      });
+    }
+    let k = 0;
+    for (const o of m.outputs ?? []) {
+      engine.store.outputs.insert({ id: `seed-${++k}`, personaId: o.persona, channelId: CH, ts: start - duration(o.ago ?? '1h'), text: o.text, score: null });
+    }
+  }
   await engine.director.start();
   return { engine, global, calls, idBase: o.idBase ?? 0, humanSeq: 0 };
 }
@@ -483,6 +511,11 @@ function humanTurn(st, who, text, s) {
   const { engine } = st.world;
   const userId = F.U[/** @type {keyof typeof F.U} */ (who)];
   if (!userId) throw new Error(`auteur inconnu : ${who}`);
+  // G15: "bot:<persona>" — a message of another process's persona bot (no claim of this engine behind it)
+  const bot = who.startsWith('bot:') ? who.slice(4) : null;
+  const author = bot
+    ? { id: userId, kind: /** @type {const} */ ('persona'), personId: F.PERSONAS[/** @type {keyof typeof F.PERSONAS} */ (bot)][0], personaId: bot }
+    : { id: userId, kind: /** @type {const} */ ('human'), personId: who, personaId: null };
   const now = engine.clock.now();
   const channel = F.CHANNELS[/** @type {keyof typeof F.CHANNELS} */ (s.channel ?? 'CH')].id;
   const mentions = (s.mentions ?? []).map((/** @type {string} */ m) => F.U[/** @type {keyof typeof F.U} */ (m)] ?? m);
@@ -490,7 +523,7 @@ function humanTurn(st, who, text, s) {
   /** @type {Turn} */
   const turn = {
     id: snowflakeAt(now, 2_000_000 + st.world.idBase * 100_000 + ++st.world.humanSeq), channelId: channel, parentId: null, guildId: F.GUILD,
-    seq: 0, ts: now, editedTs: null, deleted: false, author: { id: userId, kind: 'human', personId: who, personaId: null },
+    seq: 0, ts: now, editedTs: null, deleted: false, author,
     textRaw: text, text, replyTo: reply ? { id: reply.id, authorId: reply.author.id, excerpt: '' } : null,
     mentions: { userIds: mentions, roleIds: [], everyone: Boolean(s.everyone) }, media: s.media ?? [], reactions: [],
     isCommand: Boolean(s.isCommand), nonce: null,

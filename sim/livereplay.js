@@ -140,7 +140,8 @@ function metricsOf(engine, calls, humans, t0) {
     const atTick = mine.filter((c) => (tick?.claims ?? []).includes(c.id));
     return {
       at: Math.round((h.ts - t0) / 1000), persona: h.ping,
-      answered: mine.some((c) => c.anchorId === h.id && c.sentIds.length > 0),
+      // G15: a reply moved onto the human's repeat of the same question answers it too (plan.answerQ: its first ask)
+      answered: mine.some((c) => (c.anchorId === h.id || c.plan?.answerQ === h.id) && c.sentIds.length > 0),
       movedToBot: atTick.some((c) => c.anchorId !== h.id && !humans.has(c.anchorId)),
       lateMs: tick?.cands?.[String(h.ping)]?.lateMs ?? null,
     };

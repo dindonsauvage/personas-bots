@@ -28,6 +28,7 @@ const { FEATURE_NAMES, compute: computeFeatures } = require('./features');
 const timing = require('./timing');
 const { hazardMult, timingMult } = require('../modes');
 const { TurnTakingModelSchema, parseOrThrow } = require('../data/schemas');
+const { pressFloor, PRESS_TARGET, PRESS_MAX_LATENCY_MS } = require('./questions');
 const { nullLogger } = require('../obs/log');
 
 /** @typedef {import('../types').Turn} Turn */
@@ -368,6 +369,11 @@ function fallbackPlan(stats, o, rng) {
  *   the "people answer when pinged" floor
  * @property {boolean} [staleBotBurst]  G14: the bot burst answered a message older than the latest human message of the
  *   channel: no bot answers it (the human's latest message wins, a bot↔bot chain must not bring back what they left)
+ * @property {{ questionId: string, anchorId: string, target: PersonaId|null, only?: boolean }|null} [press]  G15: a
+ *   human's question waiting for an answer — asked again in this burst, or past its window (core/questions.js,
+ *   Director.pressOf): the personas present (to the group) or the bot it was asked to get a hazard floor, and their claims
+ *   answer its last ask (plan.answerQ); `only` (G15 review: the end-of-window tick, on a message already decided): the
+ *   other personas do not draw again
  */
 
 /**
@@ -590,6 +596,36 @@ function decide(t) {
     cands[p.id] = { gate: null, x: Array.from(x, r4), h0: r4(h0), twin, h: r4(h), ...(pace < 1 ? { pace: r4(pace) } : {}) };
   }
 
+  // G15 (live test 2026-10-20: « where do we meet? » asked three times, never answered): a pressing question raises the
+  // answer hazard — to the group: of the personas present (engaged or online, their twin not here: he can answer
+  // himself), so that one of them answers with probability PRESS_ANY; to a bot: of that bot, to PRESS_TARGET
+  /** @type {Set<PersonaId>} */
+  const pressed = new Set();
+  const press = channel.press ?? null;
+  if (press) {
+    const present = scored.filter((c) => (press.target ? c.p.id === press.target
+      : c.twin !== 'HERE' && (t.presence.engaged(c.p.id) || t.presence.status(c.p.id) === 'online')));
+    const floor = press.target ? PRESS_TARGET : pressFloor(present.length);
+    for (const c of present) {
+      c.h = Math.min(Math.max(c.h, floor), H_MAX);
+      pressed.add(c.p.id);
+      const ct = /** @type {CandTrace} */ (cands[c.p.id]);
+      ct.h = r4(c.h);
+      ct.press = r4(floor);
+    }
+    trace.press = press.questionId;
+    // G15 review: the tick at the end of a question's window (Director.onQuestionDue) decides again on a message every
+    // persona already drew on at its own tick — only the personas it presses draw (no second chance for the others)
+    if (press.only === true) {
+      for (let i = scored.length - 1; i >= 0; i--) {
+        const c = scored[i];
+        if (pressed.has(c.p.id)) continue;
+        cands[c.p.id] = { gate: 'press-only' };
+        scored.splice(i, 1);
+      }
+    }
+  }
+
   if (botBurst && scored.length) {
     const cap = bc.rho * Math.pow(bc.gamma, Math.max(0, channel.k - 1));
     const hs = scaleToChainCap(scored.map((c) => c.h), scored.map((c) => c.w >= ADDRESSED_W), cap);
@@ -640,9 +676,11 @@ function decide(t) {
 
   const timed = fired.map((c) => {
     const cond = /** @type {ClaimCond} */ (c.w >= ADDRESSED_W ? 'addressed' : t.presence.engaged(c.p.id) ? 'engaged' : 'cold');
-    const L = hotCapped(Math.round(timing.latency(c.p.stats, cond, t.rng.fork('latency', lastId, c.p.id), {
+    const L0 = hotCapped(Math.round(timing.latency(c.p.stats, cond, t.rng.fork('latency', lastId, c.p.id), {
       scale: c.p.scales.latency, timingMult: timingMult(c.mode), timing: t.timing, horizonSec: cfg.horizonSec,
     })), cond, channel.hot === true);
+    // G15: a pressing question is answered now (core/questions.js PRESS_MAX_LATENCY_MS)
+    const L = pressed.has(c.p.id) ? Math.min(L0, PRESS_MAX_LATENCY_MS) : L0;
     const ct = /** @type {CandTrace} */ (cands[c.p.id]);
     ct.cond = cond;
     ct.L = L;
@@ -654,11 +692,15 @@ function decide(t) {
   }, req.rng));
   /** @param {typeof timed[number]} c @param {boolean} forceReply @returns {ClaimDraft} */
   const draft = (c, forceReply) => {
-    const anchorId = anchorOf(A, c.p.id);
-    const plan = planFor({
-      persona: c.p, ctxType: scene.ctxTypeFor(c.p.id), scene, addressing: A, twin: c.twin, anchorId, cond: c.cond, mode: c.mode,
+    // G15: a claim drawn on a pressing question answers its last ask, as a question (to the group, or to this bot)
+    const q = press && pressed.has(c.p.id) ? press : null;
+    const anchorId = q ? q.anchorId : anchorOf(A, c.p.id);
+    const ctxType = q && c.w < ADDRESSED_W ? (q.target === c.p.id ? 'question_to_me' : 'group_q') : scene.ctxTypeFor(c.p.id);
+    const drawn = planFor({
+      persona: c.p, ctxType, scene, addressing: A, twin: c.twin, anchorId, cond: c.cond, mode: c.mode,
       rng: t.rng.fork('plan', lastId, c.p.id),
     });
+    const plan = q ? { ...drawn, answerQ: q.questionId } : drawn;
     return {
       personaId: c.p.id, channelId: burst.channelId, kind: 'reply', anchorId, createdSeq, cond: c.cond, L: c.L,
       sendAt: burst.endTs + c.L, plan, forceReply, addrW: c.w, h: c.h,

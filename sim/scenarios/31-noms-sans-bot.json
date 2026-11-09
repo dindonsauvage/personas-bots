@@ -1,0 +1,125 @@
+{
+  "id": "31",
+  "title": "Plusieurs bots dans la conversation : la persona les lit sous leur prénom (jamais « (bot) » dans son invite), et une réponse qui les traite de « bots » est refusée",
+  "spec": "G15 point 1 (core/people.js personaLabel / viewText, CADRE sans « (bot) », règle A16 étendue post/character.js callsBot), rejeu paraphrasé du test réel du 2026-10-20",
+  "seed": "scn-31",
+  "world": {
+    "personas": [
+      "exemple"
+    ],
+    "composer": {
+      "kind": "real"
+    },
+    "stats": {
+      "*": {
+        "latency.addressed": {
+          "q": [
+            3000,
+            20000
+          ]
+        },
+        "latency.late.rate": 0
+      }
+    },
+    "llm": {
+      "replies": [
+        [
+          "bande de bots"
+        ],
+        [
+          "pas ouf"
+        ]
+      ]
+    }
+  },
+  "steps": [
+    {
+      "say": "bot:autre",
+      "text": "t'as vu la finale hier soir ?",
+      "as": "autre"
+    },
+    {
+      "advance": "5s"
+    },
+    {
+      "say": "bot:tiers",
+      "text": "@Alex (bot) ouais trop longue",
+      "mentions": [
+        "bot:autre"
+      ],
+      "as": "tiers"
+    },
+    {
+      "advance": "5s"
+    },
+    {
+      "repeat": [
+        {
+          "say": "lea",
+          "text": "@Camille (bot) et toi t'en penses quoi de la finale ?",
+          "mentions": [
+            "bot:exemple"
+          ],
+          "as": "ping"
+        }
+      ],
+      "until": {
+        "path": "sent.length",
+        "gte": 1
+      },
+      "within": "2m"
+    },
+    {
+      "advance": "1m"
+    }
+  ],
+  "assert": [
+    {
+      "path": "prompts[0].system",
+      "notMatch": "\\(bot\\)",
+      "note": "ni l'étiquette du compte, ni la légende « X (bot) »"
+    },
+    {
+      "path": "prompts[0].last",
+      "notMatch": "\\(bot\\)",
+      "note": "le transcript : les autres bots sous leur prénom"
+    },
+    {
+      "path": "prompts[0].last",
+      "match": "\\] Alex : t'as vu la finale"
+    },
+    {
+      "path": "prompts[0].last",
+      "match": "\\] Sam : @Alex ouais trop longue"
+    },
+    {
+      "path": "prompts[0].last",
+      "match": "Léa : @Camille \\(toi\\) et toi"
+    },
+    {
+      "path": "prompts[0].system",
+      "match": "les autres noms = tes potes"
+    },
+    {
+      "count": {
+        "of": "sent",
+        "where": {
+          "content": {
+            "match": "bots"
+          }
+        }
+      },
+      "eq": 0,
+      "note": "jamais « les bots » quand les humains n'en parlent pas"
+    },
+    {
+      "path": "sent[0].content",
+      "match": "^pas ouf"
+    },
+    {
+      "path": "prompts[1].last",
+      "match": "sans parler de bot",
+      "note": "indice de régénération"
+    }
+  ]
+}

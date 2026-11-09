@@ -1,0 +1,93 @@
+{
+  "id": "34",
+  "title": "Le sujet a changé depuis le dernier message de la persona : la consigne le dit ; sa première réponse refusée, la régénération demande de répondre à la question",
+  "spec": "G15 point 5 (composer.js movedOnSince + MOVED_ON_CUE, ANSWER_REGEN_CUE avant le dernier recours), suite du G14 « 12 % sur l'ancien sujet » et « 2 réponses sur 6 en interjection »",
+  "seed": "scn-34",
+  "world": {
+    "personas": [
+      "exemple"
+    ],
+    "composer": {
+      "kind": "real"
+    },
+    "stats": {
+      "*": {
+        "latency.addressed": {
+          "q": [
+            3000,
+            20000
+          ]
+        },
+        "latency.late.rate": 0
+      }
+    },
+    "llm": {
+      "replies": [
+        [
+          "je suis une IA je peux pas répondre à ça"
+        ],
+        [
+          "pas mal mais trop long"
+        ]
+      ]
+    }
+  },
+  "steps": [
+    {
+      "say": "bot:exemple",
+      "text": "la nouvelle saison de l'anime est vraiment trop bien",
+      "as": "own"
+    },
+    {
+      "advance": "20s"
+    },
+    {
+      "say": "sam",
+      "text": "ouais les combats sont fous",
+      "as": "s1"
+    },
+    {
+      "advance": "20s"
+    },
+    {
+      "repeat": [
+        {
+          "say": "alex",
+          "text": "@Camille (bot) au fait t'as pensé quoi du concert de jazz hier ?",
+          "mentions": [
+            "bot:exemple"
+          ],
+          "as": "ping"
+        }
+      ],
+      "until": {
+        "path": "sent.length",
+        "gte": 1
+      },
+      "within": "2m"
+    },
+    {
+      "advance": "1m"
+    }
+  ],
+  "assert": [
+    {
+      "path": "prompts[0].last",
+      "match": "La conversation est passée à autre chose depuis ton dernier message : réponds à celui-là\\."
+    },
+    {
+      "path": "prompts[0].last",
+      "notMatch": "Tu disais",
+      "note": "pas de fil à continuer sur l'ancien sujet"
+    },
+    {
+      "path": "prompts[1].last",
+      "match": "Réponds vraiment à sa question\\.$",
+      "note": "la régénération, avant le dernier recours"
+    },
+    {
+      "path": "sent[0].content",
+      "match": "trop long"
+    }
+  ]
+}

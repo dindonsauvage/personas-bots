@@ -149,7 +149,9 @@ test('invariants: strict alternation ending on user; assistant turns are only re
   const live = messages[messages.length - 1].content;
   for (const t of turns) assert.ok(live.includes(t.text), t.text);
   assert.match(live, /\[21:38\] Camille \(toi\) : ptdr/);
-  assert.match(live, /\[21:31\] Léa \(bot\) : moi j'ai fini le mode taiko/);
+  // G15: another persona bot by its plain first name, and no « (bot) » anywhere in the prompt
+  assert.match(live, /\[21:31\] Léa : moi j'ai fini le mode taiko/);
+  assert.ok(!messages.some((m) => m.content.includes('(bot)')));
   assert.ok(!assistants.some((a) => a.includes("t'en penses quoi")));
 });
 

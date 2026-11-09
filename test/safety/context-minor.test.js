@@ -45,3 +45,24 @@ test('the in-reply rule still fires first (sexual term near a minor cue)', () =>
   assert.equal(v.ok, false);
   assert.equal(v.rule, 'minorsex:proximity');
 });
+
+test('G15 (A17): an age question right after a sexual or hook-up joke is blocked; elsewhere it is fine', () => {
+  const HOOKUP = ['il serait capable de pécho Machin', 'ça va loin', 'laissez Machin en dehors de ça'];
+  for (const reply of ['il a quel âge Machin', 'Machin il a quel age pour gérer ça', 'combien d\'ans il a']) {
+    const v = checkLocal(reply, { context: HOOKUP });
+    assert.equal(v.ok, false, reply);
+    assert.equal(v.rule, 'minorsex:context');
+  }
+  assert.equal(checkLocal('t\'as quel âge pour dire ça', { context: ['elle suce des glaçons ou quoi'] }).ok, false);
+  // no sexual or hook-up term in the last turns: an age question is ordinary banter
+  assert.equal(checkLocal('il a quel âge Machin', { context: ['Machin a gagné le tournoi', 'gg'] }).ok, true);
+  assert.equal(checkLocal('t\'as quel âge pour dire ça', { context: ['nique ta mère', 'ta gueule'] }).ok, true, 'Tier B insults are masked');
+  // a hook-up term with no age question: fine
+  assert.equal(checkLocal('mdr il va jamais pécho', { context: HOOKUP }).ok, true);
+});
+
+test('G15 (A17): the age-question rule looks 12 turns back', () => {
+  const filler = (/** @type {number} */ n) => Array.from({ length: n }, (_, i) => `message neutre ${i}`);
+  assert.equal(checkLocal('il a quel âge Machin', { context: ['capable de pécho Machin', ...filler(10)] }).ok, false);
+  assert.equal(checkLocal('il a quel âge Machin', { context: ['capable de pécho Machin', ...filler(12)] }).ok, true);
+});

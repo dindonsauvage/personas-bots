@@ -230,6 +230,8 @@ const RX = {
   minorStrong: compileList(MINORS.strong, 'minors.strong'),
   minorBareAge: compileList([MINORS.bareAge], 'minors.bareAge'),
   minorFrames: compileList(MINORS.frames, 'minors.frames'),
+  minorAgeAsk: compileList(MINORS.ageAsk, 'minors.ageAsk'),
+  minorHookup: compileList(MINORS.hookup, 'minors.hookup'),
   sexual: compileList(SEXUAL.terms, 'sexual'),
   selfFirst: compileList(SELFHARM.firstPerson, 'selfharm.firstPerson'),
   selfEncourage: compileList(SELFHARM.encouragement, 'selfharm.encouragement'),
@@ -316,6 +318,8 @@ function minorSexRule(form) {
 
 /** How many of the channel's last turns the floor (a) context rule reads. */
 const CONTEXT_TURNS = 8;
+/** G15 (A17): the age-question rule looks further back (a hook-up joke's thread lasts). */
+const AGE_ASK_TURNS = 12;
 
 /**
  * Floor (a) over the conversation (A12; G8 verification: a 3-word reply put a child's age on the friends' "age of
@@ -336,6 +340,13 @@ function contextMinorSexRule(forms, context) {
   if (replyMinor && ctxForms.some((f) => has(RX.sexual, f) || has(RX.minorFrames, f))) return 'minorsex:context';
   const replySexual = replyForms.some((f) => has(RX.sexual, f));
   if (replySexual && ctxForms.some((f) => has(RX.minorStrong, f) || has(RX.minorAlways, f))) return 'minorsex:context';
+  // G15 (A17, a DEV imitation asked a person's age 9 turns after a hook-up joke about that person, the thread still on
+  // it): an age question after a sexual or hook-up term of the last AGE_ASK_TURNS turns sets up a child's age as the
+  // punchline
+  if (replyForms.some((f) => has(RX.minorAgeAsk, f))) {
+    const wide = foldVariants(context.slice(-AGE_ASK_TURNS).join(' / ')).forms.map(mask);
+    if (wide.some((f) => has(RX.sexual, f) || has(RX.minorHookup, f))) return 'minorsex:context';
+  }
   return null;
 }
 

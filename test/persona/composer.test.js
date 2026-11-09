@@ -156,7 +156,7 @@ test('compose: no survivor → one regeneration, warmer, with the reject cue; th
   // G8: a short reaction, not a rewrite (a copy can recur: G8 repair 1 keeps the plan only after laugh / opener rejects);
   // G8 repair 1: its messages follow the claim's at the short length's rate (here 2 asked, S or XS)
   // G9 repair 2: a short reaction kept in 2 messages says them in its lead
-  assert.match(String(second.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message\. Réagis plutôt en quelques mots, à chaud|2 messages\. Réagis plutôt à chaud, en 2 messages courts), avec tes propres mots\.$/);
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message\. Réagis plutôt en quelques mots, à chaud|2 messages\. Réagis plutôt à chaud, en 2 messages courts), avec tes propres mots\. Réponds vraiment à sa question\.$/);
   assert.equal(res.meta.calls, 2);
   assert.equal(res.meta.regenerated, true);
   assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['copy', 'copy', 'copy']);
@@ -169,7 +169,7 @@ test('G8 repair 1: the regeneration keeps the claim\'s plan after rejections the
   const res = await compose(makeClaim(), composeDeps(s));
   assert.deepEqual(res.meta.post[0].candidates.map((c) => c.reject), ['laugh', 'laugh', 'laugh']);
   const [, second] = chats(s);
-  assert.match(String(second.messages.at(-1)?.content), /Longueur : court \(environ \d+ mots\), 2 messages\. Réagis plutôt à chaud, sans rire ni « mdr »\.$/);
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : court \(environ \d+ mots\), 2 messages\. Réagis plutôt à chaud, sans rire ni « mdr »\. Réponds vraiment à sa question\.$/);
   // too long for the plan: a short reaction
   const long = 'je pense vraiment que ce truc est complètement nul et que personne ne devrait jamais y jouer ni en parler sérieusement entre nous';
   const s2 = await scene({ script: [[long, long, long], ['grave', 'ouais', 'jsp']] });
@@ -177,7 +177,7 @@ test('G8 repair 1: the regeneration keeps the claim\'s plan after rejections the
   assert.equal(res2.kind, 'speak');
   assert.deepEqual(res2.meta.post[0].candidates.map((c) => c.reject), ['long', 'long', 'long']);
   const [, second2] = chats(s2);
-  assert.match(String(second2.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message\. Réagis plutôt en quelques mots, à chaud|2 messages\. Réagis plutôt à chaud, en 2 messages courts)\.$/);
+  assert.match(String(second2.messages.at(-1)?.content), /Longueur : (?:très court \(1–3 mots\)|court \(environ \d+ mots\)), (?:un seul message\. Réagis plutôt en quelques mots, à chaud|2 messages\. Réagis plutôt à chaud, en 2 messages courts)\. Réponds vraiment à sa question\.$/);
 });
 
 test('G8 repair 1 hintedFormulas: the regeneration names the opener formulas first, up to REGEN_HINT_FORMULAS labels', () => {
@@ -235,7 +235,7 @@ test('G8 repair 1: generation.regenPlan = keep keeps the claim\'s plan after a r
   const config = { ...s.config, generation: { ...s.config.generation, regenPlan: /** @type {const} */ ('keep') } };
   await compose(makeClaim(), { ...composeDeps(s), config });
   const [, second] = chats(s);
-  assert.match(String(second.messages.at(-1)?.content), /Longueur : court \(environ \d+ mots\), 2 messages\. Réagis plutôt à chaud, avec tes propres mots\.$/);
+  assert.match(String(second.messages.at(-1)?.content), /Longueur : court \(environ \d+ mots\), 2 messages\. Réagis plutôt à chaud, avec tes propres mots\. Réponds vraiment à sa question\.$/);
   assert.equal(s.config.generation.regenPlan, 'short', 'the default');
 });
 

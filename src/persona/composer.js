@@ -39,6 +39,8 @@ const { postProcess, regenKeepsPlan, regenCueFor } = require('../post/pipeline')
 const { checkLocal, checkModeration } = require('../safety/safety');
 const { LEXICONS } = require('../core/lexicons');
 const { isRenderable } = require('../core/render');
+const { isSpeech } = require('../core/scene');
+const { changesSubject, anchorContext, namesOf, contentStems } = require('../core/topic');
 const { nullLogger } = require('../obs/log');
 const { buildMessages, peopleInWindow, windowFoldedOf, reasonText, gifFavourites } = require('./promptBuilder');
 const { promisesGif } = require('./gifPromise');
@@ -405,12 +407,15 @@ const X_REASONS = new Set(['question_to_me', 'addressed', 'group_q', 'media', 'l
  * @param {PersonaRuntime} persona
  * @param {People} people
  * @param {number} now
+ * @param {readonly Turn[]} [windowTurns]  G15 review: the window (a bot whose human is there keeps « (bot) »)
  */
-function liveReason(claim, anchor, persona, people, now) {
+function liveReason(claim, anchor, persona, people, now, windowTurns = []) {
   const plan = claim.plan;
   if (!anchor || anchor.deleted || !X_REASONS.has(plan.ctxType)) return plan.reasonText;
+  // G15 review: a persona bot whose human is in the window is « Prénom (bot) », as in the transcript
+  const twinsHere = typeof people.twinsHereIn === 'function' ? people.twinsHereIn(windowTurns, persona.id) : null;
   return reasonText(plan.ctxType, {
-    who: people.authorLabel(anchor.author, persona.id),
+    who: people.authorLabel(anchor.author, twinsHere?.size ? { personaId: persona.id, twinsHere } : persona.id),
     whoIsTwin: anchor.author.kind === 'human' && anchor.author.personId === persona.personId,
     firstName: persona.firstName,
     durationMs: Math.max(0, now - anchor.ts),
@@ -546,11 +551,17 @@ function gatherContext(claim, deps, now) {
     ? [...deps.ownReplyParts]
     : stored ? replyPartsOfStored(stored) : replyPartsOfTurns(visible, isOwn).slice(-HISTORY.own);
   const twinTurns = ring.filter((t) => !t.deleted && isTwin(t));
+  // G15 review: a persona bot whose human is in the window keeps « Prénom (bot) » (People.twinsHereIn), as in the transcript
+  const twinsHere = typeof people.twinsHereIn === 'function' ? people.twinsHereIn(windowTurns, persona.id) : null;
+  /** @type {import('../core/people').Viewer} */
+  const viewer = twinsHere?.size ? { personaId: persona.id, twinsHere } : persona.id;
+  // G15: what the persona reads of a text: another persona bot by its plain first name (People.viewText)
+  const view = (/** @type {string} */ text) => (typeof people.viewText === 'function' ? people.viewText(text, viewer) : text);
 
   /** @type {Set<string>} */
   const labels = new Set();
   for (const t of windowTurns) {
-    labels.add(people.authorLabel(t.author, persona.id));
+    labels.add(people.authorLabel(t.author, viewer));
     if (t.author.personId) labels.add(people.displayName(t.author.personId));
   }
   const addresseeId = anchor?.author.personId ?? null;
@@ -558,6 +569,10 @@ function gatherContext(claim, deps, now) {
   // the message the reply answers: the anchor, else the last turn of someone else; an opener answers nobody
   const focusTurn = claim.kind === 'initiative' ? null
     : anchor && !anchor.deleted ? anchor : visible.filter((t) => !isOwn(t)).at(-1) ?? null;
+  // G15 (live test 2026-10-20): a human's question still waiting for an answer (plan.answerQ, the Director): quoted in the
+  // cue when the message answered is not the question itself
+  const asked = claim.plan.answerQ ? transcript.get(claim.plan.answerQ) ?? null : null;
+  const own = ownThreadOf(visible, isOwn, focusTurn);
   // G8 B: the person answered by first name (a `{NAME}` tic, post/tics.js): a known person other than the persona's own
   const addresseePid = focusTurn?.author.personId ?? null;
   return {
@@ -579,9 +594,17 @@ function gatherContext(claim, deps, now) {
     // the message the reply answers (the score's echo term)
     lastText: focusTurn?.text ?? null,
     // G7 (G6 REPORT P1 item 7): the same message, quoted in the cue with its author (who says what, last)
-    focus: focusTurn ? { who: people.authorLabel(focusTurn.author, persona.id), text: focusTurn.text } : null,
+    focus: focusTurn ? { who: people.authorLabel(focusTurn.author, viewer), text: view(focusTurn.text) } : null,
     // G9 (G9 diag P2 §4, P3 §5): the persona's own message among the last turns before the one answered (its thread)
-    ownThread: claim.kind === 'initiative' ? null : ownThreadOf(visible, isOwn, focusTurn),
+    ownThread: claim.kind === 'initiative' || !own ? null : { text: view(own.text) },
+    // G15 (G14 REPORT §1): a human changed the subject since the persona's own last message of the window
+    movedOn: claim.kind !== 'initiative' && movedOnSince(windowTurns, isOwn, focusTurn, people),
+    // G15: the question waiting for an answer, when the message answered is not it
+    answerQ: asked && !asked.deleted && asked.id !== focusTurn?.id ? { text: view(asked.text) } : null,
+    // G15 (A16 character rule): the humans' last turns — whether they talk about bots (post/character.js callsBot)
+    humanTexts: visible.filter((t) => t.author.kind === 'human' && now - t.ts <= HUMAN_TALK_MS).slice(-HUMAN_TALK_TURNS).map((t) => t.text),
+    // G15: the authors of the last turns, most recent first (a plain « @Prénom » names the bot when it is the one there)
+    recentByRecency: [...new Set(ring.filter((t) => !t.deleted).slice(-HISTORY.recentAuthors).reverse().map((t) => t.author.id))],
     twinTexts: twinTurns.slice(-HISTORY.twin).map((t) => t.text),
     twinLastTs: deps.twin?.lastPostTs ?? twinTurns.at(-1)?.ts ?? null,
     labels: [...labels],
@@ -590,6 +613,45 @@ function gatherContext(claim, deps, now) {
     addresseeId,
   };
 }
+
+/** G15: the humans' turns of the last HUMAN_TALK_MS, at most HUMAN_TALK_TURNS, tell whether they talk about bots. */
+const HUMAN_TALK_MS = 30 * 60_000;
+const HUMAN_TALK_TURNS = 5;
+
+/**
+ * G15 (G14 REPORT §1: after a topic change, 12 % of the replies still talked about the old topic): the message answered
+ * — a human's — takes the conversation away from the persona's own last message of the window: it changes the subject of
+ * that message and the turns before it (core/topic.js changesSubject; a reply to the persona's message goes on with it),
+ * both saying something (MOVED_ON_MIN_WORDS content words each). Measured on the G11-G12 DEV cases: the looser reading
+ * (any newer human message, any length) fired on 50 % of them — chat lines rarely share a word —, this one on 3.6 %.
+ * False without an own message of the window before the message answered.
+ * @param {readonly Turn[]} turns  the prompt window, chronological
+ * @param {(t: Turn) => boolean} isOwn
+ * @param {Turn|null} focus  the message answered
+ * @param {People} people
+ */
+function movedOnSince(turns, isOwn, focus, people) {
+  if (!focus || isOwn(focus) || focus.author.kind !== 'human' || !isSpeech(focus)) return false;
+  const shown = turns.filter((t) => !t.deleted && isRenderable(t));
+  const i = shown.findIndex((t) => t.id === focus.id);
+  if (i < 0) return false;
+  let k = i - 1;
+  while (k >= 0 && !isOwn(shown[k])) k--;
+  if (k < 0) return false;
+  const mine = shown[k];
+  const o = { names: namesOf(/** @type {any} */ (people)), thread: new Set([mine.id]), lookup: (/** @type {string} */ id) => shown.find((t) => t.id === id) };
+  if (contentStems(mine, o).size < MOVED_ON_MIN_WORDS || contentStems(focus, o).size < MOVED_ON_MIN_WORDS) return false;
+  return changesSubject(focus, anchorContext(mine, shown), o);
+}
+
+/** G15: content words (core/topic.js) the persona's message and the message answered both need for a change of subject. */
+const MOVED_ON_MIN_WORDS = 3;
+
+/**
+ * G15 (G14 REPORT §2: 2 of 6 addressed answers fell back to an interjection, the last resort once every written answer was
+ * rejected): the regeneration of a question asked to the persona — the call before that last resort — asks for an answer.
+ */
+const ANSWER_REGEN_CUE = ' Réponds vraiment à sa question.';
 
 /**
  * @param {Claim} claim
@@ -796,7 +858,7 @@ async function composeInner(claim, deps, meta, hold = { post: null }) {
     ? new Set([...written, ...(persona.realRates?.questionOpeners ?? [])]) : written;
   const quotaCue = formulaHint(atQuota, pressure, null, { written: hintWritten, extra: [...motifs, ...openers] });
   meta.hinted = [hintedFormulas(atQuota, pressure, null, { written: hintWritten }).map((t) => t.id)];
-  const plan = { ...basePlan, reasonText: liveReason(claim, ctx.anchor, persona, people, now) };
+  const plan = { ...basePlan, reasonText: liveReason(claim, ctx.anchor, persona, people, now, ctx.windowTurns) };
   // G8 repair 1: room for the plan's length (a per-message p99 left 40 tokens to a plan of 2 messages and 21–45 words)
   params.maxTokens = planMaxTokens(params.maxTokens, basePlan.bucket, config.generation);
   if (meta.params) meta.params.maxTokens = params.maxTokens;
@@ -828,6 +890,8 @@ async function composeInner(claim, deps, meta, hold = { post: null }) {
     addresseeId: ctx.addresseeId,
     focus: ctx.focus,
     ownThread: ctx.ownThread,
+    movedOn: ctx.movedOn,
+    answerQ: ctx.answerQ,
     extraCue: openerCue + extraCue,
     budgets: deps.budgets,
   });
@@ -1050,7 +1114,9 @@ async function composeInner(claim, deps, meta, hold = { post: null }) {
     // regenCueFor: « en quelques mots » alone made one message of 11 in 13 such regenerations)
     // (G9 repair 2 also tried naming the over-used first words and recurring pairs in the regeneration's hint: on 4
     // personas the regenerations that failed again rose from 8 of 77 to 9 of 35 — not kept, REPAIR-2 §3)
-    const second = prompt(formulaHint(atQuota, pressure, failed, { regen: true }) + regenCueFor(result.cueSuffix, short.parts), short);
+    // G15: a question asked to the persona (or one still waiting for an answer, whose cue asks it already): an answer
+    const answer = plan.ctxType === 'question_to_me' && !plan.answerQ ? ANSWER_REGEN_CUE : '';
+    const second = prompt(formulaHint(atQuota, pressure, failed, { regen: true }) + regenCueFor(result.cueSuffix, short.parts) + answer, short);
     meta.hinted?.push([...hintedFormulas(atQuota, pressure, failed, { regen: true }).map((t) => t.id), ...failed]);
     const temperature = Math.min(2, params.temperature + result.temperatureBump);
     const regenPlan = regenOf(post.plan);
@@ -1322,6 +1388,8 @@ function postContext(claim, deps, ctx, shots) {
     channelTexts: ctx.channelTexts,
     recentTexts: ctx.recentTexts,
     twinTexts: ctx.twinTexts,
+    // G15 (A16 character rule): the humans' last turns
+    humanTexts: ctx.humanTexts,
     lastText: ctx.lastText,
     // G8: the persona's echo ledger (the echo budget, post/echo.js)
     echoLedger: persona.echoLedger ?? null,
@@ -1350,7 +1418,10 @@ function postContext(claim, deps, ctx, shots) {
     inlineEmojiMap: persona.globalStats?.inlineEmojiMap,
     mentions: {
       resolve: (name) => {
-        const r = people.resolveOutputMention(name);
+        // G15: a plain « @Prénom » names that person's bot when the bot, not the human, is the one in the conversation
+        const prefer = [...(opener ? [pingUserId] : [anchorAuthor?.id ?? null]), ...(opener ? [] : ctx.recentByRecency)]
+          .filter((x) => typeof x === 'string');
+        const r = people.resolveOutputMention(name, { prefer });
         return r ? { userId: r.userId, kind: r.kind } : null;
       },
       mentionRate,
@@ -1365,7 +1436,7 @@ function postContext(claim, deps, ctx, shots) {
 }
 
 module.exports = {
-  ownThreadOf, OWN_THREAD_TURNS, lengthShifted, lengthShiftOf, shiftProbsDown, SHIFT_DOWN,
+  ownThreadOf, OWN_THREAD_TURNS, movedOnSince, ANSWER_REGEN_CUE, lengthShifted, lengthShiftOf, shiftProbsDown, SHIFT_DOWN,
   compose, callParams, maxTokensFor, planMaxTokens, regenSeed, gatherContext, plainOutput, liveReason, formulaHint, hintedFormulas, recentlyWritten,
   recordFormulaPressure, balanceForms, shortReactionPlan, STOP, HISTORY, HINT_FORMULAS, REGEN_HINT_FORMULAS, TOKENS_PER_WORD,
 };

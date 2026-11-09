@@ -154,6 +154,29 @@ function shortExcerpt(s, n) {
   return (sp > n / 2 ? cut.slice(0, sp) : cut).trimEnd() + '…';
 }
 
+/**
+ * G15: a turn's text as the viewer reads it (People.viewText: the « Prénom (bot) » of a mention of a persona bot becomes
+ * the viewer's label of it, « Prénom » or « Prénom (toi) »; a neutral viewer reads it as stored).
+ * @param {string} text @param {LineOptions} o
+ */
+function viewed(text, o) {
+  return typeof o.people.viewText === 'function' ? o.people.viewText(text, o.viewer) : text;
+}
+
+/**
+ * G15 review: a persona viewer of a window where a persona bot and its human both are reads that bot as « Prénom (bot) »
+ * (People.twinsHereIn); a viewer that already says it (twinsHere) or a neutral one is kept.
+ * @param {Viewer} viewer @param {readonly Turn[]} turns @param {People} people
+ * @returns {Viewer}
+ */
+function withTwinsHere(viewer, turns, people) {
+  if (!viewer || typeof people.twinsHereIn !== 'function') return viewer;
+  if (typeof viewer !== 'string' && (viewer.twinsHere || !viewer.personaId)) return viewer;
+  const personaId = typeof viewer === 'string' ? viewer : viewer.personaId;
+  const twinsHere = people.twinsHereIn(turns, personaId);
+  return twinsHere.size ? { ...(typeof viewer === 'string' ? {} : viewer), personaId, twinsHere } : viewer;
+}
+
 /** @param {readonly Turn[]} turns */
 function chronological(turns) {
   return [...turns].sort((a, b) => a.ts - b.ts || a.seq - b.seq);
@@ -181,8 +204,8 @@ function replyArrow(ref, o) {
   const who = target ? o.people.authorLabel(target.author, o.viewer) : ref.authorId ? o.people.label(ref.authorId, o.viewer) : '';
   let ex = '';
   if (target?.deleted) ex = '(supprimé)';
-  else if (target) ex = target.isCommand ? '' : shortExcerpt(flat(target.text), EXCERPT_CHARS);
-  else if (ref.excerpt) ex = shortExcerpt(ref.excerpt, EXCERPT_CHARS);
+  else if (target) ex = target.isCommand ? '' : shortExcerpt(flat(viewed(target.text, o)), EXCERPT_CHARS);
+  else if (ref.excerpt) ex = shortExcerpt(viewed(ref.excerpt, o), EXCERPT_CHARS);
   if (!who && !ex) return '';
   return ` ↪${who ? ` ${who}` : ''}${ex ? ` « ${ex} »` : ''}`;
 }
@@ -202,7 +225,7 @@ function turnLine(t, prevShown, above, o) {
   }
   const label = o.people.authorLabel(t.author, o.viewer) + (above ? ' (plus haut)' : '');
   const arrow = t.replyTo && t.replyTo.id !== prevShown?.id ? replyArrow(t.replyTo, o) : '';
-  return `${time} ${label}${arrow} : ${truncate(flat(t.text), o.maxChars)}${reactionsSuffix(t, o)}`;
+  return `${time} ${label}${arrow} : ${truncate(flat(viewed(t.text, o)), o.maxChars)}${reactionsSuffix(t, o)}`;
 }
 
 /**
@@ -243,7 +266,7 @@ function render(turns, opts) {
   /** @type {LineOptions} */
   const o = {
     people: opts.people,
-    viewer: opts.viewer,
+    viewer: withTwinsHere(opts.viewer, vis, opts.people),
     tz: opts.tz ?? DEFAULT_TZ,
     now: opts.now ?? vis[vis.length - 1].ts,
     gapMarkerMin: opts.gapMarkerMin ?? 15,

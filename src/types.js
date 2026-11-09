@@ -136,6 +136,8 @@
  *   ctxType; the cue asks for one when drawn (persona/promptBuilder.js), nothing is enforced (absent: no measured rate)
  * @property {'gif'|'emote'} [ask]  G14: the claim answers a request for a GIF / an emote meant for this bot (the
  *   Director, from Scene.ask): the planner drew that form, and a reply that promises a GIF sends one (persona/composer.js)
+ * @property {string} [answerQ]  G15: the id of a human's question that is still waiting for an answer (asked again, or
+ *   left unanswered past its window — core/questions.js): the cue asks for a real answer to it (persona/promptBuilder.js)
  */
 
 // ───────────────────────────── §3 claims and composition ─────────────────────────────

@@ -70,15 +70,17 @@ const SUMMARY = {
 };
 
 test('summary: injected only when the window does not reach the conversation start, with the viewer’s labels', async () => {
-  const m = makeMemory();
+  // G15: no reuse cooldown here (the same summary is read for several viewers in a row; g15-memory.test.js covers it)
+  const m = makeMemory({ cfg: { memory: { reuseCooldownHours: 0 } } });
   m.chatter(60, MIN); // one conversation; the window keeps the newest 40 turns (seq 21 → 60)
   await m.clock.advanceTo(m.lastTs + MIN);
   m.store.summaries.add({ channelId: CH, uptoSeq: 20, ts: m.clock.now(), data: SUMMARY });
   assert.equal(m.memory.forPrompt('exemple', CH, [], '').summary,
     'Camille (toi) a lancé un débat sur Silksong et Camille (le vrai) a répondu. Blagues en cours : le clavier cassé. '
     + 'Questions en suspens : qui vient samedi ?');
+  // G15: another persona bot by its plain first name, as in the viewer's transcript
   assert.equal(m.memory.forPrompt('lea-bot', CH, [], '').summary,
-    'Camille (bot) a lancé un débat sur Silksong et Camille a répondu. Blagues en cours : le clavier cassé. '
+    'Camille a lancé un débat sur Silksong et Camille a répondu. Blagues en cours : le clavier cassé. '
     + 'Questions en suspens : qui vient samedi ?');
   // the composer's real window reaches the conversation start; or the caller opts out
   assert.equal(m.memory.forPrompt('lea-bot', CH, [], '', { windowStartSeq: 1 }).summary, null);
@@ -89,18 +91,18 @@ test('summary: injected only when the window does not reach the conversation sta
 });
 
 test('summary: not for a short conversation (unless asked, e.g. an opener), nor from an older conversation', async () => {
-  const m = makeMemory();
+  const m = makeMemory({ cfg: { memory: { reuseCooldownHours: 0 } } });
   m.chatter(20, MIN);
   m.add([{ by: 'alex', text: 'on reprend', ts: m.lastTs + 3 * 60 * MIN }]); // a new conversation starts at seq 21
   m.chatter(9, MIN);
   await m.clock.advanceTo(m.lastTs + MIN);
   m.store.summaries.add({ channelId: CH, uptoSeq: 20, ts: m.clock.now(), data: SUMMARY });
   assert.equal(m.memory.forPrompt('lea-bot', CH, [], '').summary, null); // the window shows the whole conversation
-  assert.match(String(m.memory.forPrompt('lea-bot', CH, [], '', { includeSummary: true }).summary), /^Camille \(bot\) a lancé/);
+  assert.match(String(m.memory.forPrompt('lea-bot', CH, [], '', { includeSummary: true }).summary), /^Camille a lancé/);
 
   m.chatter(50, MIN); // the conversation grows past the window
   await m.clock.advanceTo(m.lastTs + MIN);
-  assert.match(String(m.memory.forPrompt('lea-bot', CH, [], '').summary), /^Camille \(bot\) a lancé/); // summary right before it
+  assert.match(String(m.memory.forPrompt('lea-bot', CH, [], '').summary), /^Camille a lancé/); // summary right before it
   const m2 = makeMemory();
   m2.chatter(20, MIN);
   m2.add([{ by: 'alex', text: 'on reprend', ts: m2.lastTs + 3 * 60 * MIN }]);
@@ -111,7 +113,7 @@ test('summary: not for a short conversation (unless asked, e.g. an opener), nor 
 });
 
 test('summary: the TranscriptStore view gives the same answer as the store view', async () => {
-  const m = makeMemory({ transcripts: (store, clock) => new TranscriptStore({ store, now: () => clock.now() }) });
+  const m = makeMemory({ cfg: { memory: { reuseCooldownHours: 0 } }, transcripts: (store, clock) => new TranscriptStore({ store, now: () => clock.now() }) });
   m.chatter(60, MIN);
   await m.clock.advanceTo(m.lastTs + MIN);
   m.store.summaries.add({ channelId: CH, uptoSeq: 20, ts: m.clock.now(), data: SUMMARY });

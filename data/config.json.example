@@ -249,7 +249,9 @@
   "memory": {
     "summaryEvery": 30,
     "factsTtlDays": 60,
-    "selfClaimTtlDays": 30
+    "selfClaimTtlDays": 30,
+    "reuseCooldownHours": 48,
+    "gagsPerPrompt": 1
   },
   "reactions": {
     "enabled": true,

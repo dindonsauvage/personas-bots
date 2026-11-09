@@ -15,6 +15,7 @@
  */
 
 const { emojiKey, tidy, isGifSlot } = require('./text');
+const { unglueShortcodes } = require('./emojis');
 
 /** A resolved Discord emote, masked while the rest is read. */
 const DISCORD_RE = /<a?:[A-Za-z0-9_]{2,32}:\d+>/g;
@@ -104,11 +105,12 @@ function mapEmote(name, known, o = {}) {
  * Repairs or drops the malformed custom emote tokens of the lines (see the header).
  * @param {readonly string[]} lines
  * @param {EmoteRepairContext} ctx
- * @returns {{ lines: string[], repaired: number, dropped: number }}
+ * @returns {{ lines: string[], repaired: number, dropped: number, unglued: number }}
  */
 function repairEmotes(lines, ctx) {
   let repaired = 0;
   let dropped = 0;
+  let unglued = 0;
   const standard = ctx.standard ?? {};
   /** @type {string[]} */
   const out = [];
@@ -124,6 +126,11 @@ function repairEmotes(lines, ctx) {
       return `${MASK}${held.length - 1}${MASK}`;
     };
     let s = line.replace(DISCORD_RE, hold).replace(/https?:\/\/\S+/g, hold);
+    // G15 (live test 2026-10-18: « ouais:thinking: » went out as written): a shortcode glued to a word gets its space first
+    // (glued to the word after it: only a known one — a standard shortcode or an emote of the persona)
+    const u = unglueShortcodes(s, (name) => ctx.known.includes(name) || Object.hasOwn(standard, `:${name}:`));
+    s = u.line;
+    unglued += u.n;
     s = s.replace(COMPLETE_RE, (m, /** @type {string} */ name) => {
       if (ctx.known.includes(name) || Object.hasOwn(standard, m)) return hold(m);
       const to = mapEmote(name, ctx.known);
@@ -152,7 +159,7 @@ function repairEmotes(lines, ctx) {
     const t = s === line ? line : tidy(s);
     if (t) out.push(t);
   }
-  return { lines: out, repaired, dropped };
+  return { lines: out, repaired, dropped, unglued };
 }
 
 module.exports = { repairEmotes, knownEmotes, mapEmote, withinOne };

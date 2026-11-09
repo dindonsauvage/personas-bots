@@ -418,9 +418,13 @@ test('REPORT2 §4c: an unprompted "je suis un bot / une IA" is rejected unless b
   for (const line of ['jsuis qu’un bot moi', 'Je suis le bot du serveur mdr', 'chui une IA tkt', 'en tant qu\'IA je dirais non', "c'est moi le robot", 'je ne suis qu\'un bot']) {
     assert.equal(P.runCandidate(line, ctx(calm)).reject, 'meta-bot', line);
   }
-  for (const line of ['je suis là', 'je suis bottée', 'le bot de Sam est cassé', 'je suis allé voir le film']) {
+  for (const line of ['je suis là', 'je suis bottée', 'je suis allé voir le film']) {
     assert.equal(P.runCandidate(line, ctx(calm)).reject, null, line);
   }
+  // G15 (A16 extended): calling someone else's bot a bot is no meta-bot claim, but the calls-bot rule refuses it while
+  // nobody talks about bots
+  assert.equal(P.runCandidate('le bot de Sam est cassé', ctx(calm)).reject, 'calls-bot');
+  assert.equal(P.runCandidate('le bot de Sam est cassé', ctx([...calm, 'les bots du serveur rament'])).reject, null);
   // review FIX6: a claim about being one, not any sentence where "je suis" and IA / bot meet
   for (const line of ['je suis vraiment un bot', 'je suis juste une IA', 'je suis pas un robot moi', 'je suis l’IA du serveur', 'je suis un putain de bot', 'moi, le bot ?']) {
     assert.equal(P.runCandidate(line, ctx(calm)).reject, 'meta-bot', line);

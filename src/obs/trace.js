@@ -38,6 +38,7 @@ const { nullLogger } = require('./log');
  * @property {boolean} [lateSkip]  G14: explicitly addressed, not fired, no late answer: the channel is active and the bot
  *   around (turnTaking.decide)
  * @property {number} [pace]  G14 review: cap pacing factor < 1 applied to the hazard (config caps.paceFrom)
+ * @property {number} [press]  G15: the hazard floor of a human's question waiting for an answer (core/questions.js)
  */
 
 /**
@@ -53,6 +54,7 @@ const { nullLogger } = require('./log');
  * @property {number} [k]  consecutive bot bursts
  * @property {boolean} [hot]  G14: several messages a minute in the channel (latencies of the bots in the conversation capped)
  * @property {boolean} [active]  G14: a conversation going on in the channel (no late answer for a bot that is around)
+ * @property {string} [press]  G15: the id of the pressing question this tick raised the answer hazard for
  * @property {Record<string, CandTrace>} [cands]
  * @property {string[]} claims  claim ids
  * @property {string} reason  'winner <personaId>' | 'silence' | 'muted' | 'chain-cap' | 'human-idle' | …

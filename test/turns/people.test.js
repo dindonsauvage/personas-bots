@@ -54,7 +54,9 @@ test('labels (§6.3): (toi), (le vrai), (bot), plain humans, [bot X], nicknames'
   const p = makePeople();
   assert.equal(p.label(IDS.botCamille, 'exemple'), 'Camille (toi)');
   assert.equal(p.label(IDS.camille, 'exemple'), 'Camille (le vrai)');
-  assert.equal(p.label(IDS.botLea, 'exemple'), 'Léa (bot)');
+  // G15: another persona bot reads under its plain first name; only the neutral render keeps « (bot) »
+  assert.equal(p.label(IDS.botLea, 'exemple'), 'Léa');
+  assert.equal(p.label(IDS.botLea, null), 'Léa (bot)');
   assert.equal(p.label(IDS.lea, 'exemple'), 'Léa');
   assert.equal(p.label(IDS.alex, 'exemple'), 'Alex');
   assert.equal(p.label(IDS.botCamille, null), 'Camille (bot)');

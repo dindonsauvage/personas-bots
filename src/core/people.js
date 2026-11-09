@@ -4,8 +4,9 @@
  * Identity is by id only (people.json, human-confirmed at H2); names are matched in text, never trusted as ids.
  *
  * Labels (§6.3), for a viewer persona V:
- *   V's own bot "Prénom (toi)", V's twin "Prénom (le vrai)", other persona bots "Prénom (bot)",
- *   humans "Prénom" (or displayFallback, or a sanitized nickname), external bots "[bot Name]".
+ *   V's own bot "Prénom (toi)", V's twin "Prénom (le vrai)", other persona bots "Prénom" (G15: their plain first name;
+ *   the neutral render, viewer null, keeps "Prénom (bot)"), humans "Prénom" (or displayFallback, or a sanitized
+ *   nickname), external bots "[bot Name]". viewText applies the same labels to the "Prénom (bot)" written in a text.
  * A shot viewer is a person (`{ personId }`): that person's own lines get "(toi)" (§10.3).
  */
 const { PeopleFileSchema, parseOrThrow } = require('../data/schemas');
@@ -17,6 +18,7 @@ const { compileLexicons } = require('./lexicons');
 /** @typedef {import('../types').PersonId} PersonId */
 /** @typedef {import('../types').PersonaId} PersonaId */
 /** @typedef {import('../types').TurnAuthor} TurnAuthor */
+/** @typedef {import('../types').Turn} Turn */
 
 /**
  * What People needs from a persona config (PersonaConfig satisfies it).
@@ -28,8 +30,10 @@ const { compileLexicons } = require('./lexicons');
  */
 
 /**
- * Whose eyes a label is written for: a persona id (live prompt), a person (shots), or null (neutral).
- * @typedef {PersonaId | { personaId?: PersonaId|null, personId?: PersonId|null } | null | undefined} Viewer
+ * Whose eyes a label is written for: a persona id (live prompt), a person (shots), or null (neutral). `twinsHere`
+ * (People.twinsHereIn): the persona bots whose human is in the same window — those keep « Prénom (bot) ».
+ * @typedef {PersonaId | { personaId?: PersonaId|null, personId?: PersonId|null, twinsHere?: ReadonlySet<PersonaId>|null }
+ *   | null | undefined} Viewer
  */
 
 /**
@@ -163,11 +167,14 @@ function parseBound(s, isEnd) {
   return isEnd && /^\d{4}-\d{2}-\d{2}$/.test(s) ? ms + DAY_MS : ms;
 }
 
-/** @param {Viewer} v @returns {{ personaId: PersonaId|null, personId: PersonId|null }} */
+/**
+ * @param {Viewer} v
+ * @returns {{ personaId: PersonaId|null, personId: PersonId|null, twinsHere: ReadonlySet<PersonaId>|null }}
+ */
 function viewerOf(v) {
-  if (!v) return { personaId: null, personId: null };
-  if (typeof v === 'string') return { personaId: v, personId: null };
-  return { personaId: v.personaId ?? null, personId: v.personId ?? null };
+  if (!v) return { personaId: null, personId: null, twinsHere: null };
+  if (typeof v === 'string') return { personaId: v, personId: null, twinsHere: null };
+  return { personaId: v.personaId ?? null, personId: v.personId ?? null, twinsHere: v.twinsHere ?? null };
 }
 
 class People {
@@ -196,6 +203,10 @@ class People {
     for (const p of personas) if (p.discord?.botUserId) this.registerBotUser(p.id, p.discord.botUserId);
     /** @type {Map<string, string>} */
     this.names = new Map();
+    /** @type {RegExp|null|undefined} G15: the « Prénom (bot) » matcher of viewText (botLabelRe), built once */
+    this.botLabelCache = undefined;
+    /** @type {Map<string, PersonaId>|undefined} G15: display name → persona, for viewText */
+    this.botLabelNames = undefined;
 
     const firstNames = new Map();
     for (const p of file.persons) {
@@ -321,11 +332,93 @@ class People {
     return this.displayNames.get(personId) ?? personId;
   }
 
-  /** @param {PersonaId} personaId @param {Viewer} [viewer] */
+  /**
+   * G15 (live test 2026-10-20: the bots called each other « bot », the prompt labelled them « Prénom (bot) »): a viewer
+   * (a persona, or a shot's person) reads another persona bot under its plain first name, like the person it imitates;
+   * its own bot stays « Prénom (toi) »; only the neutral render (viewer null: summaries, the memory call's legend, the
+   * mention text core/normalize.js stores) keeps « Prénom (bot) », so that what a bot wrote is still told apart there.
+   * G15 review (test server: a bot and its human read under one first name, who asked and who answered got mixed up):
+   * a bot whose human is in the same window (viewer.twinsHere) keeps « Prénom (bot) ».
+   * @param {PersonaId} personaId @param {Viewer} [viewer]
+   */
   personaLabel(personaId, viewer) {
     const twin = this.twinOf(personaId);
     const name = twin ? this.displayName(twin.personId) : personaId;
-    return viewerOf(viewer).personaId === personaId ? `${name} (toi)` : `${name} (bot)`;
+    const v = viewerOf(viewer);
+    if (v.personaId === personaId) return `${name} (toi)`;
+    return (v.personaId || v.personId) && !v.twinsHere?.has(personaId) ? name : `${name} (bot)`;
+  }
+
+  /**
+   * G15 review: the persona bots (other than the viewer's own) whose human wrote one of `turns` while the bot is there
+   * too — it wrote one of them, or a text mentions its account (« Prénom (bot) ») —: under the same first name, the two
+   * would be one person to the viewer. Empty without such a pair (the teacher-forced eval: no persona bot writes).
+   * @param {readonly Turn[]} turns @param {Viewer} [viewer]
+   * @returns {Set<PersonaId>}
+   */
+  twinsHereIn(turns, viewer) {
+    const self = viewerOf(viewer).personaId;
+    /** @type {Set<PersonaId>} */
+    const humans = new Set();
+    /** @type {Set<PersonaId>} */
+    const bots = new Set();
+    let mentions = '';
+    for (const t of turns) {
+      if (t.deleted || t.isCommand) continue;
+      const a = t.author;
+      if (a.kind === 'human' && a.personId) {
+        const p = this.personaOfPerson(a.personId);
+        if (p && p !== self) humans.add(p);
+      } else if (a.kind === 'persona' && a.personaId && a.personaId !== self && t.teacherForced !== true) bots.add(a.personaId);
+      if (String(t.text ?? '').includes('(bot)')) mentions += ` ${t.text} /`;
+    }
+    /** @type {Set<PersonaId>} */
+    const out = new Set();
+    if (!humans.size) return out;
+    const re = mentions ? this.botLabelRe() : null;
+    if (re) for (const m of mentions.matchAll(re)) { const p = this.botLabelNames?.get(m[1]); if (p) bots.add(p); }
+    for (const p of humans) if (bots.has(p)) out.add(p);
+    return out;
+  }
+
+  /**
+   * G15: a text as a viewer reads it. The neutral label of a persona bot written in a text — the « @Prénom (bot) » of a
+   * mention of its account (Turn.text, core/normalize.js), « Prénom (bot) » in a summary or a memory line — becomes the
+   * viewer's label of it: « Prénom (toi) » for its own bot, « Prénom » for another one. A neutral viewer (null) reads
+   * the text as written.
+   * @param {string} text @param {Viewer} [viewer]
+   * @returns {string}
+   */
+  viewText(text, viewer) {
+    const s = String(text ?? '');
+    const v = viewerOf(viewer);
+    if ((!v.personaId && !v.personId) || !s.includes('(bot)')) return s;
+    const re = this.botLabelRe();
+    if (!re) return s;
+    return s.replace(re, (m, /** @type {string} */ name) => {
+      const p = this.botLabelNames?.get(name);
+      if (p && p === v.personaId) return `${name} (toi)`;
+      return p && v.twinsHere?.has(p) ? m : name;
+    });
+  }
+
+  /**
+   * « Prénom (bot) » of every persona (its neutral label), longest name first; null without personas.
+   * @returns {RegExp|null}
+   */
+  botLabelRe() {
+    if (this.botLabelCache !== undefined) return this.botLabelCache;
+    /** @type {Map<string, PersonaId>} */
+    const names = new Map();
+    for (const id of this.personas.keys()) {
+      const twin = this.twinOf(id);
+      names.set(twin ? this.displayName(twin.personId) : id, id);
+    }
+    for (const p of this.persons.values()) if (p.personaId && !names.has(this.displayName(p.personId))) names.set(this.displayName(p.personId), p.personaId);
+    this.botLabelNames = names;
+    const alts = [...names.keys()].filter(Boolean).sort((a, b) => b.length - a.length).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    this.botLabelCache = alts.length ? new RegExp(`(?<![\\p{L}\\p{N}])(${alts.join('|')}) \\(bot\\)`, 'gu') : null;
+    return this.botLabelCache;
   }
 
   /** @param {PersonId} personId @param {Viewer} [viewer] */
@@ -418,10 +511,15 @@ class People {
   /**
    * "@Name" written by a persona → the Discord user to mention (§14 step 11). "Camille (bot)" or a bot alias
    * gives the persona's bot account; a first name or alias gives the human. Ambiguous or unknown → null.
+   * G15: the persona reads the other bots under their plain first names (personaLabel), so a plain name may mean the
+   * bot: with `prefer` (the user ids the reply is about, most relevant first: the author answered, then the latest
+   * speakers), the first of the person's accounts — the human's or his persona bot's — found there wins; none found: the
+   * human, as before.
    * @param {string} name
+   * @param {{ prefer?: readonly string[] }} [o]
    * @returns {{ userId: string, kind: 'human'|'persona' } | null}
    */
-  resolveOutputMention(name) {
+  resolveOutputMention(name, o = {}) {
     const raw = String(name ?? '').trim().replace(/^@+/, '').trim();
     if (!raw) return null;
     const f = foldText(raw);
@@ -437,7 +535,16 @@ class People {
     }
     const pids = this.personIdsNamed(f);
     if (pids.length !== 1) return null;
-    const userId = this.persons.get(pids[0])?.userIds[0];
+    const humanIds = this.persons.get(pids[0])?.userIds ?? [];
+    if (o.prefer?.length) {
+      const persona = this.personaOfPerson(pids[0]);
+      const botId = persona ? this.botUserOf.get(persona) ?? null : null;
+      for (const id of o.prefer) {
+        if (humanIds.includes(id)) break;
+        if (botId !== null && id === botId) return { userId: botId, kind: 'persona' };
+      }
+    }
+    const userId = humanIds[0];
     return userId ? { userId, kind: 'human' } : null;
   }
 

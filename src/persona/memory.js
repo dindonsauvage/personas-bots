@@ -30,6 +30,14 @@
  *   hearsay on the same subject and category (and older first-hand facts sharing a keyword), and hides the hearsay
  *   on that topic from the prompt.
  *
+ * G15 (live test 2026-10-20: the same gag came back session after session, and the summaries' comments on « the bots »
+ * reached every prompt): an item given to a prompt (a running gag, an open question, an opener's hint — server-wide —,
+ * another fact, a bot's own claim, the previous conversation's summary — per bot) is not given again for `memory.reuseCooldownHours`; an item the
+ * bot's own recent outputs already used is left out; at most `memory.gagsPerPrompt` running gags per prompt; a memory line
+ * that comments on « the bots » / « the humans » is never injected; the persona reads every name as in its transcript
+ * (People.viewText: another bot by its plain first name). A new summary does not carry a running gag or an open question
+ * of the previous one that its messages did not bring back.
+ *
  * Logs carry ids, counts and reasons only, never text. Pure (SPEC §1): store, LLM, clock, transcripts and denylist
  * are injected.
  */
@@ -38,6 +46,7 @@ const { foldText } = require('../core/normalize');
 const { RealClock } = require('../core/clock');
 const { factAllowed, checkLocal, foldVariants } = require('../safety/safety');
 const { charShingles, jaccard, escapeRe } = require('../post/text');
+const { STOPWORDS: TOPIC_STOPWORDS, namesOf, STEM } = require('../core/topic');
 const { nullLogger } = require('../obs/log');
 const PRIVATE = require('../safety/lexicons/private.json');
 
@@ -71,7 +80,8 @@ const PRIVATE = require('../safety/lexicons/private.json');
  * The parts of GlobalConfig memory reads (GlobalConfig is assignable to it).
  * @typedef {object} MemoryConfig
  * @property {string} [timeZone]
- * @property {{ summaryEvery?: number, factsTtlDays?: number, selfClaimTtlDays?: number }} [memory]
+ * @property {{ summaryEvery?: number, factsTtlDays?: number, selfClaimTtlDays?: number, reuseCooldownHours?: number,
+ *   gagsPerPrompt?: number }} [memory]
  * @property {{ promptTurns?: number, promptTokens?: number, ramPerChannel?: number, keepDays?: number }} [transcript]
  */
 
@@ -92,6 +102,19 @@ const PRIVATE = require('../safety/lexicons/private.json');
  * @typedef {object} ForPromptOptions
  * @property {number} [windowStartSeq]  seq of the oldest turn the prompt really renders (default: the transcript window)
  * @property {boolean} [includeSummary]  true: always (initiative openers, §16); false: never; default: §12 rule
+ */
+
+/**
+ * G15: what one prompt may take from memory (Memory._reuse).
+ * @typedef {object} Reuse
+ * @property {(scope: string, kind: string, text: string) => string} key  cooldown key of an item (scope `all` or a persona)
+ * @property {(key: string) => boolean} cooling  given to a prompt within the cooldown
+ * @property {(text: string, min?: number) => boolean} used  the persona's own recent outputs already used it (min shared stems,
+ *   default 2)
+ * @property {() => number} gagsLeft
+ * @property {(key: string) => void} take
+ * @property {(key: string) => void} takeGag
+ * @property {() => void} commit
  */
 
 /**
@@ -162,6 +185,23 @@ const KV_FORGOTTEN = 'memory.forgotten';
 const SUMMARY_SOURCE = 'summary:';
 /** A rendered turn line starts with its time (render.js); gap markers and "[…]" do not. */
 const TURN_LINE = /^\[\d{2}:\d{2}\] /;
+/** G15: the cooldown marks of the memory items given to prompts (key → time), in the store's kv. */
+const KV_REUSE = 'memory.reuse';
+/** G15: the persona's own outputs (the newest within the cooldown) an item may already be used in. */
+const REUSE_OWN_OUTPUTS = 30;
+/** G15: the cooldown marks kept, at most (the oldest go first). */
+const REUSE_MAX_MARKS = 2000;
+/**
+ * G15: a memory line about « the bots » / « the humans » as such — the memory call's comments on the bots' answers
+ * (« les bots répondent à côté », « aucun humain n'intervient »), never something a friend remembers. The labels
+ * « (bot) », « (toi) », « (le vrai) » are left out first.
+ */
+const META_RE = /(?<![\p{L}\p{N}])(?:bots?|robots?|humains?)(?![\p{L}\p{N}])/iu;
+const LABEL_RE = /\((?:bot|toi|le vrai)\)/giu;
+/** G15: a fact of this category is a running gag (the per-prompt gag limit counts it). */
+const GAG_CATEGORY_RE = /running|blague|vanne|gag/iu;
+/** G15: an elided article or pronoun at the start of a word (« l'enclos »). */
+const ELISION_RE = /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu|quoiqu)'/u;
 
 /** @type {Readonly<MemoryBlock>} */
 const EMPTY_BLOCK = Object.freeze({ summary: null, facts: [], selfClaims: [] });
@@ -243,6 +283,48 @@ function sameFact(a, b) {
   const fb = foldText(b).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   return fa === fb || jaccard(charShingles(fa, 3), charShingles(fb, 3)) >= DUP_JACCARD;
 }
+
+/**
+ * G15: the content stems of a memory line or an output (core/topic.js's words: no function word, filler or person's name,
+ * compared on their first STEM letters; numbers of two digits or more kept: « 10 euros »).
+ * @param {string} text @param {ReadonlySet<string>} names
+ * @returns {Set<string>}
+ */
+function stemsOf(text, names) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  const f = foldText(String(text ?? '').replace(LABEL_RE, ' ').replace(/<a?:\w+:\d+>|<@[!&]?\d+>/g, ' ')).replace(/[’‘]/g, "'");
+  for (const raw of f.split(/[^\p{L}\p{N}']+/u)) {
+    const w = raw.replace(/^'+|'+$/g, '').replace(ELISION_RE, '').replace(/(\p{L})\1+$/u, '$1');
+    if (/^\p{N}+$/u.test(w)) {
+      if (w.length >= 2) out.add(w);
+      continue;
+    }
+    if ([...w].length < 3 || TOPIC_STOPWORDS.has(w) || STOPWORDS.has(w) || names.has(w)) continue;
+    out.add([...w].slice(0, STEM).join(''));
+  }
+  return out;
+}
+
+/**
+ * G15: `item` is used in `text` (both stems): they share min(`min`, |item|) stems (2 by default).
+ * @param {ReadonlySet<string>} item @param {ReadonlySet<string>} text @param {number} [min]
+ */
+function usedIn(item, text, min = 2) {
+  const need = Math.min(min, item.size);
+  if (!need) return false;
+  let n = 0;
+  for (const w of item) if (text.has(w) && ++n >= need) return true;
+  return false;
+}
+
+/** G15: a memory line about the bots / humans as such (META_RE). @param {string} text */
+function isMeta(text) {
+  return META_RE.test(String(text ?? '').replace(LABEL_RE, ' '));
+}
+
+/** @param {string} text */
+const sentencesOf = (text) => text.split(/(?<=[.!?…])\s+/u).map((x) => x.trim()).filter(Boolean);
 
 /**
  * Keeps the sentences that checkLocal accepts (redlines, PII, private terms): a summary is injected into every
@@ -409,9 +491,9 @@ const SYSTEM_PROMPT = [
   '{"resume":"…","blagues_en_cours":["…"],"questions_ouvertes":["…"],"faits":[{"qui":"<identifiant>","categorie":"jeux","fait":"…","echeance":null,"sources":[1]}],"engagements_bots":[{"bot":"<identifiant>","dit":"…","sources":[2]}]}',
   '',
   'Règles :',
-  '- resume : où en est la conversation, en 120 mots maximum, factuel, sans jugement ni longue citation. Reprends le résumé précédent seulement s’il éclaire la suite. Écris les noms comme dans la discussion (« X (bot) » pour un bot).',
-  '- blagues_en_cours : les vannes ou running gags encore actifs, 5 maximum, quelques mots chacun.',
-  '- questions_ouvertes : les questions restées sans réponse, 5 maximum.',
+  '- resume : où en est la conversation, en 120 mots maximum, factuel, sans jugement ni longue citation. Reprends le résumé précédent seulement s’il éclaire la suite. Écris les noms comme dans la discussion (« X (bot) » pour un bot). Dis qui a dit ou fait quoi, sans commenter « les bots », « les humains » ni la qualité des réponses.',
+  '- blagues_en_cours : les vannes ou running gags actifs dans les nouveaux messages (pas ceux du résumé précédent qui n’y reviennent pas), 5 maximum, quelques mots chacun.',
+  '- questions_ouvertes : les questions des nouveaux messages restées sans réponse, 5 maximum.',
   '- faits : seulement ce que des HUMAINS écrivent dans les nouveaux messages, sur eux-mêmes ou sur un autre humain. qui = l’identifiant de la personne concernée (liste des participants). categorie = un mot court (jeux, loisirs, plans, médias, opinions, études/boulot, running jokes, ou tout autre sujet : couple, famille, santé…). fait = une phrase courte à la 3e personne, sans le prénom (ex. « joue à Valorant en ce moment »). echeance = la date AAAA-MM-JJ d’un plan daté, sinon null. sources = les numéros des messages d’où vient le fait.',
   '- Jamais de numéro de téléphone, d’adresse précise, d’email ni de coordonnées bancaires. Jamais de fait tiré du message d’un bot ni du résumé précédent.',
   '- engagements_bots : ce qu’un bot (« X (bot) ») a affirmé ou promis : un avis, un choix, une promesse. bot = l’identifiant du bot. dit = ce qu’il a dit, en une phrase courte sans son nom (ex. « Silksong est le jeu de l’année »). sources = les numéros de ses messages.',
@@ -547,6 +629,9 @@ class Memory {
       summaryEvery: cfg.memory?.summaryEvery ?? 30,
       factsTtlDays: cfg.memory?.factsTtlDays ?? 60,
       selfClaimTtlDays: cfg.memory?.selfClaimTtlDays ?? 30,
+      // G15: 0 turns the cooldown off (as before G15); 5 gags per prompt is the pre-G15 maximum
+      reuseCooldownMs: Math.max(0, cfg.memory?.reuseCooldownHours ?? 48) * 3_600_000,
+      gagsPerPrompt: Math.max(0, Math.min(MAX_ITEMS, cfg.memory?.gagsPerPrompt ?? 1)),
       promptTurns: cfg.transcript?.promptTurns ?? 40,
       promptTokens: cfg.transcript?.promptTokens ?? 1400,
       ramPerChannel: cfg.transcript?.ramPerChannel ?? 300,
@@ -591,11 +676,15 @@ class Memory {
       const subjects = [...new Set(peopleInWindow ?? [])].filter((p) => typeof p === 'string' && p && p !== twin);
       const winWords = wordSet(foldText(windowFolded ?? ''));
       const staleOf = this._staleCache();
-      return {
-        summary: this._summaryFor(personaId, channelId, now, o),
-        facts: this._factsFor(subjects, winWords, now, staleOf),
-        selfClaims: this._selfClaimsFor(personaId, winWords, now, staleOf),
+      // G15: the cooldown marks and the persona's own recent outputs; what this prompt takes is marked once, at the end
+      const reuse = this._reuse(personaId, now);
+      const block = {
+        summary: this._summaryFor(personaId, channelId, now, o, reuse),
+        facts: this._factsFor(subjects, winWords, now, staleOf, reuse, personaId),
+        selfClaims: this._selfClaimsFor(personaId, winWords, now, staleOf, reuse),
       };
+      reuse.commit();
+      return block;
     } catch (e) {
       this.log.warn('mémoire indisponible pour le prompt', { persona: personaId, channel: channelId, error: e instanceof Error ? e.name : 'erreur' });
       return { summary: null, facts: [], selfClaims: [] };
@@ -604,22 +693,58 @@ class Memory {
 
   /**
    * @param {PersonaId} personaId @param {string} channelId @param {number} now @param {ForPromptOptions} o
+   * @param {Reuse} reuse  G15
    * @returns {string|null}
    */
-  _summaryFor(personaId, channelId, now, o) {
+  _summaryFor(personaId, channelId, now, o, reuse) {
     if (o.includeSummary === false) return null;
     const s = this.store.summaries.list(channelId, 200).find((r) => !r.stale) ?? null;
     if (!s) return null;
+    const view = this._channelView(channelId, now, o);
     if (o.includeSummary !== true) {
-      const view = this._channelView(channelId, now, o);
       // §12: only when the window does not reach the conversation start, and only a summary of this conversation or
       // of the one right before it; the one before only while it is fresh (A8.7: < 6 h)
       if (view.windowStartSeq === null || view.windowStartSeq <= view.convStartSeq) return null;
       if (s.uptoSeq < view.convStartSeq - 1) return null;
       if (s.uptoSeq < view.convStartSeq && now - s.ts >= PREV_SUMMARY_MAX_AGE_MS) return null;
     }
-    const text = safeSentences(summaryText(s.data, PROMPT_SUMMARY_WORDS), this.denylist);
+    const data = this._promptSummaryData(personaId, channelId, s, s.uptoSeq < view.convStartSeq, reuse);
+    const text = data ? safeSentences(summaryText(data, PROMPT_SUMMARY_WORDS), this.denylist) : '';
     return text ? this._forViewer(text, personaId) : null;
+  }
+
+  /**
+   * G15: the parts of a summary a prompt gets. No part that comments on « the bots » / « the humans » (isMeta); at most
+   * memory.gagsPerPrompt running gags, none given to a prompt within the cooldown (server-wide) nor already used in the
+   * persona's own recent outputs. A summary of a previous conversation (`previous`: an opener's, or a reply's while it is
+   * fresh, A8.7) goes to each persona once per cooldown, without the sentences and open questions its own outputs used
+   * (and an open question once per cooldown server-wide); the summary of the conversation going on is its running
+   * context (no cooldown on it). Null: nothing left.
+   * @param {PersonaId} personaId @param {string} channelId @param {SummaryRow} s @param {boolean} previous @param {Reuse} reuse
+   * @returns {Record<string, unknown>|null}
+   */
+  _promptSummaryData(personaId, channelId, s, previous, reuse) {
+    const data = isObj(s.data) ? s.data : {};
+    const sumKey = `${personaId}|s:${channelId}:${s.uptoSeq}`;
+    if (previous && reuse.cooling(sumKey)) return null;
+    const resume = sentencesOf(oneLine(str(data.resume))).filter((x) => !isMeta(x) && !(previous && reuse.used(x)));
+    /** @type {string[]} */
+    const gags = [];
+    for (const g of items(data.blagues_en_cours, ITEM_WORDS)) {
+      if (reuse.gagsLeft() <= 0) break;
+      const key = reuse.key('all', 'g', g);
+      if (isMeta(g) || reuse.cooling(key) || reuse.used(g)) continue;
+      gags.push(g);
+      reuse.takeGag(key);
+    }
+    const questions = items(data.questions_ouvertes, ITEM_WORDS)
+      .filter((q) => !isMeta(q) && !(previous && (reuse.cooling(reuse.key('all', 'q', q)) || reuse.used(q))));
+    if (previous) {
+      reuse.take(sumKey);
+      for (const q of questions) reuse.take(reuse.key('all', 'q', q));
+    }
+    if (!resume.length && !gags.length && !questions.length) return null;
+    return { resume: resume.join(' '), blagues_en_cours: gags, questions_ouvertes: questions };
   }
 
   /**
@@ -641,24 +766,32 @@ class Memory {
   }
 
   /**
-   * The viewer's own bot "X (bot)" → "X (toi)", its twin "X" → "X (le vrai)", as in its transcript (§6.3).
+   * The viewer's own bot "X (bot)" → "X (toi)", its twin "X" → "X (le vrai)", as in its transcript (§6.3); G15: another
+   * persona bot "Y (bot)" → "Y" (People.viewText, its transcript label).
    * @param {string} text @param {PersonaId} personaId
    */
   _forViewer(text, personaId) {
     const twin = this.people.twinOf(personaId);
-    if (!twin) return text;
-    const name = this.people.displayName(twin.personId);
-    const out = text.split(`${name} (bot)`).join(`${name} (toi)`);
-    const plain = new RegExp(`(?<![\\p{L}\\p{N}])(?<!\\bde )(?<!\\bd['’])${escapeRe(name)}(?![\\p{L}\\p{N}])(?!\\s*\\()`, 'gu');
-    return out.replace(plain, `${name} (le vrai)`);
+    let out = text;
+    if (twin) {
+      const name = this.people.displayName(twin.personId);
+      out = out.split(`${name} (bot)`).join(`${name} (toi)`);
+      const plain = new RegExp(`(?<![\\p{L}\\p{N}])(?<!\\bde )(?<!\\bd['’])${escapeRe(name)}(?![\\p{L}\\p{N}])(?!\\s*\\()`, 'gu');
+      out = out.replace(plain, `${name} (le vrai)`);
+    }
+    return typeof this.people.viewText === 'function' ? this.people.viewText(out, personaId) : out;
   }
 
   /**
    * @param {PersonId[]} subjects @param {Set<string>} winWords @param {number} now
    * @param {(channelId: string) => Set<number>} staleOf
+   * @param {Reuse} reuse  G15: a fact given to a prompt within the cooldown (a running gag: server-wide; another fact: to
+   *   this persona, or to an opener's hint), used in the persona's own recent outputs or about the bots is left out; a
+   *   running-gag fact counts in the gag limit
+   * @param {PersonaId} personaId  G15: the viewer (names as in its transcript)
    * @returns {MemoryBlock['facts']}
    */
-  _factsFor(subjects, winWords, now, staleOf) {
+  _factsFor(subjects, winWords, now, staleOf, reuse, personaId) {
     if (!subjects.length) return [];
     const rows = this.store.facts.active({ now, subjects, origin: 'chat', limit: 200 }).filter((f) => this._usable(f, staleOf));
     // "fait foi": once a person said something himself on a topic, what others reported on it is left out
@@ -678,8 +811,18 @@ class Memory {
       if (out.length >= PROMPT_FACTS) break;
       const n = perSubject.get(f.subject) ?? 0;
       if (n >= PROMPT_FACTS_PER_SUBJECT) continue;
+      // G15: no comment on the bots, no fact given within the cooldown or already used by the persona, gags counted.
+      // G15 review: a running gag cools down server-wide (the live test's recycled gag went from bot to bot); an ordinary
+      // fact per bot (server-wide, 4 facts were left for 94 prompts of the live test; per bot, 40) — and server-wide
+      // after an opener took it as its hint (noteHook)
+      const gag = GAG_CATEGORY_RE.test(f.category);
+      const key = reuse.key(gag ? 'all' : personaId, 'f', f.text);
+      const hooked = !gag && reuse.cooling(reuse.key('all', 'f', f.text));
+      if (isMeta(f.text) || hooked || reuse.cooling(key) || reuse.used(f.text) || (gag && reuse.gagsLeft() <= 0)) continue;
+      if (gag) reuse.takeGag(key);
+      else reuse.take(key);
       perSubject.set(f.subject, n + 1);
-      out.push({ subject: f.subject, category: f.category, text: f.text });
+      out.push({ subject: f.subject, category: f.category, text: this._forViewer(f.text, personaId) });
     }
     return out;
   }
@@ -687,16 +830,109 @@ class Memory {
   /**
    * @param {PersonaId} personaId @param {Set<string>} winWords @param {number} now
    * @param {(channelId: string) => Set<number>} staleOf
+   * @param {Reuse} reuse  G15: a claim given to this persona's prompt within the cooldown, or that its own outputs of the
+   *   cooldown share a word with — the bot said it then: a claim is its own words (live test 2026-10-20: an opener played
+   *   again the claim of the session before) — is left out (and one about the bots)
    * @returns {string[]}
    */
-  _selfClaimsFor(personaId, winWords, now, staleOf) {
-    return this.store.facts.active({ now, subjects: [personaId], origin: 'self', limit: 100 })
-      .filter((f) => this._usable(f, staleOf))
+  _selfClaimsFor(personaId, winWords, now, staleOf, reuse) {
+    const picked = this.store.facts.active({ now, subjects: [personaId], origin: 'self', limit: 100 })
+      .filter((f) => this._usable(f, staleOf) && !isMeta(f.text) && !reuse.cooling(reuse.key(personaId, 'c', f.text)) && !reuse.used(f.text, 1))
       .map((f) => ({ f, o: overlap(wordSet(foldText(f.text)), winWords) }))
       .filter(({ f, o }) => o > 0 || now - f.createdAt < SELF_RECENT_MS)
       .sort((a, b) => b.o - a.o || b.f.createdAt - a.f.createdAt || b.f.id - a.f.id)
-      .slice(0, PROMPT_SELF_CLAIMS)
-      .map(({ f }) => f.text);
+      .slice(0, PROMPT_SELF_CLAIMS);
+    for (const { f } of picked) reuse.take(reuse.key(personaId, 'c', f.text));
+    return picked.map(({ f }) => this._forViewer(f.text, personaId));
+  }
+
+  /**
+   * G15: what a prompt may take from memory (memory.reuseCooldownHours, memory.gagsPerPrompt): the cooldown marks (kv
+   * KV_REUSE, `<scope>|<kind>:<stems>` → time; scope `all` server-wide, else a persona id), the stems of the persona's own
+   * outputs of the cooldown, the gags left; `commit` marks what the prompt took (read again first: compositions run side
+   * by side). The cooldown at 0: nothing is marked nor left out (as before G15).
+   * @param {PersonaId} personaId @param {number} now
+   * @returns {Reuse}
+   */
+  _reuse(personaId, now) {
+    const ms = this.cfg.reuseCooldownMs;
+    const names = namesOf(this.people);
+    /** @returns {Record<string, number>} */
+    const read = () => {
+      const v = this.store.kv.get(KV_REUSE, /** @type {Record<string, number>} */ ({}));
+      return isObj(v) ? /** @type {Record<string, number>} */ (v) : {};
+    };
+    const marks = ms > 0 ? read() : {};
+    /** @type {Set<string>[]} */
+    let own = [];
+    if (ms > 0) {
+      try {
+        own = this.store.outputs.recent(personaId, { sinceTs: now - ms, limit: REUSE_OWN_OUTPUTS }).map((r) => stemsOf(r.text, names));
+      } catch {
+        own = [];
+      }
+    }
+    /** @type {Set<string>} */
+    const taken = new Set();
+    let gags = this.cfg.gagsPerPrompt;
+    return {
+      key: (scope, kind, text) => `${scope}|${kind}:${[...stemsOf(text, names)].sort().slice(0, 8).join(' ') || oneLine(foldText(text)).slice(0, 60)}`,
+      cooling: (key) => ms > 0 && typeof marks[key] === 'number' && now - marks[key] < ms,
+      used: (text, min = 2) => {
+        if (!own.length) return false;
+        const st = stemsOf(text, names);
+        return own.some((o) => usedIn(st, o, min));
+      },
+      gagsLeft: () => gags,
+      take: (key) => {
+        if (ms > 0) taken.add(key);
+      },
+      takeGag: (key) => {
+        gags--;
+        if (ms > 0) taken.add(key);
+      },
+      commit: () => {
+        if (!(ms > 0) || !taken.size) return;
+        /** @type {Record<string, number>} */
+        const next = {};
+        for (const [k, ts] of Object.entries(read())) if (typeof ts === 'number' && now - ts < ms) next[k] = ts;
+        for (const k of taken) next[k] = now;
+        const keys = Object.keys(next);
+        if (keys.length > REUSE_MAX_MARKS) for (const k of keys.sort((a, b) => next[a] - next[b]).slice(0, keys.length - REUSE_MAX_MARKS)) delete next[k];
+        this.store.kv.set(KV_REUSE, next);
+      },
+    };
+  }
+
+  /**
+   * G15: an opener's hint material (core/initiative.js pickHook) under the prompt's memory rules: the facts and the last
+   * summary's open questions not given to a prompt within the cooldown, not used in the persona's own recent outputs,
+   * not about the bots. noteHook marks the one the opener picked.
+   * @template {{ text: string }} F
+   * @template {{ data?: any }|null} S
+   * @param {PersonaId} personaId @param {{ facts: F[], summary: S }} m @param {number} [now]
+   * @returns {{ facts: F[], summary: S }}
+   */
+  forHook(personaId, { facts, summary }, now = this.clock.now()) {
+    const reuse = this._reuse(personaId, now);
+    const ok = (/** @type {unknown} */ t, /** @type {string} */ kind) => typeof t === 'string' && !isMeta(t)
+      && !reuse.cooling(reuse.key('all', kind, t)) && !reuse.used(t);
+    const qs = summary && isObj(summary.data) ? list(summary.data.questions_ouvertes) : null;
+    return {
+      facts: facts.filter((f) => ok(f.text, 'f')),
+      summary: qs ? /** @type {S} */ ({ ...summary, data: { ...summary?.data, questions_ouvertes: qs.filter((q) => ok(q, 'q')) } }) : summary,
+    };
+  }
+
+  /**
+   * G15: the opener's hint (a plan fact or an open question) is marked like a fact / question given to a prompt.
+   * @param {PersonaId} personaId @param {{ kind: string, text: string }|null} hook @param {number} [now]
+   */
+  noteHook(personaId, hook, now = this.clock.now()) {
+    if (!hook || (hook.kind !== 'plan' && hook.kind !== 'question')) return;
+    const reuse = this._reuse(personaId, now);
+    reuse.take(reuse.key('all', hook.kind === 'plan' ? 'f' : 'q', hook.text));
+    reuse.commit();
   }
 
   /**
@@ -862,11 +1098,29 @@ class Memory {
     const forgotten = this._forgotten();
     const facts = this._factsFrom(json, rendered.shown, legend, sourceIds, forgotten, t1, drop);
     const claims = this._claimsFrom(json, rendered.shown, rendered.seen, legend, sourceIds, forgotten, t1, drop);
+    // G15 (live test 2026-10-20: the same running gags and open questions went from summary to summary): an item of the
+    // previous summary is carried only when the new messages bring it back (its words in them)
+    const names = namesOf(this.people);
+    /** @type {Set<string>} */
+    const batch = new Set();
+    for (const t of rendered.seen) for (const w of stemsOf(t.text, names)) batch.add(w);
+    /** @param {unknown} prevList @returns {(item: string) => boolean} */
+    const fresh = (prevList) => {
+      const prev = list(prevList).map((x) => str(x)).filter(Boolean);
+      return (item) => {
+        const st = stemsOf(item, names);
+        const carried = prev.some((p) => sameFact(p, item) || usedIn(st, stemsOf(p, names)));
+        return !carried || usedIn(st, batch);
+      };
+    };
+    const prevParts = isObj(prevData) ? /** @type {Record<string, unknown>} */ (prevData) : {};
     const data = {
       ...emptyData(plan, rendered.seen.length),
       resume: safeSentences(clipWords(oneLine(str(json.resume ?? json['résumé'])), SUMMARY_WORDS), this.denylist),
-      blagues_en_cours: items(json.blagues_en_cours, ITEM_WORDS).map((s) => safeSentences(s, this.denylist)).filter(Boolean),
-      questions_ouvertes: items(json.questions_ouvertes, ITEM_WORDS).map((s) => safeSentences(s, this.denylist)).filter(Boolean),
+      blagues_en_cours: items(json.blagues_en_cours, ITEM_WORDS).map((s) => safeSentences(s, this.denylist)).filter(Boolean)
+        .filter(fresh(prevParts.blagues_en_cours)),
+      questions_ouvertes: items(json.questions_ouvertes, ITEM_WORDS).map((s) => safeSentences(s, this.denylist)).filter(Boolean)
+        .filter(fresh(prevParts.questions_ouvertes)),
     };
 
     const stored = this.store.db.tx(() => {

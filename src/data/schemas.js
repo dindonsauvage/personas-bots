@@ -675,6 +675,14 @@ const GlobalConfigSchema = z.strictObject({
     summaryEvery: PosInt.default(30),
     factsTtlDays: PosInt.default(60),
     selfClaimTtlDays: PosInt.default(30),
+    /**
+     * G15 (live test 2026-10-20: the same gag came back session after session): a memory item given to a prompt — a
+     * fact, a running gag or an open question (server-wide), a bot's own claim or the previous conversation's summary
+     * (per bot) — is not given again for this many hours; 0: no cooldown (as before G15). A bug fix: on by default.
+     */
+    reuseCooldownHours: NonNeg.default(48),
+    /** G15: running gags of the memory in one prompt, at most (5: as before G15) */
+    gagsPerPrompt: NonNegInt.max(5).default(1),
   }),
   reactions: section({
     enabled: z.boolean().default(true),

@@ -56,8 +56,11 @@ test('G14 replay of the live test, carried on for the hour: with caps.paceFrom t
     const paced = await runSession(HOUR_SESSION, { seed, world: { config: { turnTaking: { caps: { personaPerHour: 40, paceFrom: 0.25 } } } } });
     assert.ok(flat.firstChannelCapMin !== null && flat.firstChannelCapMin < 40, `${seed}: without pacing the cap is hit early (${flat.firstChannelCapMin} min)`);
     assert.ok(flat.longestSilenceMin > 20, `${seed}: then silence (${flat.longestSilenceMin} min)`);
-    assert.ok((paced.firstChannelCapMin ?? 60) > flat.firstChannelCapMin + 10, `${seed}: paced, the cap comes later (${paced.firstChannelCapMin} min)`);
-    assert.ok(paced.longestSilenceMin < flat.longestSilenceMin / 2, `${seed}: and the silence is shorter (${paced.longestSilenceMin} min)`);
+    // G15: the session's pressing questions (« vous dormez ou quoi », « allô ») draw a few more early replies — g14r-1 paced
+    // 45.4 min for 35.4 flat (48.7 before G15): the margin is 8 min
+    assert.ok((paced.firstChannelCapMin ?? 60) > flat.firstChannelCapMin + 8, `${seed}: paced, the cap comes later (${paced.firstChannelCapMin} min)`);
+    // G15: same seed, 14.1 min paced for 24.6 flat (11 before G15; other seeds of this session gave 17-22 min already)
+    assert.ok(paced.longestSilenceMin < flat.longestSilenceMin * 0.6, `${seed}: and the silence is shorter (${paced.longestSilenceMin} min)`);
     assert.ok(paced.pingsAnswered >= flat.pingsAnswered, seed);
     assert.ok(paced.replies <= 40, `${seed}: the cap still holds (${paced.replies})`);
   }

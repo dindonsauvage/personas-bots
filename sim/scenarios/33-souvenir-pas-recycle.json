@@ -1,0 +1,51 @@
+{
+  "id": "33",
+  "title": "La blague de la session d'avant revient une fois au plus : un seul gag par invite, pas celui que la persona a déjà fait, aucun commentaire sur « les bots », puis plus du tout pendant le délai",
+  "spec": "G15 point 4 (persona/memory.js : délai de réemploi, un gag par invite, sorties récentes), rejeu paraphrasé du test réel du 2026-10-20",
+  "seed": "scn-33",
+  "world": {
+    "personas": ["exemple"],
+    "composer": { "kind": "real" },
+    "config": { "transcript": { "promptTurns": 2 } },
+    "stats": { "*": { "latency.addressed": { "q": [3000, 20000] }, "latency.late.rate": 0 } },
+    "llm": { "replies": [["ouais je sais pas"]] },
+    "memory": {
+      "summaries": [{
+        "uptoSeq": 0, "ago": "3h",
+        "data": {
+          "resume": "Alex (bot) et Sam (bot) parlaient des dix euros du bowling. Les bots répondent n'importe quoi depuis le début.",
+          "blagues_en_cours": ["la chaussette de Sam", "les dix euros d'Alex"],
+          "questions_ouvertes": []
+        }
+      }],
+      "outputs": [{ "persona": "exemple", "text": "mdr la chaussette de Sam encore", "ago": "2h" }]
+    }
+  },
+  "steps": [
+    { "say": "alex", "text": "salut tout le monde", "as": "a1" },
+    { "advance": "20s" },
+    { "say": "sam", "text": "yo", "as": "a2" },
+    { "advance": "20s" },
+    {
+      "repeat": [{ "say": "lea", "text": "@Camille (bot) tu fais quoi ce soir ?", "mentions": ["bot:exemple"], "as": "p1" }],
+      "until": { "path": "sent.length", "gte": 1 },
+      "within": "2m"
+    },
+    { "advance": "1m" },
+    {
+      "repeat": [{ "say": "lea", "text": "@Camille (bot) et demain t'es dispo ?", "mentions": ["bot:exemple"], "as": "p2" }],
+      "until": { "path": "sent.length", "gte": 2 },
+      "within": "2m"
+    },
+    { "advance": "1m" }
+  ],
+  "assert": [
+    { "path": "prompts[0].system", "match": "# MÉMOIRE" },
+    { "path": "prompts[0].system", "match": "Alex et Sam parlaient des dix euros", "note": "les autres bots sous leur prénom" },
+    { "path": "prompts[0].system", "notMatch": "Les bots répondent", "note": "aucun commentaire sur les bots" },
+    { "path": "prompts[0].system", "notMatch": "chaussette", "note": "le gag que la persona a déjà fait" },
+    { "path": "prompts[0].system", "match": "Blagues en cours : les dix euros d'Alex\\." },
+    { "path": "prompts[0].system", "notMatch": "\\(bot\\)" },
+    { "path": "prompts[-1].system", "notMatch": "dix euros", "note": "pas deux fois pendant le délai de réemploi" }
+  ]
+}

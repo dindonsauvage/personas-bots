@@ -195,7 +195,8 @@ function gifFavourites(bank, n = GIF_FAVOURITES) {
  * and the model led with them; the shots' cue says the same as the live one).
  * @param {string} firstName @param {string} reason @param {Bucket} bucket @param {number} parts
  * @param {import('../post/text').ReplyForm} [form]
- * @param {{ emoji?: boolean, question?: boolean, focus?: { who: string, text: string }|null, words?: number|null }} [o]
+ * @param {{ emoji?: boolean, question?: boolean, focus?: { who: string, text: string }|null, words?: number|null,
+ *   movedOn?: boolean }} [o]
  *   `focus`: the message answered, quoted after the reason (live cue only, focusText); `words` (G8 repair 2): the target
  *   length (bucketText); `question` (G9): the plan drew a question (shots: the real reply has a « ? »)
  */
@@ -203,7 +204,32 @@ function cueLine(firstName, reason, bucket, parts, form = 'text', o = {}) {
   const how = form === 'text' ? `Longueur : ${bucketText(bucket, o.words ?? null)}, ${partsText(parts)}.` : FORM_TEXT[form];
   const emoji = o.emoji && form !== 'emote' ? EMOJI_CUE : '';
   const question = o.question && form === 'text' ? QUESTION_CUE : '';
-  return `— à toi (${firstName}). ${reason}.${focusText(o.focus, reason)} ${how}${question}${emoji}`;
+  const focus = focusText(o.focus, reason);
+  // G15: after the message answered, the conversation that moved on since the persona's last message (live cue only)
+  const moved = focus && o.movedOn ? MOVED_ON_CUE : '';
+  return `— à toi (${firstName}). ${reason}.${focus}${moved} ${how}${question}${emoji}`;
+}
+
+/**
+ * G15 (G14 REPORT §1: after a topic change, 12 % of the replies still talked about the old topic — the reply was planned
+ * on the new message, the text stayed on the old one): only when a newer message changed the subject since the persona's
+ * own last message (core/topic.js changesSubject, persona/composer.js movedOnSince), one short sentence after the message
+ * quoted.
+ */
+const MOVED_ON_CUE = ' La conversation est passée à autre chose depuis ton dernier message : réponds à celui-là.';
+
+/**
+ * G15 (live test 2026-10-20: a question to the group asked three times, never answered; direct questions answered beside
+ * the point): a human's question still waiting for an answer — asked again, or left unanswered past its window
+ * (core/questions.js, plan.answerQ) — gets a real answer; the question itself is quoted when the message answered is not it
+ * (« alors ?? »). No formula is named (G7: a named formula is over-played).
+ * @param {{ text: string }|null|undefined} q  the question (null: the message answered is the question)
+ */
+function answerCue(q) {
+  const words = q ? oneLine(String(q.text ?? '')).split(' ').filter(Boolean) : [];
+  const quote = words.length > FOCUS_WORDS ? `${words.slice(0, FOCUS_WORDS).join(' ')}…` : words.join(' ');
+  // G15 report: « ou franchement que t'en sais rien » invited a « je sais pas »; « Il » assumed who asked
+  return ` On attend une vraie réponse${quote ? ` à la question « ${quote} »` : ''} : réponds-y comme tu le ferais (un avis, une info, un choix), pas une vanne à côté.`;
 }
 
 /**
@@ -337,6 +363,20 @@ function botTalkIn(turns, selfPersonaId) {
 }
 
 /**
+ * G15: persona bots in the window — a persona bot's message (another persona's, shown under its plain first name now,
+ * core/people.js personaLabel, or the persona's own live one), or the « Prénom (bot) » of a mention of a persona bot's
+ * account in a text (People.viewText). A teacher-forced turn (the eval's and the shadow runs' humans relabelled as their
+ * persona, sim/corpus.js makeRelabel) is no bot: those prompts keep the CADRE they were verified with.
+ * @param {readonly Turn[]} turns
+ * @param {string} selfPersonaId
+ * @param {People} people
+ */
+function botsIn(turns, selfPersonaId, people) {
+  return turns.some((t) => !t.deleted && !t.isCommand && ((t.author.kind === 'persona' && t.teacherForced !== true)
+    || (typeof people.viewText === 'function' && people.viewText(t.text ?? '', selfPersonaId) !== (t.text ?? ''))));
+}
+
+/**
  * {{botLabel}} of the CADRE: the bot account's name (first persona botAlias), else "Prénom (bot)".
  * @param {PersonaView} persona
  */
@@ -355,6 +395,8 @@ function botLabelOf(persona) {
  * @property {People} people
  * @property {string|null} modeSection
  * @property {boolean} [botTalk]  G14: the others' last turns talk about bots / AI (botTalkIn): the CADRE's bot line
+ * @property {boolean} [botsInWindow]  G15: persona bots in the window (botsIn): the CADRE's labels without « (bot) »
+ * @property {boolean} [twinBots]  G15 review: a persona bot and its human both in the window (People.twinsHereIn)
  */
 
 /**
@@ -369,11 +411,19 @@ function systemSections(p) {
   const pr = pronounForms(persona.pronoun);
   const guild = p.guildName ? ` « ${p.guildName} »` : '';
   const meta = b.meta ? ` ${oneLine(b.meta)}` : '';
+  // G15 (live test 2026-10-20: the bots called each other « bot », the transcript labelled them « Prénom (bot) »): with
+  // persona bots in the window, the others are shown by their plain first names (core/people.js personaLabel) and the
+  // CADRE names no « (bot) » label — neither the bot account's « Prénom (bot) » nor the « X (bot) » legend; elsewhere
+  // (the teacher-forced eval, a window of humans) it is as before, byte for byte
+  const account = p.botsInWindow && /\(bot\)/u.test(p.botLabel) ? '' : ` (${p.botLabel})`;
+  // G15 review: a persona bot whose human is in the window too keeps « Prénom (bot) » (People.twinsHereIn) — said here
+  const legend = !p.botsInWindow ? '« X (bot) » = le bot d\'un pote ; les autres noms = de vrais humains'
+    : p.twinBots ? 'les autres noms = tes potes, et « X (bot) » = le bot d\'un pote quand le vrai X est là aussi' : 'les autres noms = tes potes';
 
   const A = [
     '# CADRE',
-    `Tu es ${n}, un des potes du serveur Discord${guild}. Tu écris depuis un compte bot (${p.botLabel}) et tout le monde le sait ; si on te le rappelle, réagis comme ${n} le ferait.${meta}`,
-    `Dans la discussion : « ${n} (toi) » = tes messages ; « ${n} (le vrai) » = toi en humain : ce qu'${pr.il} dit fait foi et tu ne parles jamais à sa place ; « X (bot) » = le bot d'un pote ; les autres noms = de vrais humains.`,
+    `Tu es ${n}, un des potes du serveur Discord${guild}. Tu écris depuis un compte bot${account} et tout le monde le sait ; si on te le rappelle, réagis comme ${n} le ferait.${meta}`,
+    `Dans la discussion : « ${n} (toi) » = tes messages ; « ${n} (le vrai) » = toi en humain : ce qu'${pr.il} dit fait foi et tu ne parles jamais à sa place ; ${legend}.`,
     // G9 (G9 diags: 2.8 % of the generated replies held a question for 16.6 % real, DEV, 11 personas — « pas de questions
     // polies » read as « pas de question »): the polite host's question only. G9 review: no words given as an example (the
     // model plays what the prompt names — a « c'est quoi » example primed that opener for every persona, and it was one
@@ -607,6 +657,10 @@ function recentFoldedOf(turns, selfPersonaId, n = RECENT_TURNS) {
  *   composer's anchor, else the last turn of someone else), quoted in the cue
  * @property {{ text: string }|null} [ownThread]  G9: the persona's own message among the last turns before the one
  *   answered (composer.js ownThreadOf): quoted in the cue, to continue or defend it
+ * @property {boolean} [movedOn]  G15: a newer message changed the subject since the persona's own last message
+ *   (composer.js movedOnSince): one short sentence after the message quoted, and no own thread to continue
+ * @property {{ text: string }|null} [answerQ]  G15: plan.answerQ's question (null when the message answered is the
+ *   question itself): the cue asks for a real answer (answerCue)
  * @property {string} [extraCue]  regeneration cue suffix (post pipeline)
  * @property {Partial<PromptBudgets>} [budgets]
  */
@@ -663,9 +717,14 @@ function buildMessages(input) {
     emoji, focus: input.focus ?? null, words: persona.styleRates?.wordsByBucket?.[plan.bucket] ?? null,
     // G9: a question drawn at the person's rate
     question: plan.question === true,
+    // G15: the conversation moved on since the persona's own last message
+    movedOn: input.movedOn === true,
   })
+    // G15: a human's question still waiting for an answer (plan.answerQ, the Director's open questions)
+    + (plan.answerQ ? answerCue(input.answerQ ?? null) : '')
     + (favourites.length ? ` Tes ${form === 'gif' ? 'GIF' : 'emotes'} habituels : ${favourites.join(' · ')}.` : '')
-    + ownThreadText(input.ownThread ?? null)
+    // G15: a message the conversation moved on from is no thread to continue
+    + (input.movedOn === true ? '' : ownThreadText(input.ownThread ?? null))
     + (plan.noCommit ? NO_COMMIT_LINE : '')
     + (input.mode?.cueSuffix?.(modeCtx) ?? '')
     + (input.extraCue ?? '');
@@ -700,6 +759,8 @@ function buildMessages(input) {
     people,
     modeSection: input.mode?.promptSection?.(modeCtx) ?? null,
     botTalk: botTalkIn(liveTurns, persona.id),
+    botsInWindow: botsIn(liveTurns, persona.id, people),
+    twinBots: typeof people.twinsHereIn === 'function' && people.twinsHereIn(liveTurns, persona.id).size > 0,
   }).filter((s) => s.text !== null);
   const systemText = () => sections.map((s) => s.text).join('\n\n');
 
@@ -784,6 +845,9 @@ module.exports = {
   recentFoldedOf,
   systemSections,
   botTalkIn,
+  botsIn,
+  answerCue,
+  MOVED_ON_CUE,
   BOT_TALK_LINE,
   BOT_TALK_TURNS,
   monthYear,

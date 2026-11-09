@@ -1,0 +1,110 @@
+{
+  "id": "32",
+  "title": "Une question au groupe restée sans réponse, que l'humain repose : la persona présente y répond, ancrée sur la relance, et la consigne demande une vraie réponse",
+  "spec": "G15 point 3 (core/questions.js, turnTaking.decide press, Director règle 3a, promptBuilder answerCue), rejeu paraphrasé du test réel du 2026-10-20",
+  "seed": "scn-32",
+  "world": {
+    "personas": [
+      "exemple"
+    ],
+    "composer": {
+      "kind": "real"
+    },
+    "stats": {
+      "*": {
+        "latency.cold": {
+          "q": [
+            3000,
+            20000
+          ]
+        },
+        "latency.engaged": {
+          "q": [
+            3000,
+            20000
+          ]
+        },
+        "latency.late.rate": 0
+      }
+    },
+    "llm": {
+      "replies": [
+        [
+          "jsp moi le café ça me va"
+        ]
+      ]
+    }
+  },
+  "steps": [
+    {
+      "say": "bot:exemple",
+      "text": "j'arrive dans dix minutes",
+      "as": "present"
+    },
+    {
+      "advance": "5s"
+    },
+    {
+      "say": "alex",
+      "text": "on se retrouve à la gare ou au café ce soir ?",
+      "as": "q1"
+    },
+    {
+      "advance": "40s"
+    },
+    {
+      "repeat": [
+        {
+          "say": "alex",
+          "text": "bon on se retrouve où alors ?",
+          "as": "q2"
+        }
+      ],
+      "until": {
+        "path": "sent.length",
+        "gte": 1
+      },
+      "within": "1m",
+      "note": "chaque relance a P ≥ 0,9 d'être répondue (une graine ne suffit pas)"
+    },
+    {
+      "advance": "1m"
+    }
+  ],
+  "assert": [
+    {
+      "path": "tick.q2.press",
+      "eq": "@q1",
+      "note": "la relance rend la question pressante"
+    },
+    {
+      "count": {
+        "of": "claims",
+        "where": {
+          "plan.answerQ": "@q1",
+          "state": "sent"
+        }
+      },
+      "gte": 1,
+      "note": "une réponse part"
+    },
+    {
+      "count": {
+        "of": "sent",
+        "where": {
+          "personaId": "exemple"
+        }
+      },
+      "gte": 1
+    },
+    {
+      "path": "prompts[-1].last",
+      "match": "On attend une vraie réponse"
+    },
+    {
+      "path": "prompts[-1].last",
+      "match": "on se retrouve où alors",
+      "note": "la relance est le message auquel la réplique répond"
+    }
+  ]
+}

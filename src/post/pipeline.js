@@ -117,7 +117,7 @@ const { motifQuota } = require('./motifs');
 const { loreQuota } = require('./lore');
 const { insertTic, openerDiversity, openerWordQuota, openerQuota, firstWordOf } = require('./tics');
 const { isGifSlot, countWords, bucketOf, bucketIndex, formOfLines, formOfPlan, fold } = require('./text');
-const { characterBreak, mentionsBots } = require('./character');
+const { characterBreak, callsBot, mentionsBots } = require('./character');
 const { repairEmotes, knownEmotes } = require('./emoteRepair');
 
 /** The plan with the A11.1 `emoteOnly` draw (planner.js; to move into src/types.js Plan). @typedef {Plan & { emoteOnly?: boolean }} PlanA11 */
@@ -156,6 +156,8 @@ const STEPS = Object.freeze([
  * @property {string[]} [recentTexts]  the channel's last turns of every author, the persona's own included, oldest
  *   first (≥ 15): line-level anti-echo (REPORT2 §4b); absent → channelTexts
  * @property {string[]} [twinTexts]  the twin's last messages, oldest first (≥ 20)
+ * @property {string[]} [humanTexts]  G15: the humans' last turns (≤ 5, of the last 30 min), oldest first: whether they talk
+ *   about bots (the calls-bot rule); absent → channelTexts
  * @property {readonly number[]|null} [ownReplyParts]  G7: messages of each of the persona's earlier replies, oldest
  *   first (≤ 500; the multi-message quota, post/forms.js multiAllowed); absent → no quota
  * @property {string|null} [lastText]  the message the reply answers (the claim's anchor, else the last turn of
@@ -304,7 +306,9 @@ function runCandidate(raw, ctx, index = 0) {
   const er = repairEmotes(lines, emoteRepairCtx(ctx));
   if (er.repaired) flags.add('emote-repair');
   if (er.dropped) flags.add('emote-drop');
-  if (er.repaired || er.dropped) {
+  // G15: a shortcode glued to a word (« ouais:thinking: ») is read as the emote it is, a space before it
+  if (er.unglued) flags.add('shortcode-glued');
+  if (er.repaired || er.dropped || er.unglued) {
     lines = er.lines;
     if (lines.length === 0) return invalid('empty');
   }
@@ -420,6 +424,9 @@ function runCandidate(raw, ctx, index = 0) {
     flags.add(`character:${brk}`);
     return rejected('character', lines);
   }
+  // G15 (A16 extended; live test 2026-10-20: « useless bots », « the bot mocking me ») — nobody called a bot, nor the
+  // others « les bots », while the humans do not talk about bots (post/character.js callsBot)
+  if (!humansTalkBots(ctx) && callsBot(lines.filter((l) => !isGifSlot(l)))) return rejected('calls-bot', lines);
 
   // 5. repetition
   const names = namesOf([ctx.firstName, ...(ctx.labels ?? [])]);
@@ -788,6 +795,15 @@ function botTopicOf(ctx) {
 }
 
 /**
+ * G15: the humans talk about bots — one of their last META_BOT_TURNS turns mentions them (post/character.js mentionsBots,
+ * the « (bot) » label of a mention aside); without `humanTexts`, the others' turns.
+ * @param {PostContext} ctx
+ */
+function humansTalkBots(ctx) {
+  return (ctx.humanTexts ?? ctx.channelTexts ?? ctx.recentTexts ?? []).slice(-META_BOT_TURNS).some((t) => mentionsBots(t));
+}
+
+/**
  * A11.2 / REPORT2 §4c: the candidate says the persona is a bot / an AI while nobody spoke of bots in the last
  * META_BOT_TURNS turns of the others (smoke-2: unprompted "I'm the bot" lines, unmasked by every judge; the persona's
  * own lines do not count, or one meta line would license the next). When bots are the topic, the persona reacts as the
@@ -947,7 +963,7 @@ const CUES = /** @type {const} */ ([
   [['echo'], 'sans reprendre ce que les autres viennent de dire'],
   [['copy', 'copy-shot'], 'avec tes propres mots'],
   [['emote-only'], 'avec des mots, pas juste un emote'],
-  [['meta-bot'], 'sans parler de bot ni d’IA'],
+  [['meta-bot', 'calls-bot'], 'sans parler de bot ni d’IA'],
   // G14: a reply out of character (post/character.js)
   [['character'], 'comme le vrai le ferait, sans te présenter en bot ni parler de tes limites'],
   [['tic-quota'], 'sans tes formules habituelles'],

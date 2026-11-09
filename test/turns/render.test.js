@@ -33,7 +33,8 @@ test('snapshot: the §6.3 example for the viewer persona', () => {
   assert.equal(text, [
     '— 25 min plus tard —',
     '[21:17] Alex : qqn a vu le trailer du dlc',
-    '[21:18] Léa (bot) : non envoie',
+    // G15: another persona bot by its plain first name
+    '[21:18] Léa : non envoie',
     '[21:18] Alex : [lien youtube : « Silksong – Sea of Sorrow »]',
     "[21:20] Sam : ça a l'air éclaté   (réactions : 💀×2)",
     '[21:21] Camille (toi) : coup dur',
@@ -164,7 +165,7 @@ test('pinned turns outside the window stay, labelled " (plus haut)", with "[…]
     '[…]',
     '— 38 min plus tard —',
     '[20:40] Alex : bon',
-    '[20:41] Léa (bot) ↪ Alex « camille tu viens ce soir ? » : mdr',
+    '[20:41] Léa ↪ Alex « camille tu viens ce soir ? » : mdr',
   ].join('\n'));
 });
 
