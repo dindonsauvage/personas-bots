@@ -89,8 +89,8 @@
 
 // ───────────────────────────── §3 addressing, scene, plan ─────────────────────────────
 
-/** @typedef {'mention'|'reply'|'botAlias'|'name'|'continuity'} BotAddressWhy */
-/** @typedef {'mention'|'reply'|'name'|'continuity'} HumanAddressWhy */
+/** @typedef {'mention'|'reply'|'botAlias'|'name'|'followUp'|'continuity'} BotAddressWhy */
+/** @typedef {'mention'|'reply'|'name'|'followUp'|'continuity'} HumanAddressWhy */
 
 /**
  * @typedef {object} Addressing

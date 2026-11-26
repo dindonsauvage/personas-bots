@@ -20,13 +20,14 @@ test('chat: result shape, served model, USD with cached tokens at the cachedInpu
   assert.deepEqual(r.choices, ['ok']);
   assert.deepEqual(r.finish, ['stop']);
   assert.deepEqual(r.usage, { in: 1000, out: 100, cached: 400 });
-  // small = [0.15, 0.6, 0.015] USD / 1M: 600 × 0.15 + 400 × 0.015 + 100 × 0.6
-  assert.ok(Math.abs(r.usd - 156e-6) < 1e-12);
+  // small = [0.15, 0.6, 0.15] USD / 1M (G16: Small 4 lists no cached price — cached tokens at the full input price):
+  // 600 × 0.15 + 400 × 0.15 + 100 × 0.6
+  assert.ok(Math.abs(r.usd - 210e-6) < 1e-12);
   assert.equal(r.model, 'mistral-small-latest');
   assert.equal(r.fallback, false);
   assert.equal(r.cacheHit, false);
   assert.match(r.promptHash, /^[0-9a-f]{16}$/);
-  assert.ok(Math.abs(client.budget().usdToday - 156e-6) < 1e-12);
+  assert.ok(Math.abs(client.budget().usdToday - 210e-6) < 1e-12);
   assert.equal(usage.length, 1);
   assert.deepEqual(Object.keys(usage[0]).sort(), [
     'attempts', 'cacheHit', 'cachedTok', 'fallback', 'inTok', 'kind', 'model', 'ms', 'outTok', 'priority', 'promptHash',
@@ -341,7 +342,7 @@ test('A1-bis defaults: reply falls back to ministral-14b, cheap to ministral-8b 
   assert.deepEqual([r.model, r.fallback], ['ministral-14b-latest', true]);
   const c = await drive(clock, client.chat(chatOpts({ route: 'cheap' })));
   assert.deepEqual([c.model, c.fallback], ['ministral-8b-latest', true]);
-  assert.deepEqual(stub.calls.map((x) => x.model), ['mistral-large-2512', 'ministral-14b-latest', 'ministral-14b-latest', 'ministral-8b-latest']);
+  assert.deepEqual(stub.calls.map((x) => x.model), ['mistral-small-latest', 'ministral-14b-latest', 'ministral-14b-latest', 'ministral-8b-latest']);
 });
 
 test('A1-bis lanes: a call held back by its lane can be aborted; the lane slot it never used stays free', async () => {
@@ -455,4 +456,93 @@ test('the client builds real providers from the config and reads the key from se
 
   const noKey = new LlmClient({ cfg: makeCfg(), fetch: fetchImpl, cache: null });
   await assert.rejects(noKey.chat(chatOpts()), { kind: 'auth' });
+});
+
+test('G16 llm.reasoning: a model that always thinks gets its effort and room for the thinking in maxTokens; others are untouched', async () => {
+  /** @type {any[]} */
+  const seen = [];
+  const { client, clock } = makeClient({
+    llm: {
+      routes: { cheap: { provider: 'mistral', model: 'mistral-large-latest', fallbackModel: null, rps: 100 } },
+      reasoning: { 'mistral-large-latest': { effort: 'low', maxTokens: 1500 } },
+    },
+    stub: { responder: async (/** @type {any} */ req) => { seen.push(req); return 'ok'; } },
+  });
+  await drive(clock, client.chat(chatOpts({ maxTokens: 77, n: 3 })));
+  assert.equal(seen[0].model, 'mistral-large-latest');
+  assert.equal(seen[0].reasoningEffort, 'low');
+  assert.equal(seen[0].maxTokens, 1577);
+  await drive(clock, client.chat(chatOpts({ maxTokens: 77, model: 'mistral-small-latest' })));
+  assert.equal(seen[1].model, 'mistral-small-latest');
+  assert.equal(seen[1].reasoningEffort, undefined);
+  assert.equal(seen[1].maxTokens, 77);
+  // the default table: Large 4 at low effort
+  const { GlobalConfigSchema } = require('../../src/data/schemas');
+  assert.deepEqual(GlobalConfigSchema.parse({ version: 2 }).llm.reasoning, { 'mistral-large-latest': { effort: 'low', maxTokens: 1500 } });
+});
+
+test('G16 llm.reasoning: no stop sequence is sent to a thinking model — its answers are cut at the first one here', async () => {
+  const { cutAtStop } = require('../../src/llm/client');
+  assert.equal(cutAtStop('\n\nouais grave\n\nautre chose', ['\n\n', '\n—']), 'ouais grave');
+  assert.equal(cutAtStop('ouais\n— non', ['\n\n', '\n—']), 'ouais');
+  assert.equal(cutAtStop('ouais', ['\n\n']), 'ouais');
+  /** @type {any[]} */
+  const seen = [];
+  const { client, clock } = makeClient({
+    llm: {
+      routes: { cheap: { provider: 'mistral', model: 'mistral-large-latest', fallbackModel: null, rps: 100 } },
+      reasoning: { 'mistral-large-latest': { effort: 'low', maxTokens: 1500 } },
+    },
+    stub: { responder: async (/** @type {any} */ req) => { seen.push(req); return req.model === 'mistral-large-latest' ? '\nsalut toi\n\nligne en trop' : 'salut toi\n\nligne en trop'; } },
+  });
+  const r = await drive(clock, client.chat(chatOpts({ maxTokens: 50, stop: ['\n\n'] })));
+  assert.equal(seen[0].stop, undefined);
+  assert.deepEqual(r.choices, ['salut toi']);
+  // another model keeps its stop sequences in the request (the API cuts), and its answer is returned as it came
+  const r2 = await drive(clock, client.chat(chatOpts({ maxTokens: 50, stop: ['\n\n'], model: 'mistral-small-latest' })));
+  assert.deepEqual(seen[1].stop, ['\n\n']);
+  assert.deepEqual(r2.choices, ['salut toi\n\nligne en trop']);
+});
+
+test('G16 redirect: an answer served by a thinking model that was not asked (a retired id) is dropped — the route falls back, the model is set aside', async () => {
+  /** @type {any[]} */
+  const seen = [];
+  const { client, clock, lines } = makeClient({
+    llm: {
+      routes: { cheap: { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'mistral-small-latest', rps: 100 } },
+      reasoning: { 'mistral-large-latest': { effort: 'low', maxTokens: 1500 } },
+    },
+    stub: {
+      responder: async (/** @type {any} */ req) => {
+        seen.push(req.model);
+        // the API serves the retired id with the family's latest model, without any error
+        return req.model === 'mistral-large-2512' ? { choices: ['"'], usage: { in: 100, out: 60, cached: 0 }, model: 'mistral-large-latest' } : 'ouais grave';
+      },
+    },
+  });
+  const r = await drive(clock, client.chat(chatOpts({ maxTokens: 50 })));
+  assert.deepEqual(r.choices, ['ouais grave']);
+  assert.deepEqual([r.model, r.fallback], ['mistral-small-latest', true]);
+  assert.deepEqual(seen, ['mistral-large-2512', 'mistral-small-latest']);
+  // the next call goes straight to the fallback (the model is set aside for fallbackRetryMs)
+  await drive(clock, client.chat(chatOpts({ maxTokens: 50 })));
+  assert.deepEqual(seen, ['mistral-large-2512', 'mistral-small-latest', 'mistral-small-latest']);
+  // the dropped answer was billed: counted at the price of the model that answered (Large 4: 100 × 0.7 + 60 × 2.1)
+  assert.ok(client.budget().usdToday >= (100 * 0.7 + 60 * 2.1) / 1e6);
+  void lines;
+});
+
+test('G16 llm.oneCandidate: capabilities(route) says one candidate for Large 3, and its request never carries n', async () => {
+  /** @type {any[]} */
+  const seen = [];
+  const { client, clock } = makeClient({
+    llm: { routes: { cheap: { provider: 'mistral', model: 'mistral-small-latest', fallbackModel: null, rps: 100 }, reply: { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: null, rps: 100 } } },
+    stub: { responder: async (/** @type {any} */ req) => { seen.push(req); return 'ok'; } },
+  });
+  assert.equal(client.capabilities('cheap').n, true);
+  assert.equal(client.capabilities('reply').n, false);
+  assert.equal(client.capabilities('reply', 'mistral-small-latest').n, true, 'a persona\'s own model decides');
+  await drive(clock, client.chat(chatOpts({ route: 'reply', n: 3 })));
+  await drive(clock, client.chat(chatOpts({ route: 'cheap', n: 3 })));
+  assert.deepEqual(seen.map((r) => [r.model, r.n]), [['mistral-large-2512', undefined], ['mistral-small-latest', 3]]);
 });

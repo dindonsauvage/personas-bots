@@ -181,9 +181,11 @@ class LlmClient {
     const route = o.route ?? 'cheap';
     const purpose = o.purpose ?? route;
     const params = this._chatParams(o, this._provider(this._route(route).provider).capabilities);
-    const r = await this._execute('chat', { ...o, route, purpose }, params, (p, model, ctl) => p.chat({ ...params, model, ...ctl }));
+    const r = await this._execute('chat', { ...o, route, purpose }, params, (p, model, ctl) => p.chat({ ...this._reasoned(params, model), model, ...ctl }));
+    // G16: a thinking model is not sent the stop sequences (they would cut its thinking): its answers are cut here
+    const stops = params.stop?.length && this._reasoned(params, r.model) !== params ? params.stop : null;
     return {
-      choices: r.resp.choices,
+      choices: stops ? r.resp.choices.map((c) => cutAtStop(c, stops)) : r.resp.choices,
       finish: r.resp.finish,
       usage: r.resp.usage,
       usd: r.usd,
@@ -297,10 +299,19 @@ class LlmClient {
   /**
    * Capabilities of the route's provider (e.g. the composer asks for n = 3 only if `n`).
    * @param {string} [route]
+   * @param {string|null} [model]  the call's own model, when it has one (G16: `n` depends on the model too)
    * @returns {ProviderCapabilities}
    */
-  capabilities(route = 'reply') {
-    return this._provider(this._route(route).provider).capabilities;
+  capabilities(route = 'reply', model = null) {
+    const caps = this._provider(this._route(route).provider).capabilities;
+    // G16: a model of `llm.oneCandidate` answers one candidate per call whatever its provider can do
+    if (caps.n && this._oneCandidate(this.modelFor(route, model))) return { ...caps, n: false };
+    return caps;
+  }
+
+  /** G16: `llm.oneCandidate` holds this model. @param {string} model */
+  _oneCandidate(model) {
+    return (this._cfg.oneCandidate ?? []).includes(model);
   }
 
   /**
@@ -345,7 +356,7 @@ class LlmClient {
     let attempts = 0;
 
     for (;;) {
-      const key = requestKey(kind, model, params);
+      const key = requestKey(kind, model, kind === 'chat' ? this._reasoned(/** @type {ChatParams} */ (params), model) : params);
       const promptHash = key.slice(0, 16);
       const usedFallback = model !== primary;
       /** @param {Partial<UsageRecord>} f */
@@ -379,6 +390,11 @@ class LlmClient {
         const lanes = [lane, this._modelLane(model, routeRpsValue)];
         const { resp, tries } = await this._attempts(provider, priority, kind, o.signal, lanes, (ctl) => invoke(provider, model, ctl));
         attempts += tries;
+        if (kind === 'chat' && this._redirected(model, /** @type {any} */ (resp).model)) {
+          // billed all the same: counted at the price of the model that answered
+          this._budget.add(this._cost(provider, /** @type {any} */ (resp).model, resp.usage));
+          throw new LlmError('redirect', `modèle ${model} servi par ${/** @type {any} */ (resp).model}`);
+        }
         if (!usedFallback) this._unblock(primary, o.route);
         const usd = this._cost(provider, model, resp.usage);
         this._budget.add(usd);
@@ -527,6 +543,34 @@ class LlmClient {
     };
   }
 
+  /**
+   * G16: the parameters as a model of `llm.reasoning` needs them — its effort, room for its thinking in `maxTokens`,
+   * and no stop sequence (the API applies them to the thinking too: a blank line in it ended the generation before the
+   * answer; chat() cuts the answer instead); any other model: the parameters themselves (same request, same cache key
+   * as before).
+   * @param {ChatParams} params @param {string} model
+   * @returns {ChatParams}
+   */
+  _reasoned(params, model) {
+    const table = this._cfg.reasoning ?? {};
+    const r = Object.hasOwn(table, model) ? table[model] : undefined;
+    // G16: one candidate per call for a model of `llm.oneCandidate` (it answers 400 to n > 1), e.g. as a route's fallback
+    const p = params.n !== undefined && params.n > 1 && this._oneCandidate(model) ? { ...params, n: undefined } : params;
+    if (!r) return p;
+    return { ...p, stop: undefined, reasoningEffort: r.effort, maxTokens: p.maxTokens === undefined ? undefined : p.maxTokens + r.maxTokens };
+  }
+
+  /**
+   * G16: the API answered with a thinking model (`llm.reasoning`) that is not the one asked — a retired id served by
+   * its family's latest model. Its answer was made with the wrong parameters (no room for the thinking, stop sequences
+   * cutting it): it is not used.
+   * @param {string} asked @param {string|null|undefined} served
+   */
+  _redirected(asked, served) {
+    const table = this._cfg.reasoning ?? {};
+    return typeof served === 'string' && served !== asked && Object.hasOwn(table, served) && !Object.hasOwn(table, asked);
+  }
+
   /** @param {string} name @returns {LlmRoute} */
   _route(name) {
     const routes = /** @type {Record<string, LlmRoute|null|undefined>} */ (this._cfg.routes);
@@ -548,11 +592,17 @@ class LlmClient {
   /**
    * Queue lane of a model (A8.3), created at its first use: `llm.modelRps` (the model or one of its aliases), else
    * the rps of the route calling it. No rps at all: no lane of its own (the route and global limits still apply).
+   * G16: when `llm.modelRps` lists several ids of one family, each listed id is a model of its own with its own lane
+   * (`mistral-large-2512` is Large 3, 15 requests a minute; `mistral-large-latest` is Large 4, 1,000 — one family by
+   * name, two quotas); an alias without an entry still shares its family's lane.
    * @param {string} model @param {number|null} routeRpsValue
    * @returns {string}
    */
   _modelLane(model, routeRpsValue) {
-    const name = `model:${modelFamily(model)}`;
+    const table = this._cfg.modelRps ?? {};
+    const fam = modelFamily(model);
+    const own = Object.hasOwn(table, model) && Object.keys(table).filter((k) => modelFamily(k) === fam).length > 1;
+    const name = `model:${own ? model : fam}`;
     if (!this._limiter.hasLane(name)) this._limiter.defineLane(name, modelRpsFor(this._cfg.modelRps, model) ?? routeRpsValue);
     return name;
   }
@@ -613,13 +663,13 @@ class LlmClient {
   /** @param {string} model @param {string} fallback @param {string} route @param {LlmError} err */
   _block(model, fallback, route, err) {
     this._blocked.set(model, this._clock.now() + this._cfg.fallbackRetryMs);
-    const cause = err.kind === 'tier' ? '403 tier_not_allowed' : '429 quota nul';
+    const cause = err.kind === 'tier' ? '403 tier_not_allowed' : err.kind === 'redirect' ? 'servi par un autre modèle (identifiant retiré ?)' : '429 quota nul';
     const fields = { route, model, fallback, cause, retryInMin: Math.round(this._cfg.fallbackRetryMs / 60_000) };
     if (this._tierWarned.has(model)) {
       this._log.debug('modèle toujours refusé par l’abonnement : repli', fields);
     } else {
       this._tierWarned.add(model);
-      this._log.warn(`modèle refusé par l’abonnement (${cause}) : repli automatique`, fields);
+      this._log.warn(`modèle ${err.kind === 'redirect' ? 'inutilisable' : 'refusé par l’abonnement'} (${cause}) : repli automatique`, fields);
     }
   }
 
@@ -714,6 +764,21 @@ function routeRps(routes) {
 }
 
 /**
+ * G16: an answer cut at its first stop sequence, as the API does for a model that takes them (leading blank space
+ * dropped first: a thinking model's answer may open on a line break).
+ * @param {string} text @param {readonly string[]} stops
+ */
+function cutAtStop(text, stops) {
+  const t = String(text ?? '').replace(/^\s+/, '');
+  let end = t.length;
+  for (const s of stops) {
+    const i = s ? t.indexOf(s) : -1;
+    if (i >= 0 && i < end) end = i;
+  }
+  return t.slice(0, end);
+}
+
+/**
  * A model's quota family: the id without its "-latest" or dated ("-2512") suffix, so that an alias and the dated id it
  * points to share one limit ("ministral-14b-latest" and "ministral-14b-2512" → "ministral-14b").
  * @param {string} model
@@ -742,4 +807,4 @@ function tokenFields(u) {
   return { inTok: u?.in ?? 0, outTok: u?.out ?? 0, cachedTok: u?.cached ?? 0 };
 }
 
-module.exports = { LlmClient, LlmError, isTruncated, PURPOSE_PRIORITY, MAX_RETRY_AFTER_MS, priorityOf, modelFamily, modelRpsFor };
+module.exports = { LlmClient, LlmError, isTruncated, PURPOSE_PRIORITY, MAX_RETRY_AFTER_MS, priorityOf, modelFamily, modelRpsFor, cutAtStop };

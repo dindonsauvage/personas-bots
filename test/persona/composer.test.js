@@ -60,8 +60,9 @@ test('compose: speaks — §13.2 call parameters, priority 0 for an addressed re
   assert.equal(typeof res.candidateScore, 'number');
 
   const [req] = chats(s);
+  // G16: an addressed reply is written by Large 3 (route replyAddressed), one candidate per call
   assert.equal(req.model, 'mistral-large-2512');
-  assert.equal(req.n, 3);
+  assert.equal(req.n, undefined);
   assert.equal(req.maxTokens, 52, 'clamp(ceil(1.3 × p99Tokens 40), 40, 220)');
   assert.deepEqual(req.stop, ['\n\n', '\n—', '\n#']);
   assert.equal(req.temperature, 0.8);
@@ -79,7 +80,7 @@ test('compose: speaks — §13.2 call parameters, priority 0 for an addressed re
   ]);
   assert.equal(res.meta.calls, 1);
   assert.equal(res.meta.regenerated, false);
-  assert.deepEqual(res.meta.params, { route: 'replyAddressed', priority: 0, n: 3, maxTokens: 52, temperature: 0.8 });
+  assert.deepEqual(res.meta.params, { route: 'replyAddressed', priority: 0, n: 1, maxTokens: 52, temperature: 0.8 });
   assert.equal(res.meta.prompt?.shotIds.length, 8);
   assert.equal(res.meta.post[0].winner, 2);
   const metaJson = JSON.stringify(res.meta);
@@ -743,4 +744,28 @@ test('G8 B compose: the multi-message draw is balanced for replies, never for an
   assert.ok(moved > 0, 'replies far below a 0.9 share: some 1-message plans move to 2');
   const opener = await compose(makeClaim({ kind: 'initiative', anchorId: null, plan: makePlan({ parts: 1, ctxType: 'opener' }) }), { ...composeDeps({ ...s, persona }), ownOutputs, ownReplyParts });
   assert.ok(!opener.meta.forms?.balanced.includes('multi'));
+});
+
+test('G16 routes: an engaged reply is written by Small 4 with three candidates, an addressed one by Large 3 with one', async () => {
+  // the default routes (the helper's scene pins Large 3 on `reply`, as before G16)
+  const { GlobalConfigSchema } = require('../../src/data/schemas');
+  const route = (/** @type {string} */ model) => ({ provider: 'mistral', model, rps: null });
+  const defaults = GlobalConfigSchema.parse({ version: 2 }).llm.routes;
+  const s = await scene({
+    responder: () => ['grave\nle mode taiko est trop dur', 'jsp', 'ouais'],
+    llm: { routes: {
+      reply: route(defaults.reply.model), replyAddressed: route(/** @type {any} */ (defaults.replyAddressed).model), cheap: route('ministral-14b-latest'),
+      embed: route('mistral-embed'), moderation: route('mistral-moderation-2603'), judge: route('ministral-14b-latest'),
+    } },
+  });
+  await compose(makeClaim({ id: 'g16a', cond: 'engaged' }), composeDeps(s));
+  await compose(makeClaim({ id: 'g16b', cond: 'addressed' }), composeDeps(s));
+  const reqs = chats(s);
+  const small = reqs.find((r) => r.model === 'mistral-small-latest');
+  const large = reqs.find((r) => r.model === 'mistral-large-2512');
+  assert.ok(small && large);
+  assert.equal(small?.n, 3);
+  assert.equal(large?.n, undefined, 'Large 3 refuses several candidates per call (llm.oneCandidate)');
+  const routes = new Set(s.usage.filter((u) => u.kind === 'chat').map((u) => `${u.route}:${u.model}`));
+  assert.ok(routes.has('reply:mistral-small-latest') && routes.has('replyAddressed:mistral-large-2512'));
 });

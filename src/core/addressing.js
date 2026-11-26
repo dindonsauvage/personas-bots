@@ -83,19 +83,29 @@ const {
  * asks (question) or tells (imperative); a bare vocative ("alex trop drôle", "merci alex") is 0.5, below the 0.7 of
  * an address (it was answered no more often than the previous speaker).
  */
-const W = Object.freeze({ mention: 1, reply: 1, botAlias: 0.9, vocative: 0.7, bareVocative: 0.5, reference: 0.3, continuity: 0.6 });
+const W = Object.freeze({ mention: 1, reply: 1, botAlias: 0.9, vocative: 0.7, bareVocative: 0.5, reference: 0.3, continuity: 0.6, followUp: 0.9 });
 /** A target is explicit from this weight (§7.2 explicitOtherTarget). */
 const EXPLICIT_MIN = 0.7;
 /** Name resolved to an AWAY twin's bot in a real-life scene (§7.2). */
 const REAL_WORLD_AWAY = 0.2;
 /** Continuity: the last interlocutor spoke ≤ 3 min before. */
 const CONTINUITY_MS = 3 * 60_000;
+/**
+ * G16 follow-up (live test 2026-11-10: « envoie », « montre » right after a bot's « j'en ai un », and « à quoi ? » after
+ * another bot's answer, were read as addressed to nobody — another bot answered beside the point): a message without
+ * any explicit target that is a short question (at most this many words, no group cue) or opens on an imperative,
+ * written right after the message of the speaker its author is talking with, is meant for that speaker. Measured on
+ * the dev conversations (eval/turns.js --addressing, G2p « who answers »): the short question is answered by that
+ * speaker in 81 % of 430 cases, the imperative in 73 % of 95 (a reply: 68 %, a mention: 66 %, the previous speaker: 63 %)
+ * — hence a weight at the level of an explicit address to the bot (0.9).
+ */
+const FOLLOW_UP_MAX_WORDS = 4;
 /** "le bot" = the only persona that spoke in the last 10 turns. */
 const LE_BOT_TURNS = 10;
 /** `anchorFor` key of the default anchor (no persona id can be "*"). */
 const ANY_PERSONA = '*';
 /** @type {Record<BotAddressWhy, number>} tie-break between equal weights */
-const WHY_RANK = { mention: 5, reply: 4, botAlias: 3, name: 2, continuity: 1 };
+const WHY_RANK = { mention: 5, reply: 4, botAlias: 3, name: 2, followUp: 1.5, continuity: 1 };
 
 const LE_BOT_RE = /(?<![\p{L}\p{N}'-])le bot(?![\p{L}\p{N}-])/u;
 /** Word right after a name that makes it the subject of a third-person clause: "camille est nulle", "camille m'a dit". */
@@ -246,7 +256,8 @@ function putEntry(map, id, w, why, msgId) {
  * @param {Self} self
  * @param {Turn[]} before  oldest first
  * @param {number} refTs
- * @returns {{ target: Target, ts: number }|null}
+ * @returns {{ target: Target, ts: number, exchange?: boolean }|null}  exchange (G16): he answered the author or spoke to
+ *   him (a reply, a ping), rather than merely being the only other speaker
  */
 function lastInterlocutor(self, before, refTs) {
   const conv = before.filter(isSpeech);
@@ -263,7 +274,7 @@ function lastInterlocutor(self, before, refTs) {
   const towardSelf = x.replyTo?.authorId === self.userId || x.mentions.userIds.includes(self.userId);
   if (!answeredSelf && !onlyOther && !towardSelf) return null;
   const target = targetOf(x.author);
-  return target ? { target, ts: x.ts } : null;
+  return target ? { target, ts: x.ts, exchange: answeredSelf || towardSelf } : null;
 }
 
 /**
@@ -282,6 +293,17 @@ function answersQuestion(self, before, refTs, lex) {
     return refTs - t.ts <= CONTINUITY_MS && analyzeTurn(t, lex).question;
   }
   return false;
+}
+
+/**
+ * G16: a message in a follow-up form — a short question (« à quoi ? », « pourquoi », « genre ? ») or a
+ * message that opens on an imperative (« envoie », « montre », « vas-y raconte »).
+ * @param {import('./scene').TurnInfo} info @param {string} text  nameTextOf(…) @param {PeopleLike} people
+ * @param {CompiledLexicons} lex
+ */
+function followUp(info, text, people, lex) {
+  if (info.laughOnly || info.emojiOnly || info.placeholderOnly || info.words === 0 || info.words > FOLLOW_UP_MAX_WORDS) return false;
+  return info.question || imperativeCue(foldText(text), people.matchNames(text), lex);
 }
 
 /**
@@ -592,6 +614,10 @@ function analyze(burst, transcript, people, twinState, scene, opts = {}) {
 
     if (explicit.length === 0 && info.secondPerson && partner && m.ts - partner.ts <= CONTINUITY_MS && !isSelf(self, partner.target)) {
       put(partner.target, W.continuity, 'continuity', m.id);
+    }
+    // G16: a follow-up to the speaker the author is in an exchange with (see FOLLOW_UP_MAX_WORDS)
+    if (explicit.length === 0 && heard?.exchange && !isSelf(self, heard.target) && !info.group) {
+      if (followUp(info, text, people, lex)) put(heard.target, W.followUp, 'followUp', m.id);
     }
     if (explicit.length === 1 && explicit[0]) told.set(self.key, { target: explicit[0], ts: m.ts });
   }

@@ -145,7 +145,7 @@ test('wilson interval and the signal list', () => {
   assert.deepEqual(E.wilson(0, 0), null);
   const [lo, hi] = /** @type {[number, number]} */ (E.wilson(5, 10));
   assert.ok(lo > 0.23 && lo < 0.24 && hi > 0.76 && hi < 0.77);
-  assert.deepEqual([...E.SIGNALS], ['mention', 'reply', 'botAlias', 'name', 'bareName', 'reference', 'continuity']);
+  assert.deepEqual([...E.SIGNALS], ['mention', 'reply', 'botAlias', 'name', 'bareName', 'reference', 'continuity', 'followUp']);
   assert.deepEqual({ ...E.ADDRESSING_GATE_A95 }, { gold: 'g2p', inferredMinW: 0.6, margin: 0.05 });
   assert.deepEqual({ ...E.ADDRESSING_GATE }, { minW: 0.7, precision: 0.75 });
 });

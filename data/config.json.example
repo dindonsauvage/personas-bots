@@ -58,11 +58,16 @@
     "routes": {
       "reply": {
         "provider": "mistral",
-        "model": "mistral-large-2512",
+        "model": "mistral-small-latest",
         "fallbackModel": "ministral-14b-latest",
-        "rps": 0.4
+        "rps": 1.5
       },
-      "replyAddressed": null,
+      "replyAddressed": {
+        "provider": "mistral",
+        "model": "mistral-large-2512",
+        "fallbackModel": "mistral-small-latest",
+        "rps": 0.24
+      },
       "cheap": {
         "provider": "mistral",
         "model": "ministral-14b-latest",
@@ -95,6 +100,11 @@
         1.5,
         0.05
       ],
+      "mistral-large-latest": [
+        0.7,
+        2.1,
+        0.07
+      ],
       "mistral-medium-latest": [
         1.5,
         7.5,
@@ -103,7 +113,7 @@
       "mistral-small-latest": [
         0.15,
         0.6,
-        0.015
+        0.15
       ],
       "ministral-8b-latest": [
         0.15,
@@ -127,12 +137,24 @@
       ]
     },
     "modelRps": {
+      "mistral-large-2512": 0.24,
+      "mistral-large-latest": 8,
+      "mistral-small-latest": 1.5,
       "ministral-14b-latest": 0.45,
       "ministral-8b-latest": 2.5,
       "ministral-3b-latest": 10,
       "mistral-embed": 0.9,
       "mistral-moderation-2603": 1.5
     },
+    "reasoning": {
+      "mistral-large-latest": {
+        "effort": "low",
+        "maxTokens": 1500
+      }
+    },
+    "oneCandidate": [
+      "mistral-large-2512"
+    ],
     "fallbackRetryMs": 3600000,
     "concurrency": 3,
     "rps": 2,

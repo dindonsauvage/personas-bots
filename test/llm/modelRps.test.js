@@ -41,7 +41,10 @@ test('modelFamily / modelRpsFor: an id matches its -latest and dated aliases; no
   assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'ministral-14b-latest'), 0.45);
   assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'ministral-14b-2512'), 0.45, 'dated alias');
   assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'mistral-moderation-latest'), 1.5);
-  assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'mistral-large-2512'), null);
+  assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'mistral-medium-latest'), null);
+  // G16: Large 3 (dated id) and Large 4 (`-latest`) are two models with two limits — the exact id wins over the family
+  assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'mistral-large-2512'), 0.24);
+  assert.equal(modelRpsFor(DEFAULT_MODEL_RPS, 'mistral-large-latest'), 8);
   assert.equal(modelRpsFor({ 'x-latest': 2, x: 5 }, 'x'), 5, 'the exact id first');
   assert.equal(modelRpsFor(undefined, 'x'), null);
 });
@@ -50,6 +53,8 @@ test('A8.3 defaults: ministral-14b 0.45, ministral-8b 2.5, ministral-3b 10, embe
   const g = GlobalConfigSchema.parse({ version: 2 });
   assert.deepEqual(g.llm.modelRps, {
     'ministral-14b-latest': 0.45, 'ministral-8b-latest': 2.5, 'ministral-3b-latest': 10, 'mistral-embed': 0.9, 'mistral-moderation-2603': 1.5,
+    // G16 (plan limits read 2026-11-26): Large 3 15 req/min, Large 4 1,000, Small 4 100
+    'mistral-large-2512': 0.24, 'mistral-large-latest': 8, 'mistral-small-latest': 1.5,
   });
   assert.throws(() => GlobalConfigSchema.parse({ version: 2, llm: { modelRps: { 'ministral-8b-latest': 0 } } }));
 });
@@ -137,4 +142,13 @@ test('A8.3: the fallback model of a refused primary is limited as its own model'
     c.client.chat(chatOpts({ route: 'reply', messages: userMsg('r1') })),
   ]));
   assert.deepEqual(starts, [['c1', 0], ['r1', 2000]], 'the reply fallback waits for the ministral-14b slot');
+});
+
+test('G16: two listed ids of one family (Large 3 dated, Large 4 -latest) have their own lanes; an alias without an entry shares its family\'s', () => {
+  const { client } = makeClient({ llm: { modelRps: { 'mistral-large-2512': 0.24, 'mistral-large-latest': 8, 'ministral-14b-latest': 0.45 } } });
+  const c = /** @type {any} */ (client);
+  assert.notEqual(c._modelLane('mistral-large-2512', null), c._modelLane('mistral-large-latest', null));
+  assert.equal(c._modelLane('ministral-14b-2512', null), c._modelLane('ministral-14b-latest', null), 'a dated alias of a single entry: one quota');
+  assert.equal(client.modelRps('mistral-large-2512'), 0.24);
+  assert.equal(client.modelRps('mistral-large-latest'), 8);
 });

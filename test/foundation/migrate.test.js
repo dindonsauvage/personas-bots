@@ -34,7 +34,8 @@ test('migrateV1Global keeps ignoreChannels and timeZone, drops the API key, note
   assert.equal(g.version, 2);
   assert.deepEqual(g.ignoreChannels, V1_GLOBAL.ignoreChannels);
   assert.equal(g.timeZone, 'Europe/Paris');
-  assert.equal(g.llm.routes.reply.model, 'mistral-large-2512');
+  assert.equal(g.llm.routes.reply.model, 'mistral-small-latest');
+  assert.equal(g.llm.routes.replyAddressed?.model, 'mistral-large-2512', 'G16: the addressed replies keep Large 3');
   assert.ok(!JSON.stringify(g).includes('<MISTRAL_API_KEY>'));
   assert.ok(notes.some((n) => n.startsWith('mistralApiKey supprimée')));
   assert.ok(notes.some((n) => n.includes('realNames : 1 entrées')));

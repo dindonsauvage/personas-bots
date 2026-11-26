@@ -222,7 +222,7 @@ function recentlyWritten(atQuota, ownOutputs) {
  * @property {(o: ChatOptions) => Promise<ChatResult>} chat
  * @property {(texts: readonly string[], o?: CallOptions) => Promise<Float32Array[]>} embed
  * @property {(texts: string[], o?: CallOptions) => Promise<Record<string, number>[]>} moderate
- * @property {(route?: string) => { n: boolean }} [capabilities]
+ * @property {(route?: string, model?: string|null) => { n: boolean }} [capabilities]
  */
 
 /**
@@ -484,7 +484,8 @@ function callParams(claim, persona, config, llm, mode) {
   const purpose = claim.kind === 'reply' ? 'reply' : claim.kind === 'late' ? 'late' : 'initiative';
   let caps = { n: true };
   try {
-    caps = llm.capabilities?.(route) ?? caps;
+    // G16: the model the call will use (the persona's own, else the route's) decides the candidates per call
+    caps = llm.capabilities?.(route, persona.cfg.llm.model ?? null) ?? caps;
   } catch {
     // unknown route: the call itself will fail and fall silent
   }

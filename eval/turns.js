@@ -55,9 +55,9 @@ const PRESENT_MS = 20 * 60_000;
  * Signals reported by A8.2 / A9.5: name = vocative with a cue (0.7), bareName = bare vocative (0.5, A9.4), reference =
  * name 0.3 (informational).
  */
-const SIGNALS = /** @type {const} */ (['mention', 'reply', 'botAlias', 'name', 'bareName', 'reference', 'continuity']);
+const SIGNALS = /** @type {const} */ (['mention', 'reply', 'botAlias', 'name', 'bareName', 'reference', 'continuity', 'followUp']);
 /** A9.5: signals inferred from the text vs explicit ones. */
-const INFERRED = new Set(['name', 'continuity']);
+const INFERRED = new Set(['name', 'continuity', 'followUp']);
 const EXPLICIT = new Set(['mention', 'reply']);
 
 // ───────────────────────────── small statistics ─────────────────────────────

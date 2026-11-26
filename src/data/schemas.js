@@ -400,13 +400,19 @@ const PriceSchema = z.array(NonNeg).min(2).max(3);
 /** Prices from docs.mistral.ai on 2026-10-09 (AMENDMENTS A1). */
 const DEFAULT_PRICES = {
   'mistral-large-2512': [0.5, 1.5, 0.05],
+  // G16, read 2026-11-26 (docs.mistral.ai/inference/pricing): Large 4 (`mistral-large-latest`) 0.7 / 2.1, cached 0.07;
+  // Small 4 (`mistral-small-latest`) 0.15 / 0.6 with no cached price listed (counted at the full input price)
+  'mistral-large-latest': [0.7, 2.1, 0.07],
   'mistral-medium-latest': [1.5, 7.5, 0.15],
-  'mistral-small-latest': [0.15, 0.6, 0.015],
+  'mistral-small-latest': [0.15, 0.6, 0.15],
   'ministral-8b-latest': [0.15, 0.15, 0.015],
   'ministral-14b-latest': [0.2, 0.2, 0.02],
   'mistral-embed': [0.1, 0, 0],
   'mistral-moderation-2603': [0, 0, 0],
 };
+
+/** G16: see `llm.reasoning`. */
+const DEFAULT_REASONING = { 'mistral-large-latest': { effort: /** @type {const} */ ('low'), maxTokens: 1500 } };
 
 const ROUTE_NAMES = /** @type {const} */ (['reply', 'replyAddressed', 'cheap', 'embed', 'moderation', 'vision', 'judge']);
 
@@ -416,6 +422,10 @@ const ROUTE_NAMES = /** @type {const} */ (['reply', 'replyAddressed', 'cheap', '
  * and dated aliases (same quota); a model not listed here gets the rps of the route that calls it.
  */
 const DEFAULT_MODEL_RPS = {
+  // G16, plan limits read 2026-11-26 (x-ratelimit-limit-req-minute): Large 3 15 req/min, Large 4 1,000, Small 4 100
+  'mistral-large-2512': 0.24,
+  'mistral-large-latest': 8,
+  'mistral-small-latest': 1.5,
   'ministral-14b-latest': 0.45,
   'ministral-8b-latest': 2.5,
   'ministral-3b-latest': 10,
@@ -438,8 +448,12 @@ const LlmSchema = z.strictObject({
    * upgraded; nothing else changes then. `replyAddressed` null = the reply route; `vision` null = disabled.
    */
   routes: section({
-    reply: route('mistral-large-2512', 'ministral-14b-latest', 0.4),
-    replyAddressed: RouteSchema.nullable().default(null),
+    // G16 (blind test of 2026-11-26, design/reports/g16): Small 4 writes the replies (it fools the judges as often as
+    // Large 3 outside addressed replies, at 100 requests a minute and a quarter of the price, three candidates a call);
+    // Large 3 keeps the addressed ones (0.29 against 0.15 there, and more coherent) — 15 requests a minute are enough
+    // for those — and falls back on Small 4 the day its id is retired (`redirect`) or refused.
+    reply: route('mistral-small-latest', 'ministral-14b-latest', 1.5),
+    replyAddressed: RouteSchema.nullable().default(() => ({ provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'mistral-small-latest', rps: 0.24 })),
     cheap: route('ministral-14b-latest', 'ministral-8b-latest', 0.4),
     embed: route('mistral-embed', null, 0.9),
     moderation: route('mistral-moderation-2603', null, 1.5),
@@ -454,6 +468,16 @@ const LlmSchema = z.strictObject({
    * per-model limits off.
    */
   modelRps: z.record(z.string().min(1), z.number().positive()).default(() => ({ ...DEFAULT_MODEL_RPS })),
+  /**
+   * G16: models that always think before they answer (Mistral Large 4, read on the API 2026-11-26: `reasoning_effort`
+   * low / medium / high, never off; the thinking is billed as output and counts in `max_tokens` — with a chat-sized
+   * `max_tokens` the answer was cut before its first word). Per model id: the effort sent, and the tokens added to a
+   * call's `max_tokens` for the thinking (per candidate). A configured table REPLACES the default; `{}`: none.
+   */
+  reasoning: z.record(z.string().min(1), z.strictObject({ effort: z.enum(['low', 'medium', 'high']), maxTokens: PosInt }))
+    .default(() => structuredClone(DEFAULT_REASONING)),
+  /** G16: models that answer 400 to several candidates per call (`n` > 1): one candidate, whatever `generation.n`. */
+  oneCandidate: z.array(z.string().min(1)).default(() => ['mistral-large-2512']),
   /** How long a tier-blocked primary model is skipped before it is retried (A1: 1 h). */
   fallbackRetryMs: NonNegInt.default(3_600_000),
   concurrency: PosInt.default(3),

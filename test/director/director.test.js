@@ -371,13 +371,16 @@ test('distress: a human burst is moderated even when a bot message lands before 
   const w = makeWorld({ stub: { moderationRules: [{ pattern: /envie de mourir/i, category: 'selfharm', score: 0.92 }] } });
   const m = await w.say('lea', "j'ai envie de mourir ce soir");
   await w.advance(S);
-  await w.director.onEvent({ type: 'message', turn: botTurn(w, 'autre', 'bon moi je file') });
+  const b = botTurn(w, 'autre', 'bon moi je file');
+  await w.director.onEvent({ type: 'message', turn: b });
   await w.advance(MIN);
   const t = tickOf(w, m.id);
-  assert.equal(t.burst.length, 2, 'one burst: the human message and the bot message');
+  // G16: the pending turns are cut at the human's last message — his burst is decided (and moderated) on its own
+  assert.deepEqual(t.burst, [m.id], 'the human message alone: the bot message that landed after it gets its own tick');
   assert.equal(t.reason, 'distress');
   assert.ok(w.store.mutes.until(`distress|channel:${CH}`, w.clock.now()) !== null);
   assert.equal(t.k, 0, 'a burst with a human turn is not a bot burst');
+  assert.equal(tickOf(w, b.id).reason, 'distress', 'the bot message, decided right after, meets the distress silence');
 });
 
 test('distress: a moderation answer without usable scores falls back on the lexicon (not "all clear")', async () => {

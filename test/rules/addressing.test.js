@@ -230,6 +230,40 @@ for (const [implName, makePeople] of IMPLS) {
     assert.deepEqual(run(people, chat, [{ by: 'lea', text: "c'est n'importe quoi" }]).A.bots, {}, 'no second person');
   });
 
+  test(`${implName}: G16 follow-up (0.9) — a short question or an imperative right after the interlocutor's message`, () => {
+    const people = makePeople();
+    // the bot answered Léa: her short question and her bare imperative are meant for it
+    const chat = /** @type {Lines} */ ([{ by: 'lea', text: 'vous avez des gifs de chats' }, { by: 'alexbot', text: "j'en ai un de raton laveur" }]);
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'envoie' }]).A.bots, { alexbot: { w: 0.9, why: 'followUp' } });
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'à quoi ?' }]).A.bots, { alexbot: { w: 0.9, why: 'followUp' } });
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'vas-y montre' }]).A.bots, { alexbot: { w: 0.9, why: 'followUp' } });
+    const two = run(people, chat, [{ by: 'lea', text: 'ptdrr wtf' }, { by: 'lea', text: 'envoie' }, { by: 'lea', text: 'montre', id: 'f2' }, { by: 'lea', text: 'ahhhh' }], { personaIds: ['alexbot', 'cambot'] });
+    assert.deepEqual(weights(two.A.bots), { alexbot: 0.9 });
+    assert.equal(anchorOf(two.A, 'alexbot'), 'f2', 'anchored on the latest follow-up, not on the last message');
+    assert.equal(explicitOtherTargetFor(two.A, { personId: 'camille', personaId: 'cambot' }), true, 'for the other bots it is meant for someone else');
+
+    // not a follow-up: a statement, a laugh, a long question, a group cue, an explicit other target
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'trop bien' }]).A.bots, {});
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'ptdrr' }]).A.bots, {});
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'et sinon on mange où ce soir les gars ?' }]).A.bots, {});
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: 'qqn a mieux ?' }]).A.bots, {});
+    const other = run(people, chat, [{ by: 'lea', text: 'camille envoie' }]);
+    assert.deepEqual([weights(other.A.bots), weights(other.A.humans)], [{}, { camille: 0.7 }]);
+
+    // the 2nd-person continuity still reads as before when the follow-up form is absent
+    assert.deepEqual(run(people, chat, [{ by: 'lea', text: "tu dis n'importe quoi là franchement" }]).A.bots, { alexbot: { w: 0.6, why: 'continuity' } });
+
+    // not in an exchange: the previous speaker is only the other speaker of the last minutes, he was not talking to her
+    const aside = /** @type {Lines} */ ([{ by: 'alexbot', text: 'bon je vais manger' }]);
+    assert.deepEqual(run(people, aside, [{ by: 'lea', text: 'pourquoi ?' }]).A.bots, {});
+    // someone else spoke in between: the follow-up goes to that speaker only if he was in an exchange with her
+    const third = /** @type {Lines} */ ([...chat, { by: 'noemie', text: 'moi je dors' }]);
+    assert.deepEqual(run(people, third, [{ by: 'lea', text: 'envoie' }]).A.bots, {});
+    // older than 3 min
+    const stale = /** @type {Lines} */ ([{ by: 'lea', text: 'vous avez des gifs', ts: T0 - 6 * MIN }, { by: 'alexbot', text: "j'en ai un", ts: T0 - 4 * MIN }]);
+    assert.deepEqual(run(people, stale, [{ by: 'lea', text: 'envoie' }]).A.bots, {});
+  });
+
   test(`${implName}: group and question come from the scene`, () => {
     const people = makePeople();
     const g = say(people, 'qqn chaud pour une game');

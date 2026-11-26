@@ -1,0 +1,34 @@
+{
+  "id": "37",
+  "title": "« Envoyez vos meilleurs GIF » quand tous les bots sont occupés par une autre réponse : chacun tire sur la demande une fois libre, sous la forme GIF, une seule fois",
+  "spec": "G16 point 3 (core/director.js noteAsk / onAskDue, règle de péremption 3c), rejeu paraphrasé du test réel du 2026-11-10",
+  "seed": "scn-37",
+  "world": {
+    "personas": ["exemple", "autre", "tiers"],
+    "config": { "turnTaking": { "overlapAll": true, "maxSpeakersPerTick": 3 } },
+    "model": { "weights": {}, "b": 5 },
+    "stats": { "*": { "latency.cold": { "q": [60000, 80000] }, "latency.engaged": { "q": [60000, 80000] }, "latency.addressed": { "q": [60000, 80000] }, "latency.late.rate": 0 } }
+  },
+  "steps": [
+    { "say": "alex", "text": "@Camille (bot) @Alex (bot) @Sam (bot) vous êtes là ?", "mentions": ["bot:exemple", "bot:autre", "bot:tiers"], "as": "ping" },
+    { "until": { "path": "claims.length", "gte": 3 }, "max": "1m" },
+    { "say": "lea", "text": "envoyez moi vos meilleurs gifs", "as": "ask" },
+    { "advance": "20s" },
+    { "check": [
+      { "path": "tick.ask.cands.exemple.gate", "eq": "busy" },
+      { "path": "tick.ask.cands.autre.gate", "eq": "busy" },
+      { "path": "tick.ask.cands.tiers.gate", "eq": "busy" },
+      { "path": "tick.ask.claims", "eq": [], "note": "tout le monde était occupé quand la demande est tombée" }
+    ] },
+    { "advance": "13m" }
+  ],
+  "assert": [
+    { "count": { "of": "claims", "where": { "anchorId": "@ping", "state": "sent" } }, "eq": 3, "note": "les interpellations ont leur réponse, comme prévu" },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask" } }, "gte": 1, "note": "une fois libres, des bots répondent à la demande" },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask", "plan.ask": { "ne": "gif" } } }, "eq": 0 },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask", "plan.gifOk": false } }, "eq": 0, "note": "sous la forme demandée" },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask", "personaId": "exemple" } }, "lte": 1 },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask", "personaId": "autre" } }, "lte": 1 },
+    { "count": { "of": "claims", "where": { "anchorId": "@ask", "personaId": "tiers" } }, "lte": 1, "note": "une seule réponse par bot" }
+  ]
+}

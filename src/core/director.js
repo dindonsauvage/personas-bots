@@ -162,6 +162,24 @@ const ACTIVE_WINDOW_MS = 5 * MIN_MS;
 const ACTIVE_MIN_TURNS = 3;
 /** G14 staleness rule 3b: this many newer human messages (not trivial) mean the conversation moved on. */
 const MOVED_ON_HUMANS = 2;
+/**
+ * G16 (live test 2026-11-10: « send your best GIF, all of you » — ten of eleven bots were busy with a reply when it was
+ * asked, so nobody sent one; « send it », « show » to the bot that had answered « I have one » asked for nothing, the
+ * word GIF being in neither): a request for a GIF / an emote stays open this long — for the bots that were busy when it
+ * was asked (a fresh tick on it once they are free, onAskDue), and for a reply planned on it (staleness rule 3c).
+ */
+const ASK_OPEN_MS = 3 * MIN_MS;
+/** G16: how often a busy bot's deferred request is looked at again. */
+const ASK_RETRY_MS = 10_000;
+/** G16: a request goes on over its author's consecutive messages at most this far apart (« send your GIFs » / « funny ones »). */
+const ASK_RUN_GAP_MS = 60_000;
+const ASK_RUN_TURNS = 6;
+/** G16: a follow-up that asks to send or show something (folded text). */
+const SEND_VERB_RE = /(?<![\p{L}\p{N}'-])(?:envoie|envoies|envoye|envoyez|montre|montres|montrez|balance|balances|balancez|poste|postes|postez|fais voir|faites voir|fait voir|degaine)(?![\p{L}\p{N}-])/u;
+/** G16: … or only urges (« go », « vas-y », « allez »): a request when one is open in the channel, nothing otherwise. */
+const GO_ON_RE = /(?<![\p{L}\p{N}'-])(?:go|vas-?y|vasy|allez)(?![\p{L}\p{N}-])/u;
+/** G16: a bot's line saying it has one to show (« j'en ai un de … ») or naming a GIF / a meme (folded text). */
+const HAS_ONE_RE = /(?<![\p{L}\p{N}])(?:j'?en ai (?:un|une|des|plein|trop|un paquet)|gifs?|memes?)(?![\p{L}\p{N}])/u;
 /** G14: the most messages a reply posts (§3 Part count) — the hourly caps count replies, not their messages. */
 const MAX_PARTS = 4;
 /** The neutral scene of an opener's plan (§16: no burst to read; nothing real-world, so no noCommit). */
@@ -259,6 +277,8 @@ const OPENER_SCENE = /** @type {import('../types').Scene} */ (Object.freeze({
  * @property {number|null} lastInitiativeTs
  * @property {import('./questions').OpenQuestion[]} [questions]  G15: the humans' questions waiting for an answer (newest
  *   last, core/questions.js)
+ * @property {{ kind: 'gif'|'emote', ts: number, served: Set<PersonaId> }|null} [lastAsk]  G16: the humans' latest request
+ *   for a GIF / an emote, and the bots that already have a reply planned on it
  */
 
 /**
@@ -294,6 +314,24 @@ const humanLike = (t) => t.author.kind === 'human' || t.teacherForced === true;
 
 /** @param {Turn} t */
 const isOwnBotTurn = (t) => t.author.kind === 'persona' && t.teacherForced !== true;
+
+/**
+ * G16: where pending turns that mix humans and bots are cut — the index of the last human speech turn when a persona's
+ * speech follows it, else -1 (no human speech, or it ends the turns: one burst as before).
+ * @param {readonly Turn[]} turns  oldest first
+ */
+function humanCut(turns) {
+  let last = -1;
+  let botAfter = false;
+  for (let i = 0; i < turns.length; i++) {
+    if (!isSpeech(turns[i])) continue;
+    if (humanLike(turns[i])) {
+      last = i;
+      botAfter = false;
+    } else if (isOwnBotTurn(turns[i])) botAfter = true;
+  }
+  return last >= 0 && botAfter ? last : -1;
+}
 
 /** @param {string} channelId */
 const distressScope = (channelId) => `distress|channel:${channelId}`;
@@ -432,6 +470,8 @@ class Director {
     this.questionTimers = new Map();
     /** @type {Map<string, string>} G15: question id → the ask its press was given on (one press per ask) */
     this.pressedAsks = new Map();
+    /** @type {Map<string, TimerHandle>} G16: `<channelId>|<personaId>` → the GIF / emote request a busy bot will draw on */
+    this.askTimers = new Map();
     /** @type {WeakMap<Turn, { text: string, A: Addressing }>} */
     this.addrCache = new WeakMap();
     /** @type {Map<PersonaId, PresenceStatus>} */
@@ -503,6 +543,8 @@ class Director {
     this.lateTimers.clear();
     for (const h of this.questionTimers.values()) this.clock.clearTimeout(h);
     this.questionTimers.clear();
+    for (const h of this.askTimers.values()) this.clock.clearTimeout(h);
+    this.askTimers.clear();
     this.transcripts.flush();
   }
 
@@ -596,7 +638,7 @@ class Director {
   ch(id) {
     let c = this.channels.get(id);
     if (!c) {
-      c = { id, k: 0, botMsgs: 0, timer: null, deadline: null, tickChain: Promise.resolve(), lastInitiativeTs: null, questions: [] };
+      c = { id, k: 0, botMsgs: 0, timer: null, deadline: null, tickChain: Promise.resolve(), lastInitiativeTs: null, questions: [], lastAsk: null };
       this.channels.set(id, c);
     }
     return c;
@@ -1003,9 +1045,15 @@ class Director {
     const undecided = live.filter((t) => pendingIds.has(t.id)).length;
     // a fresh tick on turns that still wait for their settle takes the whole pending burst (nothing is skipped)
     const fromPending = !explicit || (live.length > 0 && undecided === live.length);
-    const turns = fromPending ? pending
+    // G16 (live test 2026-11-10: a bot's message landed while a human was still writing — the nine pending messages
+    // made one burst read from its last message, the bot's: the tick was logged under the bot's name, the replies were
+    // planned on its message and the human's requests went unanswered): the pending turns stop at the humans' last
+    // message; the bots' messages after it stay undecided and get their own tick right after this one
+    const cut = fromPending ? humanCut(pending) : -1;
+    const turns = cut >= 0 ? pending.slice(0, cut + 1) : fromPending ? pending
       : [...live.filter((t) => !pendingIds.has(t.id)), ...(undecided > 0 ? pending : [])].sort((a, b) => a.seq - b.seq);
     if (!turns.length) return null;
+    if (cut >= 0) void this.tick(channelId, 'split');
     // turns that were all decided once (fresh tick of a dropped claim): no second draw for the others, no second count
     // in the chain, no second moderation call
     const redecide = only !== null && explicit !== null && undecided === 0;
@@ -1073,6 +1121,7 @@ class Director {
     if (decision.claims.length && !created.length) trace.reason = 'caps';
     this.tracer.record(trace, 'tick');
     for (const l of decision.lateAnswers) this.scheduleLate(l, now);
+    if (!redecide && !pressTick && !botBurst && decision.scene?.ask && decision.addressing) this.noteAsk(channelId, burst, decision.scene, decision.addressing, trace, created, now);
     if (!redecide && !pressTick && decision.scene && decision.addressing) this.planReactions(channelId, burst, decision, created, now);
     return { trace, claims: created };
   }
@@ -1285,7 +1334,7 @@ class Director {
    */
   askFor(scene, A, p, turns = null) {
     const ask = scene.ask ?? null;
-    if (!ask) return null;
+    if (!ask) return this.followUpAsk(A, p, turns);
     /** @param {import('../types').Scene} s @param {Addressing} a */
     const meant = (s, a) => (a.bots[p.id]?.w ?? 0) >= ADDRESSED_W || s.group || !explicitOtherTargetFor(a, { personaId: p.id, personId: p.personId });
     // G14 review (replay of the live test: « anyone got a GIF » landed in one burst with a bot's ping to another bot, and
@@ -1293,6 +1342,96 @@ class Director {
     const asking = (turns ?? []).filter((t) => isSpeech(t) && humanLike(t)).map((t) => this.sceneOfTurn(t)).filter((x) => x.scene.ask);
     if (asking.length) return asking.some((x) => meant(x.scene, x.addressing)) ? ask : null;
     return meant(scene, A) ? ask : null;
+  }
+
+  /**
+   * G16: a follow-up written to this bot (core/addressing.js followUp) that is a request without its word — « send it »,
+   * « show », « go on » while a request for a GIF / an emote is still open in the channel (ASK_OPEN_MS), or « send it »,
+   * « show » right after the bot said it had one (« j'en ai un de … », or it named a GIF / a meme).
+   * @param {Addressing} A @param {{ id: PersonaId, personId: PersonId|null }} p @param {readonly Turn[]|null} turns
+   * @returns {'gif'|'emote'|null}
+   */
+  followUpAsk(A, p, turns) {
+    if (A.bots[p.id]?.why !== 'followUp' || !turns?.length) return null;
+    const said = turns.filter((t) => isSpeech(t) && humanLike(t)).map((t) => ({ t, f: foldText(t.text ?? '') }));
+    const send = said.find((x) => SEND_VERB_RE.test(x.f))?.t ?? null;
+    const urge = send ?? said.find((x) => GO_ON_RE.test(x.f))?.t ?? null;
+    if (!urge) return null;
+    const open = this.ch(urge.channelId).lastAsk ?? null;
+    if (open && urge.ts - open.ts <= ASK_OPEN_MS) return open.kind;
+    if (!send) return null;
+    const tr = this.transcripts.get(send.channelId);
+    const own = tr.turns().filter((t) => t.seq < send.seq && isSpeech(t) && isOwnBotTurn(t) && t.author.personaId === p.id).at(-1);
+    return own && send.ts - own.ts <= ASK_OPEN_MS && HAS_ONE_RE.test(foldText(own.text ?? '')) ? 'gif' : null;
+  }
+
+  /**
+   * G16: the GIF / emote request a turn carries for this persona — its own, or the one its author made in the messages
+   * just before it (his consecutive messages, ASK_RUN_GAP_MS apart at most: the request, then « funny ones if you can »).
+   * @param {Turn} turn @param {PersonaId} personaId
+   * @returns {'gif'|'emote'|null}
+   */
+  askAround(turn, personaId) {
+    const tr = this.transcripts.get(turn.channelId);
+    const before = tr.turns().filter((t) => t.seq < turn.seq && isSpeech(t));
+    /** @type {Turn[]} */
+    const run = [turn];
+    for (let i = before.length - 1; i >= 0 && run.length < ASK_RUN_TURNS; i--) {
+      if (before[i].author.id !== turn.author.id || run[0].ts - before[i].ts > ASK_RUN_GAP_MS) break;
+      run.unshift(before[i]);
+    }
+    const scene = buildScene({ channelId: turn.channelId, authorId: turn.author.id, turns: run, startTs: run[0].ts, endTs: turn.ts }, tr);
+    return this.askFor(scene, this.addressingOf(turn), { id: personaId, personId: this.personas.get(personaId)?.personId ?? null }, run);
+  }
+
+  /**
+   * G16: a human burst asked for a GIF / an emote. The channel remembers it (followUpAsk), and each bot it was meant for
+   * that was busy with another reply draws on it once free, while it is open (onAskDue).
+   * @param {string} channelId @param {Burst} burst @param {import('../types').Scene} scene @param {Addressing} A
+   * @param {DecisionTrace} trace @param {readonly Claim[]} created @param {number} now
+   */
+  noteAsk(channelId, burst, scene, A, trace, created, now) {
+    if (!scene.ask) return;
+    this.ch(channelId).lastAsk = { kind: scene.ask, ts: now, served: new Set(created.filter((c) => c.plan.ask).map((c) => c.personaId)) };
+    const turn = burst.turns.filter((t) => isSpeech(t) && humanLike(t) && this.sceneOfTurn(t).scene.ask).at(-1);
+    if (!turn) return;
+    for (const [p, cand] of Object.entries(trace.cands ?? {})) {
+      const info = this.personas.get(p);
+      if (cand.gate !== 'busy' || !info) continue;
+      if (!this.askFor(scene, A, { id: p, personId: info.personId }, burst.turns)) continue;
+      this.armAsk(channelId, p, turn.id, turn.ts + ASK_OPEN_MS);
+    }
+  }
+
+  /** @param {string} channelId @param {PersonaId} p @param {string} turnId @param {number} deadline */
+  armAsk(channelId, p, turnId, deadline) {
+    const key = `${channelId}|${p}`;
+    const old = this.askTimers.get(key);
+    if (old !== undefined) this.clock.clearTimeout(old);
+    this.askTimers.set(key, this.clock.setTimeout(() => this.safely('ask', () => this.onAskDue(channelId, p, turnId, deadline)), ASK_RETRY_MS));
+  }
+
+  /**
+   * G16: a bot that was busy when a GIF / an emote was asked draws on the request once it is free (a fresh tick on the
+   * request for it alone, §9.3 rule 2's path), unless the request is closed (ASK_OPEN_MS, deleted) or it sent one since.
+   * @param {string} channelId @param {PersonaId} p @param {string} turnId @param {number} deadline
+   */
+  onAskDue(channelId, p, turnId, deadline) {
+    this.askTimers.delete(`${channelId}|${p}`);
+    const now = this.clock.now();
+    if (this.stopped || now > deadline || this.channelSilenced(channelId, now)) return;
+    const tr = this.transcripts.get(channelId);
+    const turn = tr.get(turnId);
+    if (!turn || turn.deleted) return;
+    const gate = this.gateFor(p, channelId, now);
+    if (gate === 'busy') {
+      this.armAsk(channelId, p, turnId, deadline);
+      return;
+    }
+    if (gate || this.ch(channelId).lastAsk?.served.has(p)) return;
+    const sentOne = tr.since(turn.seq).some((t) => t.seq > turn.seq && isOwnBotTurn(t) && t.author.personaId === p
+      && (t.media ?? []).some((m) => m.kind === 'gif' || m.kind === 'sticker'));
+    if (!sentOne) void this.tick(channelId, 'ask', [turn], p);
   }
 
   /**
@@ -1328,6 +1467,8 @@ class Director {
     const genStartAt = Math.round(timing.genStartAt({ now, sendAt: d.sendAt, typingMs: typing, genLeadMs: this.genLead.value() }));
     const claim = this.claims.create(d, { now, traceId, genStartAt });
     if (!claim) return null;
+    // G16: this bot has its reply to the channel's open GIF / emote request (onAskDue asks it no second one)
+    if (claim.plan.ask) this.ch(claim.channelId).lastAsk?.served.add(claim.personaId);
     const anchor = claim.anchorId ? this.transcripts.get(claim.channelId).get(claim.anchorId) : undefined;
     /** @type {ClaimRuntime} */
     const rt = {
@@ -1775,8 +1916,12 @@ class Director {
     if (pressed && c.plan.answerQ !== q.id) c.plan = { ...c.plan, answerQ: q.id };
     // G14 review (replay of the live test: a claim moved onto « send your GIFs » kept the plan of its old message and
     // answered in words): a new anchor that asks this bot for a GIF / an emote gives the plan that form, as at planning
-    const ask = c.kind === 'reply' && !c.plan.ask ? this.askFor(scene, addressing, { id: c.personaId, personId: this.personas.get(c.personaId)?.personId ?? null }) : null;
-    if (ask) c.plan = this.withAsk(c.personaId, c.plan, ask);
+    // G16: … or follows that request in its author's consecutive messages (askAround), or is a « send it » to this bot
+    const ask = c.kind === 'reply' && !c.plan.ask ? this.askAround(turn, c.personaId) : null;
+    if (ask) {
+      c.plan = this.withAsk(c.personaId, c.plan, ask);
+      this.ch(c.channelId).lastAsk?.served.add(c.personaId);
+    }
     if (resample && c.cond !== 'addressed') {
       const info = /** @type {PersonaInfo} */ (this.personas.get(c.personaId));
       const now = this.clock.now();
@@ -1920,6 +2065,11 @@ class Director {
       if (stage === 'S1' && canRegen) return { action: 'regen', turn: ask, reason: 'asked-again' };
       if (stage === 'S2') return { action: 'send' };
       return { action: 'proceed', forceReply: true };
+    }
+    // 3c. G16: a reply planned on a request for a GIF / an emote (plan.ask) sends it while the request is open
+    //     (ASK_OPEN_MS), whatever was said since — it is quoted as soon as other messages came in between
+    if (c.plan.ask && c.kind === 'reply' && anchor && humanLike(anchor) && now - anchor.ts <= ASK_OPEN_MS && this.askAround(anchor, c.personaId)) {
+      return stage === 'S2' ? { action: 'send' } : { action: 'proceed', forceReply: delta.length > 0 };
     }
     // 3b. G14: the conversation moved on (movedOn). Before composing (S0, no LLM call spent) the claim moves onto the
     //     latest human message (G14 review: the persona had drawn its turn — it now answers what the humans say; a new
@@ -2525,4 +2675,4 @@ class Director {
   }
 }
 
-module.exports = { Director, jaccard3, distressScope, STOP_EMOJIS, MAX_PERSONA_CALLS };
+module.exports = { Director, jaccard3, distressScope, STOP_EMOJIS, MAX_PERSONA_CALLS, humanCut };

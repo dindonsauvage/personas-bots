@@ -60,6 +60,7 @@ function buildChatBody(req) {
     presence_penalty: req.presencePenalty,
     frequency_penalty: req.frequencyPenalty,
     response_format: responseFormatBody(req.responseFormat),
+    reasoning_effort: req.reasoningEffort,
     safe_prompt: false,
   });
 }

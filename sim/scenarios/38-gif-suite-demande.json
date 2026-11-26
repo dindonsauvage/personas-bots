@@ -1,0 +1,31 @@
+{
+  "id": "38",
+  "title": "La demande de GIF continue sur le message suivant (« drôle de préférence ») : la réponse déplacée dessus garde la forme GIF, et une relance ordinaire (« raconte ») ne demande rien",
+  "spec": "G16 point 3 (core/director.js askAround à la réancre, followUpAsk), rejeu paraphrasé du test réel du 2026-11-10",
+  "seed": "scn-38",
+  "world": {
+    "personas": ["exemple"],
+    "model": { "weights": {}, "b": 5 },
+    "stats": { "*": { "latency.cold": { "q": [60000, 80000] }, "latency.engaged": { "q": [60000, 80000] }, "latency.addressed": { "q": [5000, 15000] }, "latency.late.rate": 0 } }
+  },
+  "steps": [
+    { "say": "lea", "text": "qqn a vu le match de hier soir ?", "as": "q" },
+    { "until": { "path": "claims.length", "gte": 1 }, "max": "1m" },
+    { "advance": "5s" },
+    { "say": "lea", "text": "bon envoyez tous votre meilleur gif", "as": "ask" },
+    { "advance": "3s" },
+    { "say": "lea", "text": "drôle de préférence", "as": "suite" },
+    { "advance": "5m" },
+    { "say": "bot:autre", "text": "ouais c'était nul hier", "replyTo": "suite", "as": "avis" },
+    { "advance": "20s" },
+    { "say": "lea", "text": "raconte", "as": "raconte" },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "count": { "of": "claims", "where": { "personaId": "exemple", "anchorId": "@suite", "state": "sent", "plan.ask": "gif", "plan.gifOk": true } }, "eq": 1, "note": "déplacée sur le dernier message, la réponse garde la demande faite juste avant" },
+    { "count": { "of": "claims", "where": { "personaId": "exemple", "plan.ask": "gif" } }, "eq": 1, "note": "pas de second GIF pour la même demande" },
+    { "count": { "of": "claims", "where": { "anchorId": "@q", "state": "sent" } }, "eq": 0, "note": "rien n'est parti sur la question quittée" },
+    { "path": "tick.raconte.addr.bots.autre.why", "eq": "followUp", "note": "la relance va au bot qui venait de lui répondre" },
+    { "count": { "of": "claims", "where": { "anchorId": "@raconte", "plan.ask": "gif" } }, "eq": 0, "note": "une relance ordinaire, pas une demande de GIF" }
+  ]
+}

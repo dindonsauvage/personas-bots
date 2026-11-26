@@ -1,0 +1,37 @@
+{
+  "id": "36",
+  "title": "Un message de bot tombe pendant qu'un humain écrit : la rafale est coupée à son dernier message, décidée sous son nom, et sa relance (« envoie », « montre ») va au bot avec qui il parlait",
+  "spec": "G16 points 1 et 2 (core/director.js humanCut, core/addressing.js followUp), rejeu paraphrasé du test réel du 2026-11-10",
+  "seed": "scn-36",
+  "world": {
+    "personas": ["exemple", "autre", "tiers"],
+    "stats": { "*": { "latency.addressed": { "q": [3000, 20000] }, "latency.late.rate": 0 } }
+  },
+  "steps": [
+    { "say": "lea", "text": "vous avez des trucs marrants à montrer", "as": "q" },
+    { "advance": "1m" },
+    { "say": "bot:autre", "text": "j'en ai un de raton laveur qui mange", "replyTo": "q", "as": "promesse" },
+    { "advance": "30s" },
+    { "say": "lea", "text": "ptdrr wtf", "as": "rire" },
+    { "advance": "1s" },
+    { "say": "lea", "text": "envoie", "as": "envoie" },
+    { "advance": "1s" },
+    { "say": "lea", "text": "montre", "as": "montre" },
+    { "advance": "1s" },
+    { "say": "bot:tiers", "text": "bon moi je vais manger", "as": "aparte" },
+    { "advance": "3m" }
+  ],
+  "assert": [
+    { "path": "tick.montre.author", "eq": "lea", "note": "la rafale de l'humain, sous son nom" },
+    { "path": "tick.montre.burst", "excludes": "@aparte", "note": "le message du bot tombé après n'en fait pas partie" },
+    { "path": "tick.montre.burst", "includes": "@envoie" },
+    { "path": "tick.montre.addr.bots.autre.why", "eq": "followUp" },
+    { "path": "tick.montre.addr.bots.autre.w", "eq": 0.9 },
+    { "path": "tick.montre.addr.bots.tiers", "absent": true },
+    { "path": "tick.aparte.author", "eq": "tiers", "note": "le message du bot a son propre tick" },
+    { "path": "tick.aparte.burst.length", "eq": 1 },
+    { "count": { "of": "claims", "where": { "personaId": "autre", "anchorId": "@montre", "cond": "addressed" } }, "eq": 1, "note": "le bot relancé répond à la relance" },
+    { "count": { "of": "claims", "where": { "personaId": "autre", "anchorId": "@montre", "plan.ask": "gif" } }, "eq": 1, "note": "« envoie » après « j'en ai un » : c'est une demande de GIF" },
+    { "count": { "of": "sent", "where": { "personaId": "autre" } }, "gte": 1 }
+  ]
+}

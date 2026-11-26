@@ -7,9 +7,12 @@
 /**
  * `tier`: 403 tier_not_allowed (A1). `quota`: 429 with `x-ratelimit-limit-req-minute: 0`, i.e. the plan gives this
  * model no quota at all (seen live on 2026-10-10 for mistral-small/medium): retrying is pointless, the route
- * fallback applies as for `tier`.
+ * fallback applies as for `tier`. `redirect` (G16): the API answered with another model than the one asked — a
+ * retired id is served by the family's latest model without any error (seen 2026-11-26: `mistral-large-2402` answered
+ * by `mistral-large-latest`, a model that thinks before it answers and needs other parameters); the route fallback
+ * applies as for `tier`.
  * @typedef {'rate_limit'|'quota'|'server'|'timeout'|'network'|'bad_request'|'auth'|'tier'|'not_found'|'parse'
- *   |'breaker_open'|'budget'|'cache_miss'|'aborted'|'unsupported'|'config'} LlmErrorKind
+ *   |'breaker_open'|'budget'|'cache_miss'|'aborted'|'unsupported'|'config'|'redirect'} LlmErrorKind
  */
 
 /** Kinds worth another attempt (§13.2: 429 honours Retry-After, else backoff; 5xx and transport errors: 2 retries). */
@@ -77,9 +80,12 @@ function isTierBody(type, code) {
   return type === 'tier_not_allowed' || code === '1910';
 }
 
-/** The plan refuses this model (A1 fallback applies): 403 tier_not_allowed or a zero quota. @param {LlmError} e */
+/**
+ * The model cannot be used as asked (A1 fallback applies): 403 tier_not_allowed, a zero quota, or (G16) an answer that
+ * came from another model. @param {LlmError} e
+ */
 function isModelRefused(e) {
-  return e.kind === 'tier' || e.kind === 'quota';
+  return e.kind === 'tier' || e.kind === 'quota' || e.kind === 'redirect';
 }
 
 /**

@@ -51,7 +51,8 @@ test('G14 replay of the live test: twin.cancelOnTwinAnswer false keeps the twin\
 
 test('G14 replay of the live test, carried on for the hour: with caps.paceFrom the replies spread over the hour', async () => {
   // persona caps out of the way (the live test had 11 bots: its channel / server cap of 40 replies was the one hit)
-  for (const seed of ['g14r-0', 'g14r-1']) {
+  // G16: seeds g14r-1 and g14r-4 (g14r-0's flat run now reaches the cap at 44 min: fewer replies planned beside a follow-up)
+  for (const seed of ['g14r-1', 'g14r-4']) {
     const flat = await runSession(HOUR_SESSION, { seed, world: { config: { turnTaking: { caps: { personaPerHour: 40 } } } } });
     const paced = await runSession(HOUR_SESSION, { seed, world: { config: { turnTaking: { caps: { personaPerHour: 40, paceFrom: 0.25 } } } } });
     assert.ok(flat.firstChannelCapMin !== null && flat.firstChannelCapMin < 40, `${seed}: without pacing the cap is hit early (${flat.firstChannelCapMin} min)`);

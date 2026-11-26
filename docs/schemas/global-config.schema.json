@@ -251,9 +251,9 @@
                 "reply": {
                   "default": {
                     "provider": "mistral",
-                    "model": "mistral-large-2512",
+                    "model": "mistral-small-latest",
                     "fallbackModel": "ministral-14b-latest",
-                    "rps": 0.4
+                    "rps": 1.5
                   },
                   "type": "object",
                   "properties": {
@@ -297,7 +297,12 @@
                   "additionalProperties": false
                 },
                 "replyAddressed": {
-                  "default": null,
+                  "default": {
+                    "provider": "mistral",
+                    "model": "mistral-large-2512",
+                    "fallbackModel": "mistral-small-latest",
+                    "rps": 0.24
+                  },
                   "anyOf": [
                     {
                       "type": "object",
@@ -598,6 +603,11 @@
                   1.5,
                   0.05
                 ],
+                "mistral-large-latest": [
+                  0.7,
+                  2.1,
+                  0.07
+                ],
                 "mistral-medium-latest": [
                   1.5,
                   7.5,
@@ -606,7 +616,7 @@
                 "mistral-small-latest": [
                   0.15,
                   0.6,
-                  0.015
+                  0.15
                 ],
                 "ministral-8b-latest": [
                   0.15,
@@ -645,6 +655,9 @@
             },
             "modelRps": {
               "default": {
+                "mistral-large-2512": 0.24,
+                "mistral-large-latest": 8,
+                "mistral-small-latest": 1.5,
                 "ministral-14b-latest": 0.45,
                 "ministral-8b-latest": 2.5,
                 "ministral-3b-latest": 10,
@@ -659,6 +672,52 @@
               "additionalProperties": {
                 "type": "number",
                 "exclusiveMinimum": 0
+              }
+            },
+            "reasoning": {
+              "default": {
+                "mistral-large-latest": {
+                  "effort": "low",
+                  "maxTokens": 1500
+                }
+              },
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "effort": {
+                    "type": "string",
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high"
+                    ]
+                  },
+                  "maxTokens": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "effort",
+                  "maxTokens"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "oneCandidate": {
+              "default": [
+                "mistral-large-2512"
+              ],
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "fallbackRetryMs": {

@@ -38,6 +38,7 @@
  * @property {number} [presencePenalty]
  * @property {number} [frequencyPenalty]
  * @property {ResponseFormat} [responseFormat]
+ * @property {'low'|'medium'|'high'} [reasoningEffort]  G16: a model of `llm.reasoning` (the client sets it per model)
  */
 
 /**

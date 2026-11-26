@@ -19,13 +19,16 @@ test('a minimal global config gets every default, with the AMENDMENTS A1/A1-bis 
   assert.equal(g.enabled, true);
   assert.equal(g.dryRun, false);
   // A1-bis: free tier — Large with a ministral fallback, ministral for the cheap calls, vision off, per-route rps
-  assert.deepEqual(g.llm.routes.reply, { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'ministral-14b-latest', rps: 0.4 });
+  // G16: Small 4 writes the replies, Large 3 the addressed ones (fallback: Small 4), one candidate per call for Large 3
+  assert.deepEqual(g.llm.routes.reply, { provider: 'mistral', model: 'mistral-small-latest', fallbackModel: 'ministral-14b-latest', rps: 1.5 });
+  assert.deepEqual(g.llm.routes.replyAddressed, { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'mistral-small-latest', rps: 0.24 });
+  assert.deepEqual(g.llm.oneCandidate, ['mistral-large-2512']);
+  assert.equal(g.generation.n, 3);
   assert.deepEqual(g.llm.routes.cheap, { provider: 'mistral', model: 'ministral-14b-latest', fallbackModel: 'ministral-8b-latest', rps: 0.4 });
   assert.deepEqual(g.llm.routes.embed, { provider: 'mistral', model: 'mistral-embed', fallbackModel: null, rps: 0.9 });
   assert.deepEqual(g.llm.routes.moderation, { provider: 'mistral', model: 'mistral-moderation-2603', fallbackModel: null, rps: 1.5 });
   assert.deepEqual(g.llm.routes.judge, { provider: 'mistral', model: 'mistral-large-2512', fallbackModel: 'ministral-14b-latest', rps: 0.4 });
   assert.equal(g.llm.routes.vision, null);
-  assert.equal(g.llm.routes.replyAddressed, null);
   assert.equal(g.llm.rps, 2);
   assert.deepEqual(g.health, { port: 8080, host: '127.0.0.1' });
   assert.deepEqual(g.llm.prices['mistral-large-2512'], [0.5, 1.5, 0.05]);
@@ -47,7 +50,7 @@ test('a minimal global config gets every default, with the AMENDMENTS A1/A1-bis 
 test('routes: an explicit route has no rps unless set (global only); rps must be positive; vision needs a route', () => {
   const g = S.GlobalConfigSchema.parse({ version: 2, llm: { routes: { cheap: { provider: 'mistral', model: 'mistral-small-latest' } } } });
   assert.deepEqual(g.llm.routes.cheap, { provider: 'mistral', model: 'mistral-small-latest', fallbackModel: null, rps: null });
-  assert.equal(g.llm.routes.reply.rps, 0.4, 'the routes left out keep their defaults');
+  assert.equal(g.llm.routes.reply.rps, 1.5, 'the routes left out keep their defaults');
   assert.throws(() => S.parseOrThrow(S.GlobalConfigSchema, { version: 2, llm: { routes: { embed: { provider: 'mistral', model: 'mistral-embed', rps: 0 } } } }, 'c'), /rps/);
   assert.throws(() => S.parseOrThrow(S.GlobalConfigSchema, { version: 2, vision: { enabled: true } }, 'c'), /vision\.enabled demande une route/);
   const vision = { provider: 'mistral', model: 'ministral-14b-latest' };

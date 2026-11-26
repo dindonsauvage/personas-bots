@@ -18,6 +18,8 @@ const { snowflakeAt } = require('./transport');
 
 const ALL_STATES = /** @type {const} */ (['planned', 'composing', 'typing', 'sending', 'sent', 'cancelled', 'failed']);
 const MIN = 60_000;
+/** G16: a GIF / emote request stays open this long (core/director.js ASK_OPEN_MS). */
+const ASK_OPEN_MS = 3 * MIN;
 
 /**
  * The session's messages, the generated tail included.
@@ -119,8 +121,9 @@ function metricsOf(engine, calls, humans, t0) {
     const h = humans.get(c.anchorId);
     if (h) {
       if (h.topic && now && h.topic !== now) {
-        // an addressed bot answers THAT message (a ping, or a reply to its own message): by design (rule 3b)
-        if (h.ping === c.personaId || h.to === c.personaId) staleExempt++;
+        // an addressed bot answers THAT message (a ping, or a reply to its own message): by design (rule 3b); G16: so
+        // does a reply in the form a request asked for (a GIF sent within the request's open window, rule 3c)
+        if (h.ping === c.personaId || h.to === c.personaId || (h.ask && c.plan?.ask === h.ask && ts - h.ts <= ASK_OPEN_MS)) staleExempt++;
         else {
           stale++;
           staleCases.push(`${c.personaId} ${c.cond} ancre ${sec(h.ts)}s/${h.topic} envoi ${sec(ts)}s/${now}`);
